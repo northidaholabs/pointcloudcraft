@@ -1174,8 +1174,11 @@ impl PointCloudRenderer {
         self.render_pass_count += 1;
         self.culled_chunks_last_frame = 0;
 
+        // Compute rasterizer handles 1x1..5x5 splats cleanly; automatically hand off to the
+        // 3-vertex hardware splat pipeline on deep close-ups (>5 px) so front walls stay solid.
         let run_compute = params.use_compute_raster
             && !use_lod
+            && draw_point_size <= 5.5
             && !self.vertex_buffers.is_empty()
             && self.compute_global_bg.is_some()
             && self.resolve_bg.is_some();
