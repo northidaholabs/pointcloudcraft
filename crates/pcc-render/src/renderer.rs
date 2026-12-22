@@ -124,6 +124,8 @@ pub struct RenderParams {
     pub point_size: f32,
     pub color_mode: ColorMode,
     pub highlight_class: Option<u8>,
+    /// 32-bit ASPRS class visibility bitmask (bit `c` = 1 means class `c` is visible; default `u32::MAX`).
+    pub class_mask: u32,
     pub interactive_lod: bool,
     /// Eye-Dome Lighting strength (`0.0` = off, `0.6` = default crisp depth shading).
     pub edl_strength: f32,
@@ -151,6 +153,7 @@ struct RenderCacheKey {
     point_size_bits: u32,
     color_mode: u32,
     highlight_class: u32,
+    class_mask: u32,
     interactive_lod: bool,
     use_compute_raster: bool,
     z_min_bits: u32,
@@ -176,6 +179,7 @@ impl RenderCacheKey {
             point_size_bits: params.point_size.to_bits(),
             color_mode: params.color_mode as u32,
             highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
+            class_mask: params.class_mask,
             interactive_lod: params.interactive_lod,
             use_compute_raster: params.use_compute_raster,
             z_min_bits: params.z_min.to_bits(),
@@ -208,6 +212,10 @@ struct UniformsGpu {
     highlight_class: u32,
     slice_min: [f32; 4],
     slice_max: [f32; 4],
+    class_mask: u32,
+    _pad1: u32,
+    _pad2: u32,
+    _pad3: u32,
 }
 
 /// 3D line vertex for the ground reference grid, CAD vector overlay, and slice wireframe.
@@ -1219,6 +1227,10 @@ impl PointCloudRenderer {
             highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
             slice_min: [params.slice.min[0], params.slice.min[1], params.slice.min[2], 0.0],
             slice_max: [params.slice.max[0], params.slice.max[1], params.slice.max[2], 0.0],
+            class_mask: params.class_mask,
+            _pad1: 0,
+            _pad2: 0,
+            _pad3: 0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1625,6 +1637,7 @@ mod tests {
             point_size: 2.5,
             color_mode: ColorMode::AsprsClass,
             highlight_class: None,
+            class_mask: u32::MAX,
             interactive_lod: false,
             edl_strength: 0.6,
             use_compute_raster: false,
@@ -1860,6 +1873,7 @@ mod tests {
             point_size: 8.0,
             color_mode: ColorMode::Rgb,
             highlight_class: None,
+            class_mask: u32::MAX,
             interactive_lod: false,
             edl_strength: 0.0,
             use_compute_raster: true,
@@ -2016,6 +2030,49 @@ mod tests {
             .chunks_exact(4)
             .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
             .count();
-        assert!(prog_non_bg > 2_000);
+        assert!(
+            prog_non_bg > 2_000,
+            "progressive append_point_chunk must render complete cloud (got {})",
+            prog_non_bg
+        );
+        // 5. GPU ASPRS multi-class visibility mask: hiding class 6 (Building) must hide our
+        // synthetic red/blue building walls cleanly in both hardware and compute pipelines.
+        for use_compute in [false, true] {
+            let mut masked = params;
+            masked.use_compute_raster = use_compute;
+            masked.class_mask = u32::MAX & !(1u32 << 6);
+            let mut em = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut em, &masked);
+            queue.submit(Some(em.finish()));
+            let (_, _, masked_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+            let visible_wall_px = masked_px
+                .chunks_exact(4)
+                .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
+                .count();
+            assert_eq!(
+                visible_wall_px, 0,
+                "hiding class 6 must remove all class-6 wall pixels (compute={})",
+                use_compute
+            );
+
+            // Positive control: hiding an unrelated class (5) must keep class-6 walls visible.
+            let mut keep = params;
+            keep.use_compute_raster = use_compute;
+            keep.class_mask = u32::MAX & !(1u32 << 5);
+            let mut ek = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut ek, &keep);
+            queue.submit(Some(ek.finish()));
+            let (_, _, kept_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+            let kept_wall_px = kept_px
+                .chunks_exact(4)
+                .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
+                .count();
+            assert!(
+                kept_wall_px > 2_000,
+                "hiding class 5 must preserve class-6 wall pixels (compute={}, got {})",
+                use_compute,
+                kept_wall_px
+            );
+        }
     }
 }

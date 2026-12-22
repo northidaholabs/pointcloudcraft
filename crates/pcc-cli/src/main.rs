@@ -255,12 +255,14 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_live_view",
-                        "description": "Control the live PointCloudCraft 3D viewport (lens: rgb|intensity|elevation|asprs, highlight_class: ASPRS class number 0-255 or name like 'poles'|'ground'|'road'|'veg'|'building'|'water'|'wire'|'clear'|null, camera: top|iso|front|fit, focus_qa: QA-001, sync_3d: bool, step_profile: float).",
+                        "description": "Control the live PointCloudCraft 3D viewport (lens: rgb|intensity|elevation|asprs, highlight_class: ASPRS class 0-255 or name or null, hidden_classes: array of ASPRS class codes 0-31 to hide on GPU, show_grid: bool, camera: top|iso|front|fit, focus_qa: QA-001, sync_3d: bool, step_profile: float).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "lens": { "type": "string" },
                                 "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
+                                "hidden_classes": { "type": "array", "items": { "type": "integer" }, "description": "ASPRS class codes (0-31) to hide on GPU (empty array shows all classes)" },
+                                "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
                                 "camera": { "type": "string" },
                                 "focus_qa": { "type": "string" },
                                 "sync_3d": { "type": "boolean" },
@@ -317,6 +319,56 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "dxf_path": { "type": "string", "description": "Path to 3D .dxf file" },
                                 "qa_json_path": { "type": "string", "description": "Path to corridor.deliver qa_flags.json" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_measure",
+                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, and 2D polygon area (pass p1+p2, points array, clear:true, or {} to read active UI measurements).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "p1": { "type": "array", "items": { "type": "number" } },
+                                "p2": { "type": "array", "items": { "type": "number" } },
+                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                                "clear": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_draft_polyline",
+                        "description": "Add a manual 3D polyline to the live PointCloudCraft DXF draft layer, or undo/redo/clear drafted linework.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "layer": { "type": "string", "description": "R12 DXF layer name (e.g. CURB, EDGE_OF_PAVEMENT)" },
+                                "vertices": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                                "closed": { "type": "boolean" },
+                                "undo": { "type": "boolean" },
+                                "redo": { "type": "boolean" },
+                                "clear": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_save_workspace",
+                        "description": "Save the current PointCloudCraft workspace (camera, class visibility, grid, QA decisions, drafted polylines) to a .pcc.json file.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": {
+                                "path": { "type": "string", "description": "Destination .pcc.json file path" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_load_workspace",
+                        "description": "Restore a saved PointCloudCraft .pcc.json workspace file into the live desktop window.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": {
+                                "path": { "type": "string", "description": "Path to .pcc.json workspace file" }
                             }
                         }
                     }
@@ -406,6 +458,18 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 "pcc_load_overlay" => {
                     mcp_tool_result(id, send_control_request(port, "pcc.load_overlay", args_val).map_err(|e| e.to_string()))
                 }
+                "pcc_measure" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.measure", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_draft_polyline" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_save_workspace" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.save_workspace", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_load_workspace" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.load_workspace", args_val).map_err(|e| e.to_string()))
+                }
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -456,10 +520,14 @@ mod tests {
         let list = handle_mcp_line(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#).unwrap();
         assert_eq!(list["id"], 7);
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 10);
+        assert!(tools.len() >= 14);
         assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_status"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_measure"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_draft_polyline"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_save_workspace"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

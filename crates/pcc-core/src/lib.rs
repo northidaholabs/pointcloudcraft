@@ -4,6 +4,7 @@ pub mod control;
 pub mod copc;
 pub mod copilot;
 pub mod dxf;
+pub mod measure;
 pub mod nilabs;
 pub mod qa;
 
@@ -23,6 +24,10 @@ pub use copilot::{
     PROFILE_DEPTH_MIN,
 };
 pub use dxf::{DxfDocument, DxfPolyline3d, DXF_ACADVER, DXF_FORMAT_LABEL};
+pub use measure::{
+    measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,
+    PointMeasurement,
+};
 pub use nilabs::{
     build_batch_items, probe_engine_health, run_batch_fifo, submit_narrow_ai_job,
     validate_engine_url, BatchItemState, BatchQueueItem, EngineHealth, NarrowAiConfig,

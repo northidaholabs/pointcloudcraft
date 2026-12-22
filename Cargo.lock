@@ -2654,6 +2654,7 @@ dependencies = [
  "pcc-core",
  "pcc-render",
  "rfd",
+ "serde",
  "serde_json",
  "wgpu",
 ]

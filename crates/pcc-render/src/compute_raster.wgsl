@@ -13,6 +13,10 @@ struct Uniforms {
     highlight_class: u32,
     slice_min: vec4<f32>,
     slice_max: vec4<f32>,
+    class_mask: u32,
+    _pad1: u32,
+    _pad2: u32,
+    _pad3: u32,
 };
 
 struct ChunkMeta {
@@ -75,6 +79,10 @@ fn cs_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let base = idx * 5u;
+    let cls_check = points_raw[base + 4u] & 0xFFu;
+    if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        return;
+    }
     let pos = vec3<f32>(
         bitcast<f32>(points_raw[base + 0u]),
         bitcast<f32>(points_raw[base + 1u]),
@@ -109,6 +117,10 @@ fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let base = idx * 5u;
+    let cls_check = points_raw[base + 4u] & 0xFFu;
+    if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        return;
+    }
     let pos = vec3<f32>(
         bitcast<f32>(points_raw[base + 0u]),
         bitcast<f32>(points_raw[base + 1u]),

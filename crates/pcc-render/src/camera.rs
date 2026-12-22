@@ -70,6 +70,20 @@ impl OrbitCamera {
         Some([sx, sy])
     }
 
+    /// Unproject a 2D viewport pixel `(sx, sy)` into a 3D local-space ray `(origin, unit_dir)`.
+    pub fn screen_ray(&self, sx: f32, sy: f32, width: f32, height: f32) -> ([f32; 3], [f32; 3]) {
+        let aspect = (width / height.max(1.0)).max(0.1);
+        let ndc_x = (sx / width.max(1.0)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (sy / height.max(1.0)) * 2.0;
+        let inv_vp = self.view_proj(aspect).inverse();
+        let near_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let p_near = near_h.truncate() / near_h.w.max(1e-6);
+        let p_far = far_h.truncate() / far_h.w.max(1e-6);
+        let dir = (p_far - p_near).normalize_or_zero();
+        (self.eye().to_array(), dir.to_array())
+    }
+
     pub fn orbit(&mut self, delta_x: f32, delta_y: f32) {
         self.yaw -= delta_x * 0.006;
         self.pitch = (self.pitch + delta_y * 0.006).clamp(-1.52, 1.52);
@@ -127,5 +141,10 @@ mod tests {
         let center = cam.project_to_viewport([10.0, 6.8, 1.5], 1000.0, 500.0).unwrap();
         assert!((center[0] - 500.0).abs() < 1.0);
         assert!((center[1] - 250.0).abs() < 1.0);
+
+        // Unprojecting the center pixel must produce a ray pointing directly at `cam.target`.
+        let (orig, dir) = cam.screen_ray(500.0, 250.0, 1000.0, 500.0);
+        let expected_dir = (cam.target - Vec3::from_array(orig)).normalize();
+        assert!(Vec3::from_array(dir).dot(expected_dir) > 0.9999);
     }
 }

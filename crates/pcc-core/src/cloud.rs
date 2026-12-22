@@ -183,6 +183,13 @@ impl PointCloud {
         cancel: &AtomicBool,
     ) -> Result<Self> {
         let path = path.as_ref();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ply"))
+        {
+            return Self::from_ply_path_cancellable(path, cancel);
+        }
         let meta_before = std::fs::metadata(path)?;
         if !meta_before.is_file() {
             return Err(PccError::InvalidData(format!(
@@ -432,6 +439,42 @@ impl PointCloud {
         tx: &std::sync::mpsc::Sender<LoadStreamEvent>,
     ) {
         let path = path.as_ref();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ply"))
+        {
+            match Self::from_ply_path_cancellable(path, cancel) {
+                Ok(c) => {
+                    let expected = c.points.len() as u64;
+                    let _ = tx.send(LoadStreamEvent::Header {
+                        source_path: path.to_path_buf(),
+                        name: c.name.clone(),
+                        expected_points: expected,
+                        origin_world: c.origin_world,
+                        bounds: c.bounds.clone(),
+                        crs: c.crs.clone(),
+                        copc_node_count: None,
+                    });
+                    let points = Arc::try_unwrap(c.points).unwrap_or_else(|arc| (*arc).clone());
+                    let _ = tx.send(LoadStreamEvent::Chunk {
+                        points,
+                        has_rgb: c.has_rgb,
+                        has_classifications: c.has_classifications,
+                    });
+                    let _ = tx.send(LoadStreamEvent::Finished {
+                        input_sha256: c.input_sha256.unwrap_or_default(),
+                        bounds: c.bounds,
+                        has_rgb: c.has_rgb,
+                        has_classifications: c.has_classifications,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(LoadStreamEvent::Error(e));
+                }
+            }
+            return;
+        }
         let meta_before = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(e) => {
@@ -699,6 +742,406 @@ impl PointCloud {
                 }
             }
         });
+    }
+
+    /// Load an ASCII or binary little-endian `.ply` point cloud (e.g., COLMAP / SfM / terrestrial
+    /// scans) into `PointCloud` with full `f64` world-origin shift and load-time SHA-256.
+    pub fn from_ply_path(path: impl AsRef<Path>) -> Result<Self> {
+        let never_cancel = AtomicBool::new(false);
+        Self::from_ply_path_cancellable(path, &never_cancel)
+    }
+
+    pub fn from_ply_path_cancellable(
+        path: impl AsRef<Path>,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        use std::io::{BufRead, BufReader, Read};
+        let path = path.as_ref();
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PccError::InvalidData("Load cancelled".into()));
+        }
+        let meta_before = std::fs::metadata(path)?;
+        if !meta_before.is_file() {
+            return Err(PccError::InvalidData(format!(
+                "Path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let file_len = meta_before.len();
+        let mtime_before = meta_before.modified().ok();
+        let file = std::fs::File::open(path)?;
+        let mut reader = BufReader::new(file);
+
+        let mut is_binary_le = false;
+        let mut is_ascii = false;
+        let mut vertex_count: usize = 0;
+        let mut seen_vertex = false;
+        let mut non_vertex_before_vertex = false;
+        let mut in_vertex = false;
+        let mut props: Vec<(String, String)> = Vec::new();
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                return Err(PccError::InvalidData("PLY header missing end_header".into()));
+            }
+            let t = line.trim();
+            if t == "end_header" {
+                break;
+            }
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 2 && parts[0] == "format" {
+                if parts[1] == "ascii" {
+                    is_ascii = true;
+                } else if parts[1] == "binary_little_endian" {
+                    is_binary_le = true;
+                }
+            } else if parts.len() >= 3 && parts[0] == "element" {
+                in_vertex = parts[1] == "vertex";
+                if in_vertex {
+                    seen_vertex = true;
+                    vertex_count = parts[2].parse().unwrap_or(0);
+                } else if !seen_vertex {
+                    non_vertex_before_vertex = true;
+                }
+            } else if in_vertex && parts.len() >= 3 && parts[0] == "property" {
+                if parts[1] == "list" {
+                    return Err(PccError::InvalidData(
+                        "Unsupported PLY vertex list property".into(),
+                    ));
+                }
+                props.push((parts[1].to_string(), parts[2].to_string()));
+            }
+        }
+        if !is_ascii && !is_binary_le {
+            return Err(PccError::InvalidData(
+                "Unsupported PLY format (expected ascii or binary_little_endian)".into(),
+            ));
+        }
+        if non_vertex_before_vertex {
+            return Err(PccError::InvalidData(
+                "Unsupported PLY layout: non-vertex element appears before vertex".into(),
+            ));
+        }
+        if vertex_count == 0 || vertex_count > 100_000_000 {
+            return Err(PccError::InvalidData(format!(
+                "Invalid PLY vertex count: {}",
+                vertex_count
+            )));
+        }
+
+        let mut raw_xyz: Vec<[f64; 3]> = Vec::new();
+        let mut raw_rgb: Vec<Option<[u8; 3]>> = Vec::new();
+        let mut raw_rgb_f: Vec<Option<[f64; 3]>> = Vec::new();
+        let mut rgb_is_float = false;
+        let mut min_w = [f64::INFINITY; 3];
+        let mut max_w = [f64::NEG_INFINITY; 3];
+
+        let is_float_ty = |ty: &str| matches!(ty, "float" | "float32" | "double" | "float64");
+        let scale_int_color = |val: f64, ty: &str| -> u8 {
+            match ty {
+                "ushort" | "uint16" => ((val.clamp(0.0, 65535.0) as u16) >> 8) as u8,
+                _ => val.clamp(0.0, 255.0) as u8,
+            }
+        };
+
+        if is_ascii {
+            let max_plausible = ((file_len as usize) / 6).clamp(64, 1_000_000);
+            let cap = vertex_count.min(max_plausible);
+            raw_xyz.reserve(cap);
+            let ix = props.iter().position(|(_, n)| n == "x");
+            let iy = props.iter().position(|(_, n)| n == "y");
+            let iz = props.iter().position(|(_, n)| n == "z");
+            let ir = props.iter().position(|(_, n)| n == "red" || n == "r");
+            let ig = props.iter().position(|(_, n)| n == "green" || n == "g");
+            let ib = props.iter().position(|(_, n)| n == "blue" || n == "b");
+            let (Some(ix), Some(iy), Some(iz)) = (ix, iy, iz) else {
+                return Err(PccError::InvalidData("PLY missing x/y/z vertex properties".into()));
+            };
+            if let (Some(r), Some(g), Some(b)) = (ir, ig, ib) {
+                rgb_is_float =
+                    is_float_ty(&props[r].0) || is_float_ty(&props[g].0) || is_float_ty(&props[b].0);
+            }
+            if rgb_is_float {
+                raw_rgb_f.reserve(cap);
+            } else {
+                raw_rgb.reserve(cap);
+            }
+            for idx in 0..vertex_count {
+                if idx % 16_384 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(PccError::InvalidData("Load cancelled".into()));
+                }
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Err(PccError::InvalidData(format!(
+                        "Truncated ASCII PLY: expected {} vertices, got {}",
+                        vertex_count, idx
+                    )));
+                }
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() <= ix.max(iy).max(iz) {
+                    return Err(PccError::InvalidData(format!(
+                        "Malformed ASCII PLY row {}: too few columns",
+                        idx
+                    )));
+                }
+                let x: f64 = cols[ix].parse().map_err(|_| {
+                    PccError::InvalidData(format!("Invalid ASCII PLY x at row {}", idx))
+                })?;
+                let y: f64 = cols[iy].parse().map_err(|_| {
+                    PccError::InvalidData(format!("Invalid ASCII PLY y at row {}", idx))
+                })?;
+                let z: f64 = cols[iz].parse().map_err(|_| {
+                    PccError::InvalidData(format!("Invalid ASCII PLY z at row {}", idx))
+                })?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(PccError::InvalidData(format!(
+                        "Non-finite ASCII PLY coordinate at row {}",
+                        idx
+                    )));
+                }
+                min_w[0] = min_w[0].min(x);
+                min_w[1] = min_w[1].min(y);
+                min_w[2] = min_w[2].min(z);
+                max_w[0] = max_w[0].max(x);
+                max_w[1] = max_w[1].max(y);
+                max_w[2] = max_w[2].max(z);
+                raw_xyz.push([x, y, z]);
+                if rgb_is_float {
+                    let rgb = match (ir, ig, ib) {
+                        (Some(r), Some(g), Some(b)) if cols.len() > r.max(g).max(b) => Some([
+                            cols[r].parse::<f64>().unwrap_or(180.0),
+                            cols[g].parse::<f64>().unwrap_or(180.0),
+                            cols[b].parse::<f64>().unwrap_or(180.0),
+                        ]),
+                        _ => None,
+                    };
+                    raw_rgb_f.push(rgb);
+                } else {
+                    let rgb = match (ir, ig, ib) {
+                        (Some(r), Some(g), Some(b)) if cols.len() > r.max(g).max(b) => Some([
+                            scale_int_color(cols[r].parse::<f64>().unwrap_or(180.0), &props[r].0),
+                            scale_int_color(cols[g].parse::<f64>().unwrap_or(180.0), &props[g].0),
+                            scale_int_color(cols[b].parse::<f64>().unwrap_or(180.0), &props[b].0),
+                        ]),
+                        _ => None,
+                    };
+                    raw_rgb.push(rgb);
+                }
+            }
+        } else {
+            let prop_size = |ty: &str| -> Result<usize> {
+                match ty {
+                    "char" | "uchar" | "int8" | "uint8" => Ok(1),
+                    "short" | "ushort" | "int16" | "uint16" => Ok(2),
+                    "int" | "uint" | "int32" | "uint32" | "float" | "float32" => Ok(4),
+                    "double" | "float64" => Ok(8),
+                    _ => Err(PccError::InvalidData(format!("Unsupported PLY property type: {}", ty))),
+                }
+            };
+            let mut stride = 0usize;
+            let mut offsets: Vec<(String, String, usize)> = Vec::new();
+            for (ty, name) in &props {
+                let sz = prop_size(ty)?;
+                offsets.push((ty.clone(), name.clone(), stride));
+                stride += sz;
+            }
+            if stride == 0 || (vertex_count as u128).saturating_mul(stride as u128) > file_len as u128 {
+                return Err(PccError::InvalidData(format!(
+                    "PLY declares {} vertices ({} bytes/vertex) exceeding file size ({} bytes)",
+                    vertex_count, stride, file_len
+                )));
+            }
+            raw_xyz.reserve(vertex_count);
+            let mut row = vec![0u8; stride];
+            let read_scalar = |buf: &[u8], ty: &str, off: usize| -> f64 {
+                match ty {
+                    "char" | "int8" => (buf[off] as i8) as f64,
+                    "uchar" | "uint8" => buf[off] as f64,
+                    "short" | "int16" => {
+                        i16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f64
+                    }
+                    "ushort" | "uint16" => {
+                        u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f64
+                    }
+                    "int" | "int32" => {
+                        i32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f64
+                    }
+                    "uint" | "uint32" => {
+                        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f64
+                    }
+                    "float" | "float32" => {
+                        f32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f64
+                    }
+                    "double" | "float64" => {
+                        f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+                    }
+                    _ => 0.0,
+                }
+            };
+            let x_prop = offsets.iter().find(|(_, n, _)| n == "x").cloned();
+            let y_prop = offsets.iter().find(|(_, n, _)| n == "y").cloned();
+            let z_prop = offsets.iter().find(|(_, n, _)| n == "z").cloned();
+            let r_prop = offsets.iter().find(|(_, n, _)| n == "red" || n == "r").cloned();
+            let g_prop = offsets.iter().find(|(_, n, _)| n == "green" || n == "g").cloned();
+            let b_prop = offsets.iter().find(|(_, n, _)| n == "blue" || n == "b").cloned();
+            let (Some((xt, _, xo)), Some((yt, _, yo)), Some((zt, _, zo))) = (x_prop, y_prop, z_prop)
+            else {
+                return Err(PccError::InvalidData("PLY missing x/y/z vertex properties".into()));
+            };
+            if let (Some((rt, _, _)), Some((gt, _, _)), Some((bt, _, _))) = (&r_prop, &g_prop, &b_prop)
+            {
+                rgb_is_float = is_float_ty(rt) || is_float_ty(gt) || is_float_ty(bt);
+            }
+            if rgb_is_float {
+                raw_rgb_f.reserve(vertex_count);
+            } else {
+                raw_rgb.reserve(vertex_count);
+            }
+            for idx in 0..vertex_count {
+                if idx % 16_384 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(PccError::InvalidData("Load cancelled".into()));
+                }
+                if reader.read_exact(&mut row).is_err() {
+                    return Err(PccError::InvalidData(format!(
+                        "Truncated binary PLY: expected {} vertices, got {}",
+                        vertex_count, idx
+                    )));
+                }
+                let x = read_scalar(&row, &xt, xo);
+                let y = read_scalar(&row, &yt, yo);
+                let z = read_scalar(&row, &zt, zo);
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(PccError::InvalidData(format!(
+                        "Non-finite binary PLY coordinate at row {}",
+                        idx
+                    )));
+                }
+                min_w[0] = min_w[0].min(x);
+                min_w[1] = min_w[1].min(y);
+                min_w[2] = min_w[2].min(z);
+                max_w[0] = max_w[0].max(x);
+                max_w[1] = max_w[1].max(y);
+                max_w[2] = max_w[2].max(z);
+                raw_xyz.push([x, y, z]);
+                if rgb_is_float {
+                    let rgb = match (&r_prop, &g_prop, &b_prop) {
+                        (Some((rt, _, ro)), Some((gt, _, go)), Some((bt, _, bo))) => Some([
+                            read_scalar(&row, rt, *ro),
+                            read_scalar(&row, gt, *go),
+                            read_scalar(&row, bt, *bo),
+                        ]),
+                        _ => None,
+                    };
+                    raw_rgb_f.push(rgb);
+                } else {
+                    let rgb = match (&r_prop, &g_prop, &b_prop) {
+                        (Some((rt, _, ro)), Some((gt, _, go)), Some((bt, _, bo))) => Some([
+                            scale_int_color(read_scalar(&row, rt, *ro), rt),
+                            scale_int_color(read_scalar(&row, gt, *go), gt),
+                            scale_int_color(read_scalar(&row, bt, *bo), bt),
+                        ]),
+                        _ => None,
+                    };
+                    raw_rgb.push(rgb);
+                }
+            }
+        }
+
+        if rgb_is_float {
+            let max_c = raw_rgb_f
+                .iter()
+                .flatten()
+                .flat_map(|c| c.iter().copied())
+                .filter(|v| v.is_finite())
+                .fold(0.0f64, f64::max);
+            let mult = if max_c <= 1.0 { 255.0 } else { 1.0 };
+            raw_rgb = raw_rgb_f
+                .into_iter()
+                .map(|opt| {
+                    opt.map(|[r, g, b]| {
+                        [
+                            (r * mult).round().clamp(0.0, 255.0) as u8,
+                            (g * mult).round().clamp(0.0, 255.0) as u8,
+                            (b * mult).round().clamp(0.0, 255.0) as u8,
+                        ]
+                    })
+                })
+                .collect();
+        }
+
+        if raw_xyz.is_empty() {
+            return Err(PccError::InvalidData("PLY contains 0 valid points".into()));
+        }
+        let origin_world = DVec3::new(
+            (min_w[0] + max_w[0]) * 0.5,
+            (min_w[1] + max_w[1]) * 0.5,
+            min_w[2],
+        );
+        let has_rgb = raw_rgb
+            .iter()
+            .any(|c| c.is_some_and(|[r, g, b]| r != 0 || g != 0 || b != 0));
+        let points: Vec<CloudPointGpu> = raw_xyz
+            .iter()
+            .zip(raw_rgb.iter())
+            .map(|(xyz, rgb)| {
+                let rgba = match rgb {
+                    Some([r, g, b]) => [*r, *g, *b, 255],
+                    None => [180, 185, 195, 255],
+                };
+                CloudPointGpu::new(
+                    [
+                        (xyz[0] - origin_world.x) as f32,
+                        (xyz[1] - origin_world.y) as f32,
+                        (xyz[2] - origin_world.z) as f32,
+                    ],
+                    0.75,
+                    rgba,
+                    1,
+                )
+            })
+            .collect();
+        let bounds = CloudBounds {
+            min_world: min_w,
+            max_world: max_w,
+            min_local: [
+                (min_w[0] - origin_world.x) as f32,
+                (min_w[1] - origin_world.y) as f32,
+                (min_w[2] - origin_world.z) as f32,
+            ],
+            max_local: [
+                (max_w[0] - origin_world.x) as f32,
+                (max_w[1] - origin_world.y) as f32,
+                (max_w[2] - origin_world.z) as f32,
+            ],
+        };
+        let input_sha256 = Some(sha256_file_cancellable(path, cancel)?);
+        let meta_after = std::fs::metadata(path)?;
+        if meta_after.len() != file_len || meta_after.modified().ok() != mtime_before {
+            return Err(PccError::InvalidData(
+                "Source PLY file changed on disk during load".into(),
+            ));
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cloud.ply")
+            .to_string();
+
+        Ok(Self {
+            source_path: Some(path.to_path_buf()),
+            input_sha256,
+            name,
+            is_demo: false,
+            origin_world,
+            bounds,
+            crs: CrsInfo::default(),
+            has_rgb,
+            has_classifications: false,
+            points: Arc::new(points),
+        })
     }
 
     /// Generate a realistic synthetic road-corridor point cloud (~120k points) so users
@@ -1242,5 +1685,114 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ply_ascii_and_binary_little_endian_clouds_load_with_f64_origin() {
+        let p_ascii = std::env::temp_dir().join("pcc_test_ascii.ply");
+        std::fs::write(
+            &p_ascii,
+            "ply\nformat ascii 1.0\nelement vertex 2\nproperty double x\nproperty double y\nproperty double z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n500000.0 4800000.0 650.0 255 10 20\n500010.0 4800005.0 652.0 30 200 40\n",
+        )
+        .unwrap();
+        let c1 = PointCloud::from_las_path(&p_ascii).unwrap();
+        assert_eq!(c1.points.len(), 2);
+        assert!(c1.has_rgb);
+        use sha2::{Digest, Sha256};
+        let expected_sha = format!("{:x}", Sha256::digest(std::fs::read(&p_ascii).unwrap()));
+        assert_eq!(c1.input_sha256.as_deref(), Some(expected_sha.as_str()));
+        assert!((c1.origin_world.x - 500_005.0).abs() < 1e-6);
+        let _ = std::fs::remove_file(&p_ascii);
+
+        let p_bin = std::env::temp_dir().join("pcc_test_bin.ply");
+        let mut data = b"ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n".to_vec();
+        for (x, y, z, r, g, b) in [
+            (10.0f32, 20.0f32, 1.0f32, 250u8, 10u8, 10u8),
+            (14.0f32, 24.0f32, 3.0f32, 10u8, 250u8, 10u8),
+        ] {
+            data.extend_from_slice(&x.to_le_bytes());
+            data.extend_from_slice(&y.to_le_bytes());
+            data.extend_from_slice(&z.to_le_bytes());
+            data.extend_from_slice(&[r, g, b]);
+        }
+        std::fs::write(&p_bin, &data).unwrap();
+        let c2 = PointCloud::from_las_path(&p_bin).unwrap();
+        assert_eq!(c2.points.len(), 2);
+        assert!(c2.has_rgb);
+        assert_eq!(c2.points[0].rgba, [250, 10, 10, 255]);
+        let _ = std::fs::remove_file(&p_bin);
+
+        // Binary PLY with integer coordinates (property int x/y/z) and float RGB (0..1)
+        let p_int_float = std::env::temp_dir().join("pcc_test_int_float.ply");
+        let mut data2 = b"ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty int x\nproperty int y\nproperty int z\nproperty float red\nproperty float green\nproperty float blue\nend_header\n".to_vec();
+        for (x, y, z, r, g, b) in [
+            (100i32, 200i32, 10i32, 1.0f32, 0.5f32, 0.0f32),
+            (110i32, 220i32, 12i32, 0.0f32, 1.0f32, 0.5f32),
+        ] {
+            data2.extend_from_slice(&x.to_le_bytes());
+            data2.extend_from_slice(&y.to_le_bytes());
+            data2.extend_from_slice(&z.to_le_bytes());
+            data2.extend_from_slice(&r.to_le_bytes());
+            data2.extend_from_slice(&g.to_le_bytes());
+            data2.extend_from_slice(&b.to_le_bytes());
+        }
+        std::fs::write(&p_int_float, &data2).unwrap();
+        let c3 = PointCloud::from_las_path(&p_int_float).unwrap();
+        assert_eq!(c3.points.len(), 2);
+        assert!((c3.origin_world.x - 105.0).abs() < 1e-6);
+        assert!((c3.origin_world.y - 210.0).abs() < 1e-6);
+        assert_eq!(c3.points[0].rgba, [255, 128, 0, 255]);
+        assert_eq!(c3.points[1].rgba, [0, 255, 128, 255]);
+
+        // Pre-cancelled PLY load aborts immediately.
+        let cancel_ply = AtomicBool::new(true);
+        assert!(PointCloud::from_las_path_cancellable(&p_int_float, &cancel_ply).is_err());
+        let _ = std::fs::remove_file(&p_int_float);
+
+        // Corrupt ASCII PLY token (`abc`) must return Err, never silently become (0, 0, 0).
+        let p_bad_ascii = std::env::temp_dir().join("pcc_test_bad_ascii.ply");
+        std::fs::write(
+            &p_bad_ascii,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\nabc 2.0 3.0\n",
+        )
+        .unwrap();
+        assert!(PointCloud::from_las_path(&p_bad_ascii).is_err());
+        let _ = std::fs::remove_file(&p_bad_ascii);
+
+        // Truncated binary PLY (declares 3 vertices, holds 2 rows) must return Err.
+        let p_trunc_bin = std::env::temp_dir().join("pcc_test_trunc_bin.ply");
+        let mut trunc_data = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_vec();
+        for (x, y, z) in [(1.0f32, 2.0f32, 3.0f32), (4.0f32, 5.0f32, 6.0f32)] {
+            trunc_data.extend_from_slice(&x.to_le_bytes());
+            trunc_data.extend_from_slice(&y.to_le_bytes());
+            trunc_data.extend_from_slice(&z.to_le_bytes());
+        }
+        std::fs::write(&p_trunc_bin, &trunc_data).unwrap();
+        assert!(PointCloud::from_las_path(&p_trunc_bin).is_err());
+        let _ = std::fs::remove_file(&p_trunc_bin);
+
+        // Mixed-magnitude 0..255 float RGB must pick file-wide scale (not per-channel).
+        let p_mixed_rgb = std::env::temp_dir().join("pcc_test_mixed_float_rgb.ply");
+        std::fs::write(
+            &p_mixed_rgb,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float red\nproperty float green\nproperty float blue\nend_header\n1.0 2.0 3.0 200.0 0.5 1.0\n",
+        )
+        .unwrap();
+        let c_mix = PointCloud::from_las_path(&p_mixed_rgb).unwrap();
+        assert_eq!(c_mix.points[0].rgba, [200, 1, 1, 255]);
+        let _ = std::fs::remove_file(&p_mixed_rgb);
+    }
+
+    #[test]
+    fn ply_header_vertex_count_exceeding_file_size_errors_without_alloc() {
+        let p_bomb = std::env::temp_dir().join("pcc_test_ply_bomb.ply");
+        std::fs::write(
+            &p_bomb,
+            "ply\nformat binary_little_endian 1.0\nelement vertex 99999999\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        )
+        .unwrap();
+        let res = PointCloud::from_las_path(&p_bomb);
+        assert!(res.is_err());
+        let _ = std::fs::remove_file(&p_bomb);
     }
 }

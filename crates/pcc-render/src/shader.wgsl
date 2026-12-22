@@ -9,6 +9,10 @@ struct Uniforms {
     highlight_class: u32,
     slice_min: vec4<f32>,
     slice_max: vec4<f32>,
+    class_mask: u32,
+    _pad1: u32,
+    _pad2: u32,
+    _pad3: u32,
 };
 
 @group(0) @binding(0)
@@ -56,6 +60,15 @@ fn vs_points(
     inst: PointInstance,
 ) -> VsOut {
     var out: VsOut;
+
+    // GPU-side ASPRS class visibility filter (32-bit mask for classes 0..=31)
+    let cls_check = inst.packed_ic & 0xFFu;
+    if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec3<f32>(0.0);
+        out.quad_uv = vec2<f32>(0.0);
+        return out;
+    }
 
     // GPU-side real-time cross-section box clipping
     if (u.slice_enabled != 0u) {

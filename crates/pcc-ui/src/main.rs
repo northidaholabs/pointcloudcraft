@@ -1,17 +1,19 @@
 use eframe::egui;
 use pcc_core::{
     audit_scan, build_batch_items, control_port_from_env, create_and_write_control_token,
-    parse_control_line, probe_engine_health, run_batch_fifo, run_copilot_query,
-    submit_narrow_ai_job, validate_screenshot_path, BatchItemState, BatchQueueItem, CameraViewArg,
-    CloudPointGpu, ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan, DxfDocument,
+    measure_distance, parse_control_line, pick_nearest_point_to_ray, polygon_area_2d,
+    probe_engine_health, run_batch_fifo, run_copilot_query, submit_narrow_ai_job,
+    validate_screenshot_path, BatchItemState, BatchQueueItem, CameraViewArg, CloudPointGpu,
+    ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, DxfPolyline3d,
     LoadStreamEvent, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow,
-    PccAction, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES,
-    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    PccAction, PointCloud, PointMeasurement, QaFlag, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
+    MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
     ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, RenderParams, SliceBox,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -269,16 +271,26 @@ fn default_color_mode_for_cloud(cloud: &PointCloud) -> ColorMode {
     }
 }
 
-/// Build 3D overlay line segments: ground reference grid + imported DXF overlay +
+/// Build 3D overlay line segments: optional ground reference grid + imported DXF overlay +
+/// manually drafted 3D polylines + active draft/measurement rubber-band lines +
 /// DXF baseline/accepted vectors + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
+#[allow(clippy::too_many_arguments)]
 fn build_scene_lines(
     cloud: &PointCloud,
     qa: &QaQueue,
     slice: &SliceBox,
     overlay_dxf: Option<&DxfDocument>,
     hidden_layers: &BTreeSet<String>,
+    show_grid: bool,
+    drafted_polylines: &[DxfPolyline3d],
+    draft_active: &[[f64; 3]],
+    measure_points: &[PointMeasurement],
 ) -> Arc<[LineVertexGpu]> {
-    let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
+    let mut lines = if show_grid {
+        build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local)
+    } else {
+        Vec::new()
+    };
 
     if let Some(ov) = overlay_dxf {
         if hidden_layers.is_empty() {
@@ -293,6 +305,46 @@ fn build_scene_lines(
                     .collect(),
             };
             lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
+        }
+    }
+
+    if !drafted_polylines.is_empty() {
+        let draft_doc = DxfDocument {
+            polylines: drafted_polylines.to_vec(),
+        };
+        lines.extend(build_dxf_overlay_lines(&draft_doc, cloud.origin_world));
+    }
+
+    if draft_active.len() >= 2 {
+        let o = cloud.origin_world;
+        for seg in draft_active.windows(2) {
+            let a = [
+                (seg[0][0] - o.x) as f32,
+                (seg[0][1] - o.y) as f32,
+                (seg[0][2] - o.z) as f32 + 0.05,
+            ];
+            let b = [
+                (seg[1][0] - o.x) as f32,
+                (seg[1][1] - o.y) as f32,
+                (seg[1][2] - o.z) as f32 + 0.05,
+            ];
+            push_segment_lines(&mut lines, a, b, [0.18, 0.92, 0.98, 1.0], false);
+        }
+    }
+
+    if measure_points.len() >= 2 {
+        for seg in measure_points.windows(2) {
+            let a = [
+                seg[0].local_xyz[0],
+                seg[0].local_xyz[1],
+                seg[0].local_xyz[2] + 0.05,
+            ];
+            let b = [
+                seg[1].local_xyz[0],
+                seg[1].local_xyz[1],
+                seg[1].local_xyz[2] + 0.05,
+            ];
+            push_segment_lines(&mut lines, a, b, [1.0, 0.88, 0.18, 1.0], false);
         }
     }
 
@@ -494,6 +546,11 @@ const PALETTE_COMMANDS: &[&str] = &[
     "color:intensity",
     "color:elevation",
     "color:asprs",
+    "measure",
+    "draft",
+    "undo",
+    "redo",
+    "grid",
     "profile",
     "slice",
     "qa",
@@ -547,6 +604,45 @@ struct InFlightLoad {
     copc_node_count: Option<usize>,
 }
 
+const MAX_UNDO_HISTORY: usize = 64;
+
+const ASPRS_CLASS_OPTIONS: &[(u8, &str)] = &[
+    (1, "Unclassified (1)"),
+    (2, "Ground (2)"),
+    (3, "Low Veg (3)"),
+    (4, "Med Veg (4)"),
+    (5, "High Veg (5)"),
+    (6, "Building (6)"),
+    (7, "Noise (7)"),
+    (9, "Water (9)"),
+    (11, "Road (11)"),
+    (14, "Wire (14)"),
+    (15, "Pole / Tower (15)"),
+];
+
+const DRAFT_LAYERS: &[&str] = &[
+    "CURB",
+    "EDGE_OF_PAVEMENT",
+    "CENTERLINE",
+    "FENCE",
+    "UTILITY",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkspaceState {
+    version: u32,
+    source_path: Option<PathBuf>,
+    camera_target: [f32; 3],
+    camera_distance: f32,
+    camera_yaw: f32,
+    camera_pitch: f32,
+    class_mask: u32,
+    show_grid: bool,
+    overlay_hidden_layers: BTreeSet<String>,
+    qa_queue: QaQueue,
+    drafted_polylines: Vec<DxfPolyline3d>,
+}
+
 struct InFlightProfile {
     key: ProfileCacheKey,
     cancel: Arc<AtomicBool>,
@@ -564,6 +660,16 @@ struct PccApp {
     camera: OrbitCamera,
     color_mode: ColorMode,
     highlight_class: Option<u8>,
+    class_mask: u32,
+    show_grid: bool,
+    measure_mode: bool,
+    measure_points: Vec<PointMeasurement>,
+    draft_mode: bool,
+    draft_layer: String,
+    draft_active: Vec<[f64; 3]>,
+    drafted_polylines: Vec<DxfPolyline3d>,
+    undo_stack: Vec<(Vec<DxfPolyline3d>, Vec<QaFlag>)>,
+    redo_stack: Vec<(Vec<DxfPolyline3d>, Vec<QaFlag>)>,
     point_size: f32,
     auto_point_size: bool,
     edl_enabled: bool,
@@ -685,7 +791,17 @@ impl PccApp {
         let pending_lines_upload = if has_initial {
             Some(Arc::from(Vec::new()))
         } else {
-            Some(build_scene_lines(&cloud, &qa_queue, &slice, None, &BTreeSet::new()))
+            Some(build_scene_lines(
+                &cloud,
+                &qa_queue,
+                &slice,
+                None,
+                &BTreeSet::new(),
+                true,
+                &[],
+                &[],
+                &[],
+            ))
         };
 
         let (control_port, control_rx) = match spawn_control_server(
@@ -707,6 +823,16 @@ impl PccApp {
             camera,
             color_mode: ColorMode::Rgb,
             highlight_class: None,
+            class_mask: u32::MAX,
+            show_grid: true,
+            measure_mode: false,
+            measure_points: Vec::new(),
+            draft_mode: false,
+            draft_layer: "CURB".to_string(),
+            draft_active: Vec::new(),
+            drafted_polylines: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             point_size: 2.6,
             auto_point_size: true,
             edl_enabled: true,
@@ -787,7 +913,197 @@ impl PccApp {
             &self.slice,
             self.overlay_dxf.as_ref(),
             &self.overlay_hidden_layers,
+            self.show_grid,
+            &self.drafted_polylines,
+            &self.draft_active,
+            &self.measure_points,
         ));
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        self.undo_stack
+            .push((self.drafted_polylines.clone(), self.qa_queue.flags.clone()));
+        if self.undo_stack.len() > MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn set_active_qa_status_with_undo(&mut self, status: QaStatus) -> bool {
+        if self.qa_queue.active().is_some_and(|f| f.status != status) {
+            self.push_undo_snapshot();
+            self.qa_queue.set_active_status(status);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some((prev_polylines, prev_flags)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack
+            .push((self.drafted_polylines.clone(), self.qa_queue.flags.clone()));
+        self.drafted_polylines = prev_polylines;
+        self.qa_queue.flags = prev_flags;
+        self.refresh_lines();
+        self.status_msg = "Undo applied".into();
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some((next_polylines, next_flags)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack
+            .push((self.drafted_polylines.clone(), self.qa_queue.flags.clone()));
+        self.drafted_polylines = next_polylines;
+        self.qa_queue.flags = next_flags;
+        self.refresh_lines();
+        self.status_msg = "Redo applied".into();
+        true
+    }
+
+    fn finish_active_draft(&mut self) -> bool {
+        if self.draft_active.len() < 2 {
+            return false;
+        }
+        let mut check_doc = DxfDocument::default();
+        if let Err(e) = check_doc.add_polyline(
+            self.draft_layer.clone(),
+            self.draft_active.clone(),
+            false,
+        ) {
+            self.status_msg = format!("Draft error: {}", e);
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.drafted_polylines.extend(check_doc.polylines);
+        let n_verts = self.draft_active.len();
+        self.draft_active.clear();
+        self.refresh_lines();
+        self.status_msg = format!(
+            "Finished {} polyline ({} vertices; {} total drafted)",
+            self.draft_layer,
+            n_verts,
+            self.drafted_polylines.len()
+        );
+        true
+    }
+
+    fn validate_workspace_path(path: &std::path::Path) -> Result<(), String> {
+        let s = path.to_string_lossy();
+        if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
+            return Err("Invalid workspace path".into());
+        }
+        if !s.ends_with(".pcc.json") {
+            return Err("Workspace path must end with .pcc.json".into());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to access workspace through a symlink".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn save_workspace_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        Self::validate_workspace_path(path)?;
+        let ws = WorkspaceState {
+            version: 1,
+            source_path: self.cloud.source_path.clone(),
+            camera_target: self.camera.target.to_array(),
+            camera_distance: self.camera.distance,
+            camera_yaw: self.camera.yaw,
+            camera_pitch: self.camera.pitch,
+            class_mask: self.class_mask,
+            show_grid: self.show_grid,
+            overlay_hidden_layers: self.overlay_hidden_layers.clone(),
+            qa_queue: self.qa_queue.clone(),
+            drafted_polylines: self.drafted_polylines.clone(),
+        };
+        let body = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
+        std::fs::write(path, body).map_err(|e| format!("Failed to write workspace: {}", e))
+    }
+
+    fn apply_workspace_state(&mut self, ws: WorkspaceState) -> Result<WorkspaceState, String> {
+        if !ws.camera_target.iter().all(|v| v.is_finite())
+            || !ws.camera_distance.is_finite()
+            || !ws.camera_yaw.is_finite()
+            || !ws.camera_pitch.is_finite()
+        {
+            return Err("Invalid workspace: camera fields must be finite numbers".into());
+        }
+        let norm = |p: &Option<PathBuf>| -> Option<PathBuf> {
+            p.as_ref()
+                .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        };
+        let ws_norm = norm(&ws.source_path);
+        let cur_norm = norm(&self.cloud.source_path);
+        if ws_norm != cur_norm {
+            return Err(format!(
+                "Workspace source_path ({:?}) does not match currently loaded cloud ({:?})",
+                ws.source_path, self.cloud.source_path
+            ));
+        }
+        // Validate every drafted polyline (R12 layer name + >=2 finite vertices) to prevent DXF injection.
+        let mut validated_drafts = DxfDocument::default();
+        for pl in &ws.drafted_polylines {
+            if pl.vertices.len() < 2
+                || !pl
+                    .vertices
+                    .iter()
+                    .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+            {
+                return Err(format!(
+                    "Invalid workspace drafted polyline on layer {:?}: requires >=2 finite vertices",
+                    pl.layer
+                ));
+            }
+            validated_drafts
+                .add_polyline(pl.layer.clone(), pl.vertices.clone(), pl.closed)
+                .map_err(|e| format!("Invalid workspace drafted polyline: {}", e))?;
+        }
+        // Validate every QA flag layer name (even 0-1 vertex flags) and finite coordinates.
+        for flag in &ws.qa_queue.flags {
+            let mut qa_check = DxfDocument::default();
+            qa_check
+                .add_polyline(flag.layer.clone(), vec![[0.0; 3], [1.0; 3]], false)
+                .map_err(|e| format!("Invalid workspace QA flag {}: {}", flag.id, e))?;
+            if !flag
+                .polyline_local
+                .iter()
+                .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+            {
+                return Err(format!("Invalid workspace QA flag {}: non-finite vertex", flag.id));
+            }
+        }
+        // Loading a workspace replaces the session cleanly; clear undo/redo so undo never
+        // produces a mixed camera/polyline state.
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.camera.target = glam::Vec3::from_array(ws.camera_target);
+        self.camera.distance = ws.camera_distance.clamp(1.0, 20_000.0);
+        self.camera.yaw = ws.camera_yaw;
+        self.camera.pitch = ws.camera_pitch.clamp(-1.52, 1.52);
+        self.class_mask = ws.class_mask;
+        self.show_grid = ws.show_grid;
+        self.overlay_hidden_layers = ws.overlay_hidden_layers.clone();
+        self.qa_queue = ws.qa_queue.clone();
+        self.drafted_polylines = validated_drafts.polylines;
+        self.draft_active.clear();
+        self.refresh_lines();
+        Ok(ws)
+    }
+
+    fn load_workspace_from_path(&mut self, path: &std::path::Path) -> Result<WorkspaceState, String> {
+        Self::validate_workspace_path(path)?;
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read workspace: {}", e))?;
+        let ws: WorkspaceState =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid workspace JSON: {}", e))?;
+        self.apply_workspace_state(ws)
     }
 
     fn sync_slice_to_profile(&mut self) {
@@ -855,6 +1171,12 @@ impl PccApp {
                     .fit_bounds(c.bounds.min_local, c.bounds.max_local);
                 self.color_mode = default_color_mode_for_cloud(&c);
                 self.highlight_class = None;
+                self.class_mask = u32::MAX;
+                self.measure_points.clear();
+                self.draft_active.clear();
+                self.drafted_polylines.clear();
+                self.undo_stack.clear();
+                self.redo_stack.clear();
                 self.profile_center_x = (c.bounds.min_local[0] + c.bounds.max_local[0]) * 0.5;
                 self.profile_sync_3d = false;
                 self.show_slicer = false;
@@ -923,6 +1245,12 @@ impl PccApp {
                     self.startup_load_pending = false;
                     self.camera.fit_bounds(bounds.min_local, bounds.max_local);
                     self.highlight_class = None;
+                    self.class_mask = u32::MAX;
+                    self.measure_points.clear();
+                    self.draft_active.clear();
+                    self.drafted_polylines.clear();
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
                     self.profile_center_x = (bounds.min_local[0] + bounds.max_local[0]) * 0.5;
                     self.profile_sync_3d = false;
                     self.show_slicer = false;
@@ -1286,6 +1614,11 @@ impl PccApp {
                     "origin_world": self.cloud.origin_world.to_array(),
                     "active_lens": lens,
                     "highlight_class": self.highlight_class,
+                    "class_mask": self.class_mask,
+                    "show_grid": self.show_grid,
+                    "measure_points": self.measure_points,
+                    "drafted_polylines_count": self.drafted_polylines.len(),
+                    "undo_depth": self.undo_stack.len(),
                     "profile_station_x": self.profile_center_x,
                     "profile_depth": self.profile_depth,
                     "profile_sync_3d": self.profile_sync_3d,
@@ -1405,6 +1738,38 @@ impl PccApp {
                         _ => return err(-32602, "Invalid step_profile: expected finite number"),
                     },
                 };
+                let parsed_class_mask: Option<u32> = match params.get("hidden_classes") {
+                    None => None,
+                    Some(Value::Null) => Some(u32::MAX),
+                    Some(Value::Array(arr)) => {
+                        let mut mask = u32::MAX;
+                        for item in arr {
+                            match item.as_u64() {
+                                Some(c) if c <= 31 => {
+                                    mask &= !(1u32 << (c as u32));
+                                }
+                                _ => {
+                                    return err(
+                                        -32602,
+                                        "Invalid hidden_classes: expected array of integers 0..=31",
+                                    );
+                                }
+                            }
+                        }
+                        Some(mask)
+                    }
+                    Some(_) => {
+                        return err(
+                            -32602,
+                            "Invalid hidden_classes: expected array of integers 0..=31 or null",
+                        );
+                    }
+                };
+                let parsed_show_grid = match params.get("show_grid") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => return err(-32602, "Invalid show_grid: expected boolean"),
+                };
 
                 // Phase 2: Apply all validated changes atomically.
                 let mut lines_dirty = false;
@@ -1413,6 +1778,13 @@ impl PccApp {
                 }
                 if let Some(hc) = parsed_highlight {
                     self.highlight_class = hc;
+                }
+                if let Some(mask) = parsed_class_mask {
+                    self.class_mask = mask;
+                }
+                if let Some(grid) = parsed_show_grid {
+                    self.show_grid = grid;
+                    lines_dirty = true;
                 }
                 if let Some(cam) = parsed_cam {
                     match cam {
@@ -1559,6 +1931,8 @@ impl PccApp {
                         Ok(q) => {
                             qa_count = q.flags.len();
                             self.qa_queue = q;
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
                             self.show_qa = true;
                         }
                         Err(e) => return err(-32000, &format!("Failed to load QA JSON: {}", e)),
@@ -1593,6 +1967,170 @@ impl PccApp {
                     self.external_agent_activity = None;
                 }
                 ok(json!({ "active": active }))
+            }
+            "pcc.measure" => {
+                let parse_pt3 = |v: &Value| -> Option<[f64; 3]> {
+                    let arr = v.as_array()?;
+                    if arr.len() != 3 {
+                        return None;
+                    }
+                    let x = arr[0].as_f64()?;
+                    let y = arr[1].as_f64()?;
+                    let z = arr[2].as_f64()?;
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        Some([x, y, z])
+                    } else {
+                        None
+                    }
+                };
+                if params.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+                    self.measure_points.clear();
+                    self.refresh_lines();
+                    return ok(json!({ "cleared": true }));
+                }
+                if let (Some(v1), Some(v2)) = (params.get("p1"), params.get("p2")) {
+                    let (Some(p1), Some(p2)) = (parse_pt3(v1), parse_pt3(v2)) else {
+                        return err(-32602, "Invalid params: p1 and p2 must be [x, y, z] finite numbers");
+                    };
+                    let d = measure_distance(p1, p2);
+                    return ok(serde_json::to_value(d).unwrap_or(Value::Null));
+                }
+                if let Some(pts_val) = params.get("points") {
+                    let Some(arr) = pts_val.as_array() else {
+                        return err(-32602, "Invalid params: 'points' must be an array of [x, y, z]");
+                    };
+                    let mut pts = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(p) = parse_pt3(item) else {
+                            return err(-32602, "Invalid params: every point must be [x, y, z] finite numbers");
+                        };
+                        pts.push(p);
+                    }
+                    let mut total_slope = 0.0f64;
+                    let mut total_horiz = 0.0f64;
+                    for seg in pts.windows(2) {
+                        let d = measure_distance(seg[0], seg[1]);
+                        total_slope += d.slope_dist;
+                        total_horiz += d.horiz_dist;
+                    }
+                    let area_2d = polygon_area_2d(&pts);
+                    return ok(json!({
+                        "point_count": pts.len(),
+                        "total_slope_dist": total_slope,
+                        "total_horiz_dist": total_horiz,
+                        "polygon_area_2d": area_2d,
+                    }));
+                }
+                let world_pts: Vec<[f64; 3]> =
+                    self.measure_points.iter().map(|m| m.world_xyz).collect();
+                let last_distance = if world_pts.len() >= 2 {
+                    let n = world_pts.len();
+                    Some(measure_distance(world_pts[n - 2], world_pts[n - 1]))
+                } else {
+                    None
+                };
+                let area_2d = polygon_area_2d(&world_pts);
+                ok(json!({
+                    "points": self.measure_points,
+                    "last_distance": last_distance,
+                    "polygon_area_2d": area_2d,
+                }))
+            }
+            "pcc.draft" => {
+                if params.get("undo").and_then(|v| v.as_bool()) == Some(true) {
+                    let undone = self.undo();
+                    return ok(json!({ "undone": undone, "drafted_count": self.drafted_polylines.len() }));
+                }
+                if params.get("redo").and_then(|v| v.as_bool()) == Some(true) {
+                    let redone = self.redo();
+                    return ok(json!({ "redone": redone, "drafted_count": self.drafted_polylines.len() }));
+                }
+                if params.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+                    self.push_undo_snapshot();
+                    self.drafted_polylines.clear();
+                    self.draft_active.clear();
+                    self.refresh_lines();
+                    return ok(json!({ "cleared": true, "drafted_count": 0 }));
+                }
+                let Some(layer) = params.get("layer").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'layer' or undo/redo/clear");
+                };
+                let Some(verts_arr) = params.get("vertices").and_then(|v| v.as_array()) else {
+                    return err(-32602, "Invalid params: expected array 'vertices' of [x, y, z]");
+                };
+                if verts_arr.len() < 2 {
+                    return err(-32602, "Invalid params: polyline requires at least 2 vertices");
+                }
+                let mut vertices = Vec::with_capacity(verts_arr.len());
+                for v in verts_arr {
+                    let Some(a) = v.as_array() else {
+                        return err(-32602, "Invalid vertex: expected [x, y, z]");
+                    };
+                    if a.len() != 3 {
+                        return err(-32602, "Invalid vertex: expected 3 coordinates [x, y, z]");
+                    }
+                    let (Some(x), Some(y), Some(z)) = (a[0].as_f64(), a[1].as_f64(), a[2].as_f64())
+                    else {
+                        return err(-32602, "Invalid vertex: coordinates must be numbers");
+                    };
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        return err(-32602, "Invalid vertex: coordinates must be finite");
+                    }
+                    vertices.push([x, y, z]);
+                }
+                let closed = params.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut check = DxfDocument::default();
+                if let Err(e) = check.add_polyline(layer, vertices, closed) {
+                    return err(-32602, &e.to_string());
+                }
+                self.push_undo_snapshot();
+                let vcount = check.polylines[0].vertices.len();
+                self.drafted_polylines.extend(check.polylines);
+                self.refresh_lines();
+                self.agent_toast = Some((format!("Drafted {} ({} pts)", layer, vcount), Instant::now()));
+                ok(json!({
+                    "added": true,
+                    "layer": layer,
+                    "vertex_count": vcount,
+                    "drafted_count": self.drafted_polylines.len(),
+                }))
+            }
+            "pcc.save_workspace" => {
+                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'path'");
+                };
+                if path_str.trim().is_empty() {
+                    return err(-32602, "Invalid params: 'path' cannot be empty");
+                }
+                match self.save_workspace_to_path(std::path::Path::new(path_str)) {
+                    Ok(()) => {
+                        self.status_msg = format!("Saved workspace to {}", path_str);
+                        self.agent_toast = Some(("Saved workspace".into(), Instant::now()));
+                        ok(json!({ "saved": true, "path": path_str }))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
+            "pcc.load_workspace" => {
+                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'path'");
+                };
+                if path_str.trim().is_empty() {
+                    return err(-32602, "Invalid params: 'path' cannot be empty");
+                }
+                match self.load_workspace_from_path(std::path::Path::new(path_str)) {
+                    Ok(ws) => {
+                        self.status_msg = format!("Loaded workspace from {}", path_str);
+                        self.agent_toast = Some(("Loaded workspace".into(), Instant::now()));
+                        ok(json!({
+                            "loaded": true,
+                            "path": path_str,
+                            "drafted_polylines": ws.drafted_polylines.len(),
+                            "qa_flags": ws.qa_queue.flags.len(),
+                        }))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
             }
             _ => err(-32601, "Method not found"),
         }
@@ -2088,14 +2626,49 @@ impl PccApp {
                 self.camera
                     .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
             }
+            egui::Key::M => {
+                self.measure_mode = !self.measure_mode;
+                if self.measure_mode {
+                    self.draft_mode = false;
+                    self.status_msg =
+                        "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
+                            .into();
+                } else {
+                    self.status_msg = "Measure mode OFF".into();
+                }
+            }
+            egui::Key::D => {
+                self.draft_mode = !self.draft_mode;
+                if self.draft_mode {
+                    self.measure_mode = false;
+                    self.status_msg = format!(
+                        "Draft mode ON ({}) · Left-click points, Enter to finish polyline",
+                        self.draft_layer
+                    );
+                } else {
+                    self.status_msg = "Draft mode OFF".into();
+                }
+            }
+            egui::Key::Enter if self.draft_mode => {
+                self.finish_active_draft();
+            }
+            egui::Key::Escape => {
+                if self.draft_mode && !self.draft_active.is_empty() {
+                    self.draft_active.clear();
+                    self.refresh_lines();
+                    self.status_msg = "Cleared active draft vertices".into();
+                } else if self.measure_mode && !self.measure_points.is_empty() {
+                    self.measure_points.clear();
+                    self.refresh_lines();
+                    self.status_msg = "Cleared measurement points".into();
+                }
+            }
             egui::Key::Q => self.show_qa = !self.show_qa,
             egui::Key::A if self.show_qa => {
-                self.qa_queue.set_active_status(QaStatus::Accepted);
-                qa_changed = true;
+                qa_changed = self.set_active_qa_status_with_undo(QaStatus::Accepted);
             }
             egui::Key::R if self.show_qa => {
-                self.qa_queue.set_active_status(QaStatus::Rejected);
-                qa_changed = true;
+                qa_changed = self.set_active_qa_status_with_undo(QaStatus::Rejected);
             }
             egui::Key::Space if self.show_qa => {
                 self.qa_queue.next_flag();
@@ -2118,7 +2691,7 @@ impl PccApp {
         self.status_msg = "Opening file picker…".into();
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
-                .add_filter("LiDAR Point Cloud", &["laz", "las"])
+                .add_filter("Point Cloud (.laz, .las, .ply)", &["laz", "las", "ply", "LAZ", "LAS", "PLY"])
                 .pick_file();
             let _ = tx.send(picked);
         });
@@ -2151,14 +2724,16 @@ impl PccApp {
     fn start_background_export(&mut self, out_path: PathBuf) {
         let cloud = self.cloud.clone();
         let qa = self.qa_queue.clone();
+        let drafted = self.drafted_polylines.clone();
         let (tx, rx) = mpsc::channel();
         self.status_msg = format!("Exporting {} on background worker…", out_path.display());
         self.export_rx = Some(rx);
 
         std::thread::spawn(move || {
             let res = (|| -> Result<String, String> {
-                let doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)
+                let mut doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)
                     .map_err(|e| format!("DXF build failed: {}", e))?;
+                doc.polylines.extend(drafted);
                 doc.write_dxf(&out_path)
                     .map_err(|e| format!("DXF export failed: {}", e))?;
                 let receipt_path = out_path.with_extension("receipt.json");
@@ -2240,6 +2815,23 @@ impl PccApp {
             self.color_mode = ColorMode::Elevation;
         } else if c == "color:asprs" {
             self.color_mode = ColorMode::AsprsClass;
+        } else if c == "measure" {
+            self.measure_mode = !self.measure_mode;
+            if self.measure_mode {
+                self.draft_mode = false;
+            }
+        } else if c == "draft" {
+            self.draft_mode = !self.draft_mode;
+            if self.draft_mode {
+                self.measure_mode = false;
+            }
+        } else if c == "undo" {
+            self.undo();
+        } else if c == "redo" {
+            self.redo();
+        } else if c == "grid" {
+            self.show_grid = !self.show_grid;
+            self.refresh_lines();
         } else if c == "slice" {
             self.show_slicer = !self.show_slicer;
             self.slice.enabled = self.show_slicer || self.profile_sync_3d;
@@ -2534,6 +3126,104 @@ impl PccApp {
                         }
                     });
             });
+    }
+
+    fn draw_measure_hud(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        if self.measure_points.is_empty() && !self.measure_mode {
+            return;
+        }
+        let pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 56.0);
+        let mut clear_clicked = false;
+        egui::Area::new(egui::Id::new("pcc_measure_hud"))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 20, 30, 236))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(245, 206, 66),
+                    ))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "MEASURE ({} pts)",
+                                    self.measure_points.len()
+                                ))
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 224, 96)),
+                            );
+                            if !self.measure_points.is_empty() && ui.small_button("Clear").clicked() {
+                                clear_clicked = true;
+                            }
+                        });
+                        if let Some(last) = self.measure_points.last() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "E {:.3} · N {:.3} · Z {:.3} {} (Cls {})",
+                                    last.world_xyz[0],
+                                    last.world_xyz[1],
+                                    last.world_xyz[2],
+                                    self.cloud.crs.units,
+                                    last.classification
+                                ))
+                                .small()
+                                .monospace(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Click any point on the cloud to measure")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        if self.measure_points.len() >= 2 {
+                            let n = self.measure_points.len();
+                            let d = measure_distance(
+                                self.measure_points[n - 2].world_xyz,
+                                self.measure_points[n - 1].world_xyz,
+                            );
+                            let grade_str = match d.grade_pct {
+                                Some(g) => format!("{:+.1}%", g),
+                                None => "vert".to_string(),
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "3D {:.3} · Horiz {:.3} · dZ {:+.3} {} · Grade {}",
+                                    d.slope_dist,
+                                    d.horiz_dist,
+                                    d.delta_z,
+                                    self.cloud.crs.units,
+                                    grade_str
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(160, 228, 255)),
+                            );
+                        }
+                        if self.measure_points.len() >= 3 {
+                            let wpts: Vec<[f64; 3]> =
+                                self.measure_points.iter().map(|m| m.world_xyz).collect();
+                            let area = polygon_area_2d(&wpts);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "2D Area: {:.2} sq {}",
+                                    area, self.cloud.crs.units
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(132, 236, 174)),
+                            );
+                        }
+                    });
+            });
+        if clear_clicked {
+            self.measure_points.clear();
+            self.refresh_lines();
+        }
     }
 
     fn draw_viewport_hud_pill(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
@@ -2980,9 +3670,12 @@ impl eframe::App for PccApp {
         // Global shortcuts — strictly guarded on `!ctx.wants_keyboard_input()` AND
         // `modifiers.is_none()` so typing or Cmd/Ctrl+A/R can NEVER silently record QA decisions.
         let wants_kb = ctx.wants_keyboard_input();
-        let (toggle_palette, toggle_copilot, pressed_keys, modifiers) = ctx.input(|i| {
+        let (toggle_palette, toggle_copilot, do_undo, do_redo, pressed_keys, modifiers) = ctx.input(|i| {
             let toggle = i.modifiers.command && i.key_pressed(egui::Key::K);
             let copilot = i.modifiers.command && i.key_pressed(egui::Key::I);
+            let undo = i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
+            let redo = (i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::Z))
+                || (i.modifiers.command && i.key_pressed(egui::Key::Y));
             let keys: Vec<egui::Key> = [
                 egui::Key::Num1,
                 egui::Key::Num2,
@@ -2991,6 +3684,10 @@ impl eframe::App for PccApp {
                 egui::Key::OpenBracket,
                 egui::Key::CloseBracket,
                 egui::Key::F,
+                egui::Key::M,
+                egui::Key::D,
+                egui::Key::Enter,
+                egui::Key::Escape,
                 egui::Key::Q,
                 egui::Key::A,
                 egui::Key::R,
@@ -2999,7 +3696,7 @@ impl eframe::App for PccApp {
             .into_iter()
             .filter(|&k| i.key_pressed(k))
             .collect();
-            (toggle, copilot, keys, i.modifiers)
+            (toggle, copilot, undo, redo, keys, i.modifiers)
         });
         if toggle_palette {
             self.show_palette = !self.show_palette;
@@ -3009,6 +3706,11 @@ impl eframe::App for PccApp {
             self.show_copilot = !self.show_copilot;
         }
         if !self.show_palette && !wants_kb {
+            if do_undo {
+                self.undo();
+            } else if do_redo {
+                self.redo();
+            }
             for k in pressed_keys {
                 self.handle_unmodified_key(k, modifiers);
             }
@@ -3085,7 +3787,83 @@ impl eframe::App for PccApp {
                         .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");
                     ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit LOD (16M)")
                         .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
+                    if ui
+                        .checkbox(&mut self.show_grid, "Ground Grid")
+                        .on_hover_text("Show or hide the 3D ground reference grid")
+                        .changed()
+                    {
+                        self.refresh_lines();
+                    }
                 });
+                let hidden_cnt = (!self.class_mask).count_ones();
+                let classes_label = if hidden_cnt == 0 {
+                    "Classes".to_string()
+                } else {
+                    format!("Classes ({} off)", hidden_cnt)
+                };
+                ui.menu_button(classes_label, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("All").clicked() {
+                            self.class_mask = u32::MAX;
+                        }
+                        if ui.small_button("Ground Only").clicked() {
+                            self.class_mask = 1u32 << 2;
+                        }
+                    });
+                    ui.separator();
+                    for &(cls_code, label) in ASPRS_CLASS_OPTIONS {
+                        let bit = 1u32 << (cls_code as u32);
+                        let mut vis = (self.class_mask & bit) != 0;
+                        if ui.checkbox(&mut vis, label).changed() {
+                            if vis {
+                                self.class_mask |= bit;
+                            } else {
+                                self.class_mask &= !bit;
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                if ui
+                    .toggle_value(&mut self.measure_mode, "Measure (M)")
+                    .on_hover_text("Click 3D cloud points to measure exact f64 E/N/Z, distance, grade%, and area")
+                    .changed()
+                    && self.measure_mode
+                {
+                    self.draft_mode = false;
+                }
+                if ui
+                    .toggle_value(&mut self.draft_mode, "Draft (D)")
+                    .on_hover_text("Click 3D cloud points to snap manual 3D polylines into the DXF export")
+                    .changed()
+                    && self.draft_mode
+                {
+                    self.measure_mode = false;
+                }
+                if self.draft_mode {
+                    egui::ComboBox::from_id_salt("pcc_draft_layer_combo")
+                        .selected_text(&self.draft_layer)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for &layer in DRAFT_LAYERS {
+                                ui.selectable_value(&mut self.draft_layer, layer.to_string(), layer);
+                            }
+                        });
+                    if ui
+                        .add_enabled(self.draft_active.len() >= 2, egui::Button::new("Finish"))
+                        .on_hover_text("Finish current polyline (Enter)")
+                        .clicked()
+                    {
+                        self.finish_active_draft();
+                    }
+                }
+                if ui
+                    .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                    .on_hover_text("Undo last draft or QA decision (Cmd/Ctrl+Z)")
+                    .clicked()
+                {
+                    self.undo();
+                }
                 if let Some(cls) = self.highlight_class {
                     ui.separator();
                     let cls_name = match cls {
@@ -3163,6 +3941,7 @@ impl eframe::App for PccApp {
                             )
                             .clicked()
                         {
+                            self.push_undo_snapshot();
                             let staged = std::mem::take(&mut self.pending_copilot_qa);
                             let mut applied = 0usize;
                             for (flag_id, status) in staged {
@@ -3398,8 +4177,8 @@ impl eframe::App for PccApp {
                                     .fill(egui::Color32::from_rgb(28, 92, 58)),
                             )
                             .clicked()
+                            && self.set_active_qa_status_with_undo(QaStatus::Accepted)
                         {
-                            self.qa_queue.set_active_status(QaStatus::Accepted);
                             self.refresh_lines();
                             self.focus_active_qa();
                         }
@@ -3409,8 +4188,8 @@ impl eframe::App for PccApp {
                                     .fill(egui::Color32::from_rgb(112, 38, 42)),
                             )
                             .clicked()
+                            && self.set_active_qa_status_with_undo(QaStatus::Rejected)
                         {
-                            self.qa_queue.set_active_status(QaStatus::Rejected);
                             self.refresh_lines();
                             self.focus_active_qa();
                         }
@@ -3509,7 +4288,10 @@ impl eframe::App for PccApp {
                                 self.pick_batch_files_rx = Some(rx);
                                 std::thread::spawn(move || {
                                     let picked = rfd::FileDialog::new()
-                                        .add_filter("LiDAR Point Clouds", &["las", "laz", "LAS", "LAZ"])
+                                        .add_filter(
+                                            "Point Clouds (.laz, .las, .ply)",
+                                            &["las", "laz", "ply", "LAS", "LAZ", "PLY"],
+                                        )
                                         .pick_files();
                                     let _ = tx.send(picked);
                                 });
@@ -3757,12 +4539,59 @@ impl eframe::App for PccApp {
                     self.cloud.bounds.min_local,
                     self.cloud.bounds.max_local,
                 );
+                if response.clicked_by(egui::PointerButton::Primary)
+                    && (self.measure_mode || self.draft_mode)
+                {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let sx = pos.x - rect.left();
+                        let sy = pos.y - rect.top();
+                        let (orig, dir) = self.camera.screen_ray(sx, sy, rect.width(), rect.height());
+                        let slice_bounds = self
+                            .slice
+                            .enabled
+                            .then_some((self.slice.min, self.slice.max));
+                        if let Some((_, pt)) = pick_nearest_point_to_ray(
+                            &self.cloud.points,
+                            orig,
+                            dir,
+                            0.015,
+                            self.class_mask,
+                            slice_bounds,
+                        ) {
+                            let m = PointMeasurement::from_gpu_point(pt, self.cloud.origin_world);
+                            if self.measure_mode {
+                                self.status_msg = format!(
+                                    "Picked E {:.3}, N {:.3}, Z {:.3} {} (ASPRS {})",
+                                    m.world_xyz[0],
+                                    m.world_xyz[1],
+                                    m.world_xyz[2],
+                                    self.cloud.crs.units,
+                                    m.classification
+                                );
+                                self.measure_points.push(m);
+                                self.refresh_lines();
+                            } else if self.draft_mode {
+                                self.draft_active.push(m.world_xyz);
+                                self.status_msg = format!(
+                                    "Draft {}: {} vertices (Enter or Finish to commit)",
+                                    self.draft_layer,
+                                    self.draft_active.len()
+                                );
+                                self.refresh_lines();
+                            }
+                        } else {
+                            self.status_msg = "No visible point under cursor".into();
+                        }
+                    }
+                }
+
                 let params = RenderParams {
                     view_proj: self.camera.view_proj(aspect),
                     viewport_size: [w, h],
                     point_size: eff_px * ppp,
                     color_mode: self.color_mode,
                     highlight_class: self.highlight_class,
+                    class_mask: self.class_mask,
                     interactive_lod,
                     edl_strength: if self.edl_enabled { 0.6 } else { 0.0 },
                     use_compute_raster: self.compute_raster,
@@ -3800,7 +4629,7 @@ impl eframe::App for PccApp {
                     painter.text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Drop .las or .laz point cloud to load instantly",
+                        "Drop .las, .laz, or .ply point cloud to load instantly",
                         egui::FontId::proportional(20.0),
                         egui::Color32::WHITE,
                     );
@@ -3809,6 +4638,7 @@ impl eframe::App for PccApp {
                 self.draw_coach_card(ctx, rect);
                 self.draw_lens_legend(ctx, rect);
                 self.draw_ai_activity_overlay(ctx, rect);
+                self.draw_measure_hud(ctx, rect);
                 self.draw_viewport_hud_pill(ctx, rect);
             });
 
@@ -3888,6 +4718,16 @@ mod tests {
             camera: OrbitCamera::default(),
             color_mode: ColorMode::Rgb,
             highlight_class: None,
+            class_mask: u32::MAX,
+            show_grid: true,
+            measure_mode: false,
+            measure_points: Vec::new(),
+            draft_mode: false,
+            draft_layer: "CURB".into(),
+            draft_active: Vec::new(),
+            drafted_polylines: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             point_size: 2.6,
             auto_point_size: true,
             edl_enabled: true,
@@ -4526,11 +5366,344 @@ mod tests {
             .unwrap();
         ov.add_polyline("MARKING", vec![[o.x, o.y + 1.0, o.z], [o.x + 5.0, o.y + 1.0, o.z]], false)
             .unwrap();
-        let all_lines = build_scene_lines(&app.cloud, &app.qa_queue, &app.slice, Some(&ov), &BTreeSet::new());
+        let all_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            Some(&ov),
+            &BTreeSet::new(),
+            true,
+            &[],
+            &[],
+            &[],
+        );
         let mut hidden = BTreeSet::new();
         hidden.insert("CURB".to_string());
-        let filtered_lines = build_scene_lines(&app.cloud, &app.qa_queue, &app.slice, Some(&ov), &hidden);
+        let filtered_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            Some(&ov),
+            &hidden,
+            true,
+            &[],
+            &[],
+            &[],
+        );
         assert!(filtered_lines.len() < all_lines.len());
+    }
+
+    #[test]
+    fn p0_rpcs_cover_class_mask_grid_measure_draft_undo_and_workspace_roundtrip() {
+        let mut app = test_app(false);
+
+        // 1. Multi-class bitmask & ground grid toggle via pcc.view (with atomic invalid rejection).
+        let view_ok = app
+            .handle_control_rpc(
+                json!(101),
+                "pcc.view",
+                &json!({"hidden_classes": [5, 6], "show_grid": false}),
+            )
+            .unwrap();
+        assert_eq!(view_ok["result"]["updated"], true);
+        assert_eq!(app.class_mask & (1u32 << 5), 0);
+        assert_eq!(app.class_mask & (1u32 << 6), 0);
+        assert_ne!(app.class_mask & (1u32 << 2), 0);
+        assert!(!app.show_grid);
+
+        // Out-of-range class code (>31) must reject atomically without mutating show_grid.
+        let view_bad = app
+            .handle_control_rpc(
+                json!(102),
+                "pcc.view",
+                &json!({"show_grid": true, "hidden_classes": [99]}),
+            )
+            .unwrap();
+        assert_eq!(view_bad["error"]["code"], -32602);
+        assert!(!app.show_grid);
+
+        // 2. Exact f64 measurement via pcc.measure (distance + polygon area).
+        let m_dist = app
+            .handle_control_rpc(
+                json!(103),
+                "pcc.measure",
+                &json!({"p1": [100.0, 200.0, 10.0], "p2": [103.0, 204.0, 11.0]}),
+            )
+            .unwrap();
+        assert!((m_dist["result"]["horiz_dist"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert!((m_dist["result"]["grade_pct"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+
+        let m_poly = app
+            .handle_control_rpc(
+                json!(104),
+                "pcc.measure",
+                &json!({"points": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 4.0, 0.0], [0.0, 4.0, 0.0]]}),
+            )
+            .unwrap();
+        assert!((m_poly["result"]["polygon_area_2d"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+
+        // 3. Manual 3D polyline drafting + Undo/Redo via pcc.draft.
+        let o = app.cloud.origin_world;
+        let d_ok = app
+            .handle_control_rpc(
+                json!(105),
+                "pcc.draft",
+                &json!({
+                    "layer": "CURB",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 12.0, o.y, o.z + 0.2]]
+                }),
+            )
+            .unwrap();
+        assert_eq!(d_ok["result"]["added"], true);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        // Invalid R12 layer name (spaces) must fail with -32602.
+        let d_bad = app
+            .handle_control_rpc(
+                json!(106),
+                "pcc.draft",
+                &json!({
+                    "layer": "BAD LAYER",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 1.0, o.y, o.z]]
+                }),
+            )
+            .unwrap();
+        assert_eq!(d_bad["error"]["code"], -32602);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        let u_res = app
+            .handle_control_rpc(json!(107), "pcc.draft", &json!({"undo": true}))
+            .unwrap();
+        assert_eq!(u_res["result"]["undone"], true);
+        assert_eq!(app.drafted_polylines.len(), 0);
+
+        let r_res = app
+            .handle_control_rpc(json!(108), "pcc.draft", &json!({"redo": true}))
+            .unwrap();
+        assert_eq!(r_res["result"]["redone"], true);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        // 4. Workspace save/load round-trip (.pcc.json).
+        let ws_path = std::env::temp_dir().join(format!(
+            "pcc_ws_test_{}.pcc.json",
+            std::process::id()
+        ));
+        let ws_str = ws_path.to_string_lossy().to_string();
+        let save_res = app
+            .handle_control_rpc(json!(109), "pcc.save_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(save_res["result"]["saved"], true);
+
+        // Reset app state, then restore from .pcc.json and verify full fidelity.
+        let mut app2 = test_app(false);
+        assert!(app2.show_grid);
+        assert_eq!(app2.drafted_polylines.len(), 0);
+        let load_res = app2
+            .handle_control_rpc(json!(110), "pcc.load_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(load_res["result"]["loaded"], true);
+        assert!(!app2.show_grid);
+        assert_eq!(app2.class_mask, app.class_mask);
+        assert_eq!(app2.drafted_polylines.len(), 1);
+        assert_eq!(app2.drafted_polylines[0].layer, "CURB");
+
+        // Reject non-.pcc.json workspace path.
+        let bad_ext = app
+            .handle_control_rpc(
+                json!(111),
+                "pcc.save_workspace",
+                &json!({"path": "/tmp/not_a_workspace.txt"}),
+            )
+            .unwrap();
+        assert_eq!(bad_ext["error"]["code"], -32000);
+
+        // Reject mismatched source_path: both Some(a) vs Some(b) AND Some(a) vs None (demo cloud).
+        let mut ws_mismatch = serde_json::from_str::<WorkspaceState>(
+            &std::fs::read_to_string(&ws_path).unwrap(),
+        )
+        .unwrap();
+        ws_mismatch.source_path = Some(PathBuf::from("/tmp/cloud_b.laz"));
+        std::fs::write(&ws_path, serde_json::to_string(&ws_mismatch).unwrap()).unwrap();
+        // Loaded into demo cloud (source_path = None) must be rejected.
+        app2.cloud.source_path = None;
+        let mm_demo = app2
+            .handle_control_rpc(json!(112), "pcc.load_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(mm_demo["error"]["code"], -32000);
+        assert!(mm_demo["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source_path"));
+
+        // Loaded into different file cloud must also be rejected.
+        app2.cloud.source_path = Some(PathBuf::from("/tmp/cloud_a.laz"));
+        let mm_res = app2
+            .handle_control_rpc(json!(113), "pcc.load_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(mm_res["error"]["code"], -32000);
+        assert!(mm_res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source_path"));
+
+        // Direct finite check on struct-level NaN and Inf must reject with "finite".
+        let mut ws_inf = ws_mismatch;
+        ws_inf.source_path = Some(PathBuf::from("/tmp/cloud_a.laz"));
+        ws_inf.camera_yaw = f32::INFINITY;
+        let err_inf = app2.apply_workspace_state(ws_inf.clone()).unwrap_err();
+        assert!(err_inf.contains("finite"), "expected 'finite' error, got: {}", err_inf);
+        ws_inf.camera_yaw = f32::NAN;
+        let err_nan = app2.apply_workspace_state(ws_inf).unwrap_err();
+        assert!(err_nan.contains("finite"), "expected 'finite' error, got: {}", err_nan);
+
+        // Symlinked .pcc.json must be refused on load as well as save.
+        #[cfg(unix)]
+        {
+            let sym_path = std::env::temp_dir().join(format!(
+                "pcc_ws_sym_{}.pcc.json",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sym_path);
+            std::os::unix::fs::symlink(&ws_path, &sym_path).unwrap();
+            let sym_res = app2
+                .handle_control_rpc(
+                    json!(114),
+                    "pcc.load_workspace",
+                    &json!({"path": sym_path.to_string_lossy()}),
+                )
+                .unwrap();
+            assert_eq!(sym_res["error"]["code"], -32000);
+            assert!(sym_res["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("symlink"));
+            let _ = std::fs::remove_file(&sym_path);
+        }
+
+        let _ = std::fs::remove_file(&ws_path);
+    }
+
+    #[test]
+    fn load_workspace_rejects_invalid_draft_layer_and_vertices() {
+        let mut app = test_app(false);
+        let ws_bad_layer = WorkspaceState {
+            version: 1,
+            source_path: None,
+            camera_target: [0.0, 0.0, 0.0],
+            camera_distance: 50.0,
+            camera_yaw: -0.75,
+            camera_pitch: 0.5,
+            class_mask: u32::MAX,
+            show_grid: true,
+            overlay_hidden_layers: BTreeSet::new(),
+            qa_queue: QaQueue::default(),
+            drafted_polylines: vec![DxfPolyline3d {
+                layer: "X\n0\nEOF".into(),
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                closed: false,
+            }],
+        };
+        assert!(app.apply_workspace_state(ws_bad_layer).is_err());
+
+        let ws_short_verts = WorkspaceState {
+            version: 1,
+            source_path: None,
+            camera_target: [0.0, 0.0, 0.0],
+            camera_distance: 50.0,
+            camera_yaw: -0.75,
+            camera_pitch: 0.5,
+            class_mask: u32::MAX,
+            show_grid: true,
+            overlay_hidden_layers: BTreeSet::new(),
+            qa_queue: QaQueue::default(),
+            drafted_polylines: vec![DxfPolyline3d {
+                layer: "CURB".into(),
+                vertices: vec![[0.0, 0.0, 0.0]],
+                closed: false,
+            }],
+        };
+        assert!(app.apply_workspace_state(ws_short_verts).is_err());
+
+        // Even a 0-vertex QA flag with an invalid layer name must be rejected.
+        let ws_bad_qa_layer = WorkspaceState {
+            version: 1,
+            source_path: None,
+            camera_target: [0.0, 0.0, 0.0],
+            camera_distance: 50.0,
+            camera_yaw: -0.75,
+            camera_pitch: 0.5,
+            class_mask: u32::MAX,
+            show_grid: true,
+            overlay_hidden_layers: BTreeSet::new(),
+            qa_queue: QaQueue {
+                flags: vec![QaFlag {
+                    id: "QA-INJ".into(),
+                    layer: "X\n0\nEOF".into(),
+                    reason: "bad".into(),
+                    confidence: 0.5,
+                    pos_local: [0.0, 0.0, 0.0],
+                    polyline_local: Vec::new(),
+                    status: QaStatus::Pending,
+                }],
+                active_index: 0,
+            },
+            drafted_polylines: Vec::new(),
+        };
+        assert!(app.apply_workspace_state(ws_bad_qa_layer).is_err());
+    }
+
+    #[test]
+    fn undo_does_not_resurrect_flags_from_replaced_qa_queue() {
+        let mut app = test_app(false);
+        // Accept QA-001 -> pushes 1 undo snapshot; repeating A on already-accepted QA-001 is a no-op.
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Accepted));
+        assert_eq!(app.undo_stack.len(), 1);
+        app.qa_queue.active_index = 0;
+        assert!(!app.set_active_qa_status_with_undo(QaStatus::Accepted));
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Replacing the QA queue via pcc.load_overlay clears stale undo snapshots so Ctrl+Z
+        // cannot resurrect old flags.
+        let qa_path = std::env::temp_dir().join(format!("pcc_qa_replace_{}.json", std::process::id()));
+        std::fs::write(&qa_path, r#"{"flagged":[]}"#).unwrap();
+        let res = app
+            .handle_control_rpc(
+                json!(201),
+                "pcc.load_overlay",
+                &json!({"qa_json_path": qa_path.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(res["result"]["loaded"], true);
+        assert!(!app.undo());
+        assert!(app.qa_queue.flags.is_empty());
+        let _ = std::fs::remove_file(&qa_path);
+    }
+
+    #[test]
+    fn undo_after_load_workspace_restores_consistent_state() {
+        let mut app = test_app(false);
+        let ws = WorkspaceState {
+            version: 1,
+            source_path: None,
+            camera_target: [1.0, 2.0, 3.0],
+            camera_distance: 40.0,
+            camera_yaw: 0.25,
+            camera_pitch: 0.4,
+            class_mask: u32::MAX & !(1u32 << 5),
+            show_grid: false,
+            overlay_hidden_layers: BTreeSet::new(),
+            qa_queue: QaQueue::default(),
+            drafted_polylines: vec![DxfPolyline3d {
+                layer: "CURB".into(),
+                vertices: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+                closed: false,
+            }],
+        };
+        app.apply_workspace_state(ws).unwrap();
+        // Undo immediately after workspace load must be a no-op (never leaves mixed camera/draft state).
+        assert!(!app.undo());
+        assert_eq!(app.drafted_polylines.len(), 1);
+        assert!(!app.show_grid);
     }
 
     #[test]
