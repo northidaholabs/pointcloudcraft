@@ -15,6 +15,9 @@ pub enum PccAction {
     SetColorMode {
         mode: ColorModeArg,
     },
+    HighlightClass {
+        class: Option<u8>,
+    },
     SetCameraView {
         view: CameraViewArg,
     },
@@ -207,6 +210,7 @@ Respond ONLY with a valid JSON object matching this exact schema (no prose outsi
   "reply": "Short, clear surveyor-grade response (1-2 sentences)",
   "actions": [
     {"type": "SetColorMode", "mode": "rgb" | "intensity" | "elevation" | "asprs"},
+    {"type": "HighlightClass", "class": 15 | null},
     {"type": "SetCameraView", "view": "top" | "iso" | "front" | "fit"},
     {"type": "FocusQaFlag", "id": "QA-001"},
     {"type": "AcceptQa"},

@@ -472,6 +472,7 @@ struct PccApp {
     startup_load_pending: bool,
     camera: OrbitCamera,
     color_mode: ColorMode,
+    highlight_class: Option<u8>,
     point_size: f32,
     slice: SliceBox,
     show_slicer: bool,
@@ -582,6 +583,7 @@ impl PccApp {
             startup_load_pending: has_initial,
             camera,
             color_mode: ColorMode::Rgb,
+            highlight_class: None,
             point_size: 2.6,
             slice,
             show_slicer: false,
@@ -881,6 +883,9 @@ impl PccApp {
                         ColorModeArg::Asprs => ColorMode::AsprsClass,
                     };
                 }
+                PccAction::HighlightClass { class } => {
+                    self.highlight_class = class;
+                }
                 PccAction::SetCameraView { view } => match view {
                     CameraViewArg::Top => self.camera.set_top_view(),
                     CameraViewArg::Iso => self.camera.set_iso_view(),
@@ -984,6 +989,7 @@ impl PccApp {
                     "crs": self.cloud.crs,
                     "origin_world": self.cloud.origin_world.to_array(),
                     "active_lens": lens,
+                    "highlight_class": self.highlight_class,
                     "profile_station_x": self.profile_center_x,
                     "profile_depth": self.profile_depth,
                     "profile_sync_3d": self.profile_sync_3d,
@@ -1023,6 +1029,46 @@ impl PccApp {
                         }
                     },
                     Some(_) => return err(-32602, "Invalid lens: expected string"),
+                };
+                let parsed_highlight: Option<Option<u8>> = match params.get("highlight_class") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::Number(n)) => match n.as_u64() {
+                        Some(v) if v <= 255 => Some(Some(v as u8)),
+                        _ => {
+                            return err(
+                                -32602,
+                                "Invalid highlight_class: expected integer 0..=255, class name, or null",
+                            );
+                        }
+                    },
+                    Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "none" | "off" | "clear" | "" => Some(None),
+                        "ground" => Some(Some(2)),
+                        "low_veg" | "low-veg" => Some(Some(3)),
+                        "med_veg" | "med-veg" => Some(Some(4)),
+                        "veg" | "vegetation" | "high_veg" | "high-veg" | "trees" => Some(Some(5)),
+                        "building" | "buildings" => Some(Some(6)),
+                        "water" => Some(Some(9)),
+                        "road" | "roads" | "pavement" => Some(Some(11)),
+                        "wire" | "wires" | "conductor" => Some(Some(14)),
+                        "pole" | "poles" | "tower" | "towers" => Some(Some(15)),
+                        other => match other.parse::<u8>() {
+                            Ok(v) => Some(Some(v)),
+                            Err(_) => {
+                                return err(
+                                    -32602,
+                                    "Invalid highlight_class (expected 0..=255, poles|ground|road|veg|building|water|wire|clear, or null)",
+                                );
+                            }
+                        },
+                    },
+                    Some(_) => {
+                        return err(
+                            -32602,
+                            "Invalid highlight_class: expected integer 0..=255, string, or null",
+                        );
+                    }
                 };
                 let parsed_cam = match params.get("camera") {
                     None | Some(Value::Null) => None,
@@ -1067,6 +1113,9 @@ impl PccApp {
                 let mut lines_dirty = false;
                 if let Some(lens) = parsed_lens {
                     self.color_mode = lens;
+                }
+                if let Some(hc) = parsed_highlight {
+                    self.highlight_class = hc;
                 }
                 if let Some(cam) = parsed_cam {
                     match cam {
@@ -2251,6 +2300,36 @@ impl eframe::App for PccApp {
 
                 ui.separator();
                 ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Point px"));
+                if let Some(cls) = self.highlight_class {
+                    ui.separator();
+                    let cls_name = match cls {
+                        2 => "Ground",
+                        3 => "Low Veg",
+                        4 => "Med Veg",
+                        5 => "Veg",
+                        6 => "Building",
+                        9 => "Water",
+                        11 => "Road",
+                        14 => "Wire",
+                        15 => "Pole",
+                        _ => "Class",
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!("Spotlight: {} ({}) [x]", cls_name, cls))
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(255, 200, 120)),
+                            )
+                            .fill(egui::Color32::from_rgb(72, 42, 16)),
+                        )
+                        .on_hover_text("Click to clear ASPRS class spotlight")
+                        .clicked()
+                    {
+                        self.highlight_class = None;
+                    }
+                }
             });
             if self.show_copilot {
                 ui.add_space(3.0);
@@ -2651,6 +2730,7 @@ impl eframe::App for PccApp {
                     viewport_size: [w, h],
                     point_size: self.point_size * ppp,
                     color_mode: self.color_mode,
+                    highlight_class: self.highlight_class,
                     z_min: self.cloud.bounds.min_local[2],
                     z_max: self.cloud.bounds.max_local[2],
                     slice: self.slice,
@@ -2752,6 +2832,7 @@ mod tests {
             startup_load_pending: startup_pending,
             camera: OrbitCamera::default(),
             color_mode: ColorMode::Rgb,
+            highlight_class: None,
             point_size: 2.6,
             slice: SliceBox::default(),
             show_slicer: false,
@@ -3234,6 +3315,30 @@ mod tests {
             .unwrap();
         assert_eq!(bad_combo["error"]["code"], -32602);
         assert_eq!(app.color_mode, ColorMode::Rgb);
+
+        // Class spotlight via friendly name, numeric code, clear, and atomic invalid rejection.
+        let spot = app
+            .handle_control_rpc(json!(6), "pcc.view", &json!({"highlight_class": "poles"}))
+            .unwrap();
+        assert_eq!(spot["result"]["updated"], true);
+        assert_eq!(app.highlight_class, Some(15));
+
+        let bad_spot = app
+            .handle_control_rpc(
+                json!(7),
+                "pcc.view",
+                &json!({"lens": "elevation", "highlight_class": "bogus"}),
+            )
+            .unwrap();
+        assert_eq!(bad_spot["error"]["code"], -32602);
+        assert_eq!(app.color_mode, ColorMode::Rgb);
+        assert_eq!(app.highlight_class, Some(15));
+
+        let clear = app
+            .handle_control_rpc(json!(8), "pcc.view", &json!({"highlight_class": null}))
+            .unwrap();
+        assert_eq!(clear["result"]["updated"], true);
+        assert_eq!(app.highlight_class, None);
     }
 
     #[test]

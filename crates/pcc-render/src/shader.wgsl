@@ -6,7 +6,7 @@ struct Uniforms {
     z_min: f32,
     z_max: f32,
     slice_enabled: u32,
-    _pad0: u32,
+    highlight_class: u32,
     slice_min: vec4<f32>,
     slice_max: vec4<f32>,
 };
@@ -80,20 +80,35 @@ fn vs_points(
     );
     let corner = corners[vid];
     let clip = u.view_proj * vec4<f32>(inst.pos, 1.0);
-    let pixel_offset = corner * (u.point_size / max(u.viewport_size, vec2<f32>(1.0)));
+    let spotlight_on = u.highlight_class != 0xFFFFFFFFu;
+    let is_spotlight = spotlight_on && (inst.classification == u.highlight_class);
+    let size_mul = select(select(1.0, 0.78, spotlight_on), 1.85, is_spotlight);
+    let pixel_offset = corner * ((u.point_size * size_mul) / max(u.viewport_size, vec2<f32>(1.0)));
     out.clip_pos = vec4<f32>(clip.xy + pixel_offset * clip.w, clip.z, clip.w);
     out.quad_uv = corner;
 
+    var base_color: vec3<f32>;
     if (u.color_mode == 0u) {
-        out.color = inst.rgba.rgb;
+        base_color = inst.rgba.rgb;
     } else if (u.color_mode == 1u) {
         let v = clamp(inst.intensity, 0.05, 1.0);
-        out.color = vec3<f32>(v, v, v);
+        base_color = vec3<f32>(v, v, v);
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
-        out.color = elevation_ramp((inst.pos.z - u.z_min) / denom);
+        base_color = elevation_ramp((inst.pos.z - u.z_min) / denom);
     } else {
-        out.color = asprs_color(inst.classification);
+        base_color = asprs_color(inst.classification);
+    }
+
+    if (spotlight_on) {
+        if (is_spotlight) {
+            out.color = clamp(asprs_color(inst.classification) * 1.25 + vec3<f32>(0.08, 0.04, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            let luma = dot(base_color, vec3<f32>(0.299, 0.587, 0.114));
+            out.color = vec3<f32>(luma * 0.20 + 0.03, luma * 0.22 + 0.04, luma * 0.26 + 0.05);
+        }
+    } else {
+        out.color = base_color;
     }
     return out;
 }

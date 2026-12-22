@@ -60,6 +60,7 @@ pub struct RenderParams {
     pub viewport_size: [u32; 2],
     pub point_size: f32,
     pub color_mode: ColorMode,
+    pub highlight_class: Option<u8>,
     pub z_min: f32,
     pub z_max: f32,
     pub slice: SliceBox,
@@ -75,7 +76,7 @@ struct UniformsGpu {
     z_min: f32,
     z_max: f32,
     slice_enabled: u32,
-    _pad0: u32,
+    highlight_class: u32,
     slice_min: [f32; 4],
     slice_max: [f32; 4],
 }
@@ -618,7 +619,7 @@ impl PointCloudRenderer {
             z_min: params.z_min,
             z_max: params.z_max,
             slice_enabled: if params.slice.enabled { 1 } else { 0 },
-            _pad0: 0,
+            highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
             slice_min: [params.slice.min[0], params.slice.min[1], params.slice.min[2], 0.0],
             slice_max: [params.slice.max[0], params.slice.max[1], params.slice.max[2], 0.0],
         };
@@ -888,6 +889,7 @@ mod tests {
             viewport_size: [320, 240],
             point_size: 2.5,
             color_mode: ColorMode::AsprsClass,
+            highlight_class: None,
             z_min: cloud.bounds.min_local[2],
             z_max: cloud.bounds.max_local[2],
             slice,
@@ -908,6 +910,26 @@ mod tests {
             non_bg > 1_000,
             "expected >1000 rendered point/grid pixels, got {}",
             non_bg
+        );
+
+        // Verify GPU Class Spotlight (`highlight_class: Some(15)` for Poles) changes output
+        // by dimming non-pole points and boosting orange pole pixels.
+        let mut spot_params = params;
+        spot_params.highlight_class = Some(15);
+        spot_params.slice.enabled = false;
+        let mut enc2 = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc2, &spot_params);
+        queue.submit(Some(enc2.finish()));
+        let (_, _, rgba_spot) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        assert_ne!(rgba, rgba_spot);
+        let orange_pixels = rgba_spot
+            .chunks_exact(4)
+            .filter(|px| px[0] > 200 && px[1] > 120 && px[2] < 130)
+            .count();
+        assert!(
+            orange_pixels > 50,
+            "expected >50 bright orange spotlight pole pixels, got {}",
+            orange_pixels
         );
     }
 }

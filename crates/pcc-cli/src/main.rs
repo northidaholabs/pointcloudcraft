@@ -195,11 +195,12 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_live_view",
-                        "description": "Control the live PointCloudCraft 3D viewport (lens: rgb|intensity|elevation|asprs, camera: top|iso|front|fit, focus_qa: QA-001, sync_3d: bool, step_profile: float).",
+                        "description": "Control the live PointCloudCraft 3D viewport (lens: rgb|intensity|elevation|asprs, highlight_class: ASPRS class number 0-255 or name like 'poles'|'ground'|'road'|'veg'|'building'|'water'|'wire'|'clear'|null, camera: top|iso|front|fit, focus_qa: QA-001, sync_3d: bool, step_profile: float).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "lens": { "type": "string" },
+                                "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
                                 "camera": { "type": "string" },
                                 "focus_qa": { "type": "string" },
                                 "sync_3d": { "type": "boolean" },
