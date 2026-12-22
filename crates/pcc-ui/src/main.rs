@@ -13,6 +13,7 @@ use pcc_render::{
     ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, RenderParams, SliceBox,
 };
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -275,11 +276,24 @@ fn build_scene_lines(
     qa: &QaQueue,
     slice: &SliceBox,
     overlay_dxf: Option<&DxfDocument>,
+    hidden_layers: &BTreeSet<String>,
 ) -> Arc<[LineVertexGpu]> {
     let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
 
     if let Some(ov) = overlay_dxf {
-        lines.extend(build_dxf_overlay_lines(ov, cloud.origin_world));
+        if hidden_layers.is_empty() {
+            lines.extend(build_dxf_overlay_lines(ov, cloud.origin_world));
+        } else {
+            let filtered = DxfDocument {
+                polylines: ov
+                    .polylines
+                    .iter()
+                    .filter(|pl| !hidden_layers.contains(&pl.layer))
+                    .cloned()
+                    .collect(),
+            };
+            lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
+        }
     }
 
     if let Ok(doc) = DxfDocument::from_cloud_and_qa(cloud, qa) {
@@ -566,6 +580,7 @@ struct PccApp {
     show_qa: bool,
     qa_queue: QaQueue,
     overlay_dxf: Option<DxfDocument>,
+    overlay_hidden_layers: BTreeSet<String>,
     show_palette: bool,
     palette_query: String,
     show_copilot: bool,
@@ -670,7 +685,7 @@ impl PccApp {
         let pending_lines_upload = if has_initial {
             Some(Arc::from(Vec::new()))
         } else {
-            Some(build_scene_lines(&cloud, &qa_queue, &slice, None))
+            Some(build_scene_lines(&cloud, &qa_queue, &slice, None, &BTreeSet::new()))
         };
 
         let (control_port, control_rx) = match spawn_control_server(
@@ -708,6 +723,7 @@ impl PccApp {
             show_qa: true,
             qa_queue,
             overlay_dxf: None,
+            overlay_hidden_layers: BTreeSet::new(),
             show_palette: false,
             palette_query: String::new(),
             show_copilot: false,
@@ -770,6 +786,7 @@ impl PccApp {
             &self.qa_queue,
             &self.slice,
             self.overlay_dxf.as_ref(),
+            &self.overlay_hidden_layers,
         ));
     }
 
@@ -849,6 +866,7 @@ impl PccApp {
                 self.pending_gpu_upload = Some(Arc::clone(&c.points));
                 self.qa_queue = QaQueue::default();
                 self.overlay_dxf = None;
+                self.overlay_hidden_layers.clear();
                 self.pending_copilot_qa.clear();
                 self.exported_once = false;
                 self.status_msg = format!(
@@ -915,6 +933,7 @@ impl PccApp {
                     };
                     self.qa_queue = QaQueue::default();
                     self.overlay_dxf = None;
+                    self.overlay_hidden_layers.clear();
                     self.pending_copilot_qa.clear();
                     self.exported_once = false;
                     self.pending_gpu_upload = None;
@@ -1529,6 +1548,7 @@ impl PccApp {
                         Ok(doc) => {
                             poly_count = doc.polylines.len();
                             self.overlay_dxf = Some(doc);
+                            self.overlay_hidden_layers.clear();
                         }
                         Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
                     }
@@ -3247,6 +3267,46 @@ impl eframe::App for PccApp {
                     let progress = (accepted + rejected) as f32 / total as f32;
 
                     ui.heading("Glass-Box QA Queue");
+                    if let Some(ov) = &self.overlay_dxf {
+                        let mut layer_counts: BTreeMap<String, usize> = BTreeMap::new();
+                        for pl in &ov.polylines {
+                            *layer_counts.entry(pl.layer.clone()).or_insert(0) += 1;
+                        }
+                        let mut clear_overlay = false;
+                        let mut layers_changed = false;
+                        egui::CollapsingHeader::new(format!(
+                            "CAD Overlay Layers ({} polylines)",
+                            ov.polylines.len()
+                        ))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (layer, count) in &layer_counts {
+                                let mut visible = !self.overlay_hidden_layers.contains(layer);
+                                if ui
+                                    .checkbox(&mut visible, format!("{} ({})", layer, count))
+                                    .changed()
+                                {
+                                    if visible {
+                                        self.overlay_hidden_layers.remove(layer);
+                                    } else {
+                                        self.overlay_hidden_layers.insert(layer.clone());
+                                    }
+                                    layers_changed = true;
+                                }
+                            }
+                            if ui.small_button("Clear Overlay").clicked() {
+                                clear_overlay = true;
+                            }
+                        });
+                        if clear_overlay {
+                            self.overlay_dxf = None;
+                            self.overlay_hidden_layers.clear();
+                            self.refresh_lines();
+                        } else if layers_changed {
+                            self.refresh_lines();
+                        }
+                        ui.separator();
+                    }
                     ui.add(egui::ProgressBar::new(progress).text(format!(
                         "{}/{} reviewed · {} pending",
                         accepted + rejected,
@@ -3844,6 +3904,7 @@ mod tests {
             show_qa: true,
             qa_queue: QaQueue::demo_corridor_flags(),
             overlay_dxf: None,
+            overlay_hidden_layers: BTreeSet::new(),
             show_palette: false,
             palette_query: String::new(),
             show_copilot: false,
@@ -4457,6 +4518,19 @@ mod tests {
             .unwrap();
         assert_eq!(overlap["error"]["code"], -32000);
         app.batch_rx = None;
+
+        // Per-layer CAD overlay filtering skips hidden layers deterministically.
+        let mut ov = DxfDocument::default();
+        let o = app.cloud.origin_world;
+        ov.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]], false)
+            .unwrap();
+        ov.add_polyline("MARKING", vec![[o.x, o.y + 1.0, o.z], [o.x + 5.0, o.y + 1.0, o.z]], false)
+            .unwrap();
+        let all_lines = build_scene_lines(&app.cloud, &app.qa_queue, &app.slice, Some(&ov), &BTreeSet::new());
+        let mut hidden = BTreeSet::new();
+        hidden.insert("CURB".to_string());
+        let filtered_lines = build_scene_lines(&app.cloud, &app.qa_queue, &app.slice, Some(&ov), &hidden);
+        assert!(filtered_lines.len() < all_lines.len());
     }
 
     #[test]
