@@ -631,5 +631,34 @@ mod tests {
         let pf_flat = preflight_narrow_ai(&flat, NarrowAiWorkflow::Canopy);
         assert!(!pf_flat.ok);
         assert!(pf_flat.blocking_reason.unwrap().contains("too flat"));
+
+        // >75% vegetation with 0 road points blocks Roadway Extraction AI.
+        let mut forest = PointCloud::demo_corridor();
+        forest.has_classifications = true;
+        forest.points = std::sync::Arc::new(vec![
+            crate::CloudPointGpu::new([0.0, 0.0, 10.0], 0.5, [0, 200, 0, 255], 5);
+            100
+        ]);
+        let pf_forest = preflight_narrow_ai(&forest, NarrowAiWorkflow::Corridor);
+        assert!(!pf_forest.ok);
+        assert!(pf_forest.blocking_reason.unwrap().contains("forest stand"));
+
+        // Classified road/building-only cloud (0 veg) blocks Canopy & Tree AI.
+        let mut road_only = PointCloud::demo_corridor();
+        road_only.has_classifications = true;
+        road_only.points = std::sync::Arc::new(vec![
+            crate::CloudPointGpu::new([0.0, 0.0, 5.0], 0.5, [100, 100, 100, 255], 11);
+            100
+        ]);
+        let pf_road = preflight_narrow_ai(&road_only, NarrowAiWorkflow::Canopy);
+        assert!(!pf_road.ok);
+        assert!(pf_road.blocking_reason.unwrap().contains("built roadway"));
+
+        // Unknown CRS units emits a non-blocking warning.
+        let mut unk_crs = PointCloud::demo_corridor();
+        unk_crs.crs.units = "unknown".into();
+        let pf_unk = preflight_narrow_ai(&unk_crs, NarrowAiWorkflow::Corridor);
+        assert!(pf_unk.ok);
+        assert!(pf_unk.warnings.iter().any(|w| w.contains("unknown")));
     }
 }

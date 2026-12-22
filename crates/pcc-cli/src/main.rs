@@ -522,7 +522,8 @@ mod tests {
         assert_eq!(list["id"], 7);
         let tools = list["result"]["tools"].as_array().unwrap();
         assert!(tools.len() >= 14);
-        assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"
+            && t["inputSchema"]["properties"]["force"]["type"] == "boolean"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_status"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_measure"));

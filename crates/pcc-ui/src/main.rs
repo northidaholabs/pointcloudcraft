@@ -694,6 +694,14 @@ struct ExternalAgentActivity {
     ttl: Duration,
 }
 
+fn format_external_activity_label(act: &ExternalAgentActivity, current_cloud: &str) -> String {
+    if act.cloud_name == current_cloud {
+        act.label.clone()
+    } else {
+        format!("{} (for {})", act.label, act.cloud_name)
+    }
+}
+
 struct InFlightProfile {
     key: ProfileCacheKey,
     cancel: Arc<AtomicBool>,
@@ -1666,6 +1674,7 @@ impl PccApp {
                 "control_port": self.control_port,
             })),
             "pcc.state" => {
+                self.expire_stale_external_activity(Instant::now());
                 let (pending, accepted, rejected) = self.qa_queue.counts();
                 let lens = match self.color_mode {
                     ColorMode::Rgb => "rgb",
@@ -2526,17 +2535,21 @@ impl PccApp {
         }
     }
 
+    fn expire_stale_external_activity(&mut self, now: Instant) {
+        if let Some(act) = &self.external_agent_activity {
+            if now.saturating_duration_since(act.last_heartbeat) >= act.ttl {
+                self.external_agent_activity = None;
+            }
+        }
+    }
+
     /// Top-center floating AI Activity Island + subtle breathing viewport border.
     /// Zero footprint when idle; never collides with Top-Left Guide, Top-Right Legend/Drawer,
     /// or Bottom-Center Camera Pill.
     fn draw_ai_activity_overlay(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
         const AGENT_TOAST_TTL: Duration = Duration::from_secs(3);
         let now = Instant::now();
-        if let Some(act) = &self.external_agent_activity {
-            if now.saturating_duration_since(act.last_heartbeat) >= act.ttl {
-                self.external_agent_activity = None;
-            }
-        }
+        self.expire_stale_external_activity(now);
         if let Some((_, t)) = &self.agent_toast {
             if now.saturating_duration_since(*t) >= AGENT_TOAST_TTL {
                 self.agent_toast = None;
@@ -2576,12 +2589,11 @@ impl PccApp {
                 true,
             ))
         } else if let Some(act) = &self.external_agent_activity {
-            let display = if act.cloud_name == self.cloud.name {
-                act.label.clone()
-            } else {
-                format!("{} (for {})", act.label, act.cloud_name)
-            };
-            Some((display, act.started, true))
+            Some((
+                format_external_activity_label(act, &self.cloud.name),
+                act.started,
+                true,
+            ))
         } else {
             None
         };
@@ -5918,6 +5930,195 @@ mod tests {
         counts[2] = 1_000;
         assert!(!cloud_is_unclassified_only(&counts));
         assert_eq!(visible_points_for_mask(&counts, 1u32 << 2), 1_000);
+    }
+
+    #[test]
+    fn mcp_guardrails_cover_heartbeat_ttl_cloud_switch_force_and_streaming_class_counts() {
+        let mut app = test_app(false);
+
+        // 1. Heartbeat preserves original `started` while updating `last_heartbeat`, and cloud switch tags label.
+        let _ = app
+            .handle_control_rpc(
+                json!(301),
+                "pcc.activity",
+                &json!({"active": true, "label": "Roadway AI", "ttl_secs": 20}),
+            )
+            .unwrap();
+        let started_1 = app.external_agent_activity.as_ref().unwrap().started;
+        let orig_cloud = app.cloud.name.clone();
+        assert_eq!(
+            format_external_activity_label(
+                app.external_agent_activity.as_ref().unwrap(),
+                &orig_cloud
+            ),
+            "Roadway AI"
+        );
+        assert_eq!(
+            format_external_activity_label(
+                app.external_agent_activity.as_ref().unwrap(),
+                "other_scan.laz"
+            ),
+            format!("Roadway AI (for {})", orig_cloud)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = app
+            .handle_control_rpc(
+                json!(302),
+                "pcc.activity",
+                &json!({"active": true, "label": "Roadway AI", "ttl_secs": 20}),
+            )
+            .unwrap();
+        assert_eq!(
+            app.external_agent_activity.as_ref().unwrap().started,
+            started_1
+        );
+
+        // 2. TTL auto-expiration clears orphaned external activity cleanly.
+        let future = Instant::now() + Duration::from_secs(25);
+        app.expire_stale_external_activity(future);
+        assert!(app.external_agent_activity.is_none());
+
+        // 3. `pcc.state` surfaces `external_agent_active` and `external_agent_stop_requested`.
+        let _ = app
+            .handle_control_rpc(
+                json!(303),
+                "pcc.activity",
+                &json!({"active": true, "label": "SAT v2"}),
+            )
+            .unwrap();
+        let st1 = app
+            .handle_control_rpc(json!(304), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st1["result"]["external_agent_active"], true);
+        assert_eq!(st1["result"]["external_agent_stop_requested"], false);
+        app.cancel_active_ai();
+        let st2 = app
+            .handle_control_rpc(json!(305), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st2["result"]["external_agent_active"], false);
+        assert_eq!(st2["result"]["external_agent_stop_requested"], true);
+
+        // 4. `force: true` overrides pre-flight domain mismatch on `pcc.run_ai`.
+        app.cloud.source_path = Some(PathBuf::from("/tmp/pcc_force_override_test.laz"));
+        app.cloud.bounds.min_local = [-5.0, -5.0, 0.0];
+        app.cloud.bounds.max_local = [5.0, 5.0, 20.0];
+        let blocked = app
+            .handle_control_rpc(json!(306), "pcc.run_ai", &json!({"workflow": "corridor"}))
+            .unwrap();
+        assert_eq!(blocked["error"]["code"], -32000);
+        let forced = app
+            .handle_control_rpc(
+                json!(307),
+                "pcc.run_ai",
+                &json!({"workflow": "corridor", "force": true, "target": "local"}),
+            )
+            .unwrap();
+        assert_eq!(forced["result"]["started"], true);
+        app.narrow_ai_rx = None;
+        app.narrow_ai_started = None;
+
+        // 5. Streaming Header + Chunk accumulates `class_counts` accurately.
+        let (tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            expected_points: 3,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        tx.send(LoadStreamEvent::Header {
+            source_path: PathBuf::from("/tmp/stream_cls.laz"),
+            name: "stream_cls.laz".into(),
+            expected_points: 3,
+            origin_world: glam::DVec3::ZERO,
+            bounds: app.cloud.bounds.clone(),
+            crs: app.cloud.crs.clone(),
+            copc_node_count: None,
+        })
+        .unwrap();
+        tx.send(LoadStreamEvent::Chunk {
+            points: vec![
+                CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+                CloudPointGpu::new([1.0, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+                CloudPointGpu::new([2.0, 0.0, 5.0], 0.5, [0, 200, 0, 255], 5),
+            ],
+            has_rgb: true,
+            has_classifications: true,
+        })
+        .unwrap();
+        app.poll_background_load();
+        assert_eq!(app.class_counts[2], 2);
+        assert_eq!(app.class_counts[5], 1);
+        assert_eq!(app.class_counts[1], 0);
+        app.loading = None;
+    }
+
+    #[test]
+    fn control_server_end_to_end_tcp_roundtrip_for_p0_and_activity_rpcs() {
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let tok = "e2e-p0-token".to_string();
+        let (port, rx) = spawn_control_server_on_listener(
+            listener,
+            tok.clone(),
+            CONTROL_PRE_AUTH_READ_TIMEOUT,
+            || {},
+        )
+        .unwrap();
+
+        let send_rpc = |id: i64, method: &str, params: Value, app: &mut PccApp| -> Value {
+            let mut stream = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "token": tok,
+                "method": method,
+                "params": params
+            });
+            writeln!(stream, "{}", req).unwrap();
+            stream.flush().unwrap();
+
+            // Process on the UI thread side via the channel.
+            let env = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let resp = app
+                .handle_control_rpc(env.id, &env.method, &env.params)
+                .unwrap();
+            env.reply_tx.send(resp).unwrap();
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let mut app = test_app(false);
+        let ping = send_rpc(1, "pcc.ping", json!({}), &mut app);
+        assert_eq!(ping["result"]["status"], "ok");
+
+        let meas = send_rpc(
+            2,
+            "pcc.measure",
+            json!({"p1": [0.0, 0.0, 0.0], "p2": [3.0, 4.0, 0.0]}),
+            &mut app,
+        );
+        assert!((meas["result"]["horiz_dist"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+
+        let draft = send_rpc(
+            3,
+            "pcc.draft",
+            json!({"layer": "CURB", "vertices": [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]}),
+            &mut app,
+        );
+        assert_eq!(draft["result"]["drafted_count"], 1);
+
+        let undo = send_rpc(4, "pcc.draft", json!({"undo": true}), &mut app);
+        assert_eq!(undo["result"]["undone"], true);
+        assert_eq!(undo["result"]["drafted_count"], 0);
     }
 
     #[test]
