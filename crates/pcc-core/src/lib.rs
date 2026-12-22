@@ -29,10 +29,10 @@ pub use measure::{
     PointMeasurement,
 };
 pub use nilabs::{
-    build_batch_items, probe_engine_health, run_batch_fifo, submit_narrow_ai_job,
-    validate_engine_url, BatchItemState, BatchQueueItem, EngineHealth, NarrowAiConfig,
-    NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow, DEFAULT_CLOUD_ENGINE_URL,
-    DEFAULT_LOCAL_ENGINE_URL,
+    build_batch_items, preflight_narrow_ai, probe_engine_health, run_batch_fifo,
+    submit_narrow_ai_job, validate_engine_url, BatchItemState, BatchQueueItem, EngineHealth,
+    NarrowAiConfig, NarrowAiJobOutcome, NarrowAiPreflight, NarrowAiTarget, NarrowAiWorkflow,
+    DEFAULT_CLOUD_ENGINE_URL, DEFAULT_LOCAL_ENGINE_URL,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 

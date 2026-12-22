@@ -2,8 +2,8 @@ use eframe::egui;
 use pcc_core::{
     audit_scan, build_batch_items, control_port_from_env, create_and_write_control_token,
     measure_distance, parse_control_line, pick_nearest_point_to_ray, polygon_area_2d,
-    probe_engine_health, run_batch_fifo, run_copilot_query, submit_narrow_ai_job,
-    validate_screenshot_path, BatchItemState, BatchQueueItem, CameraViewArg, CloudPointGpu,
+    preflight_narrow_ai, probe_engine_health, run_batch_fifo, run_copilot_query,
+    submit_narrow_ai_job, validate_screenshot_path, BatchItemState, BatchQueueItem, CameraViewArg, CloudPointGpu,
     ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, DxfPolyline3d,
     LoadStreamEvent, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow,
     PccAction, PointCloud, PointMeasurement, QaFlag, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
@@ -686,6 +686,14 @@ struct WorkspaceState {
     drafted_polylines: Vec<DxfPolyline3d>,
 }
 
+struct ExternalAgentActivity {
+    label: String,
+    cloud_name: String,
+    started: Instant,
+    last_heartbeat: Instant,
+    ttl: Duration,
+}
+
 struct InFlightProfile {
     key: ProfileCacheKey,
     cancel: Arc<AtomicBool>,
@@ -758,8 +766,11 @@ struct PccApp {
     copilot_started: Option<Instant>,
     /// Brief activity toast for external MCP / control-socket agent actions (shown in top-center AI island).
     agent_toast: Option<(String, Instant)>,
-    /// Persistent external agent activity indicator (set via `pcc.activity` while external GPU jobs run).
-    external_agent_activity: Option<(String, Instant)>,
+    /// Persistent external agent activity indicator (set via `pcc.activity` while external GPU jobs run),
+    /// bound to the cloud it started on with a heartbeat TTL so crashed agents auto-expire.
+    external_agent_activity: Option<ExternalAgentActivity>,
+    /// Set to true when the user clicks Stop on an external agent banner so MCP agents can observe and kill their job.
+    external_agent_stop_requested: bool,
     /// Staged LLM-proposed QA decisions awaiting explicit human click confirmation
     /// (prevents untrusted LAS/CRS prompt-injection from silently signing off QA receipts).
     pending_copilot_qa: Vec<(String, QaStatus)>,
@@ -927,6 +938,7 @@ impl PccApp {
             copilot_started: None,
             agent_toast: None,
             external_agent_activity: None,
+            external_agent_stop_requested: false,
             pending_copilot_qa: Vec::new(),
             show_guide: !has_initial,
             guide_step: GuideStep::Inspect,
@@ -1674,6 +1686,8 @@ impl PccApp {
                     "measure_points": self.measure_points,
                     "drafted_polylines_count": self.drafted_polylines.len(),
                     "undo_depth": self.undo_stack.len(),
+                    "external_agent_active": self.external_agent_activity.is_some(),
+                    "external_agent_stop_requested": self.external_agent_stop_requested,
                     "profile_station_x": self.profile_center_x,
                     "profile_depth": self.profile_depth,
                     "profile_sync_3d": self.profile_sync_3d,
@@ -1890,14 +1904,28 @@ impl PccApp {
                     },
                     Some(_) => return err(-32602, "Invalid target: expected string"),
                 };
+                let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                 if self.cloud.source_path.is_none() {
                     return err(-32000, "No local .las/.laz file is currently loaded");
+                }
+                let preflight = preflight_narrow_ai(&self.cloud, workflow);
+                if let Some(reason) = preflight.blocking_reason {
+                    if !force {
+                        return err(
+                            -32000,
+                            &format!(
+                                "Pre-flight mismatch: {}. Pass force:true to override.",
+                                reason
+                            ),
+                        );
+                    }
                 }
                 self.trigger_narrow_ai(workflow, target);
                 ok(json!({
                     "started": true,
                     "workflow": workflow.job_type(),
                     "display_name": workflow.display_name(),
+                    "warnings": preflight.warnings,
                 }))
             }
             "pcc.batch_submit" => {
@@ -2011,17 +2039,47 @@ impl PccApp {
                     .get("active")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let now = Instant::now();
                 if active {
                     let label = params
                         .get("label")
                         .and_then(|v| v.as_str())
                         .unwrap_or("AI Agent working…")
                         .to_string();
-                    self.external_agent_activity = Some((label, Instant::now()));
+                    let ttl_secs = params
+                        .get("ttl_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(600)
+                        .clamp(10, 3600);
+                    let ttl = Duration::from_secs(ttl_secs);
+                    let cloud_name = self.cloud.name.clone();
+                    let started = match &self.external_agent_activity {
+                        Some(prev) if prev.label == label && prev.cloud_name == cloud_name => {
+                            prev.started
+                        }
+                        _ => now,
+                    };
+                    self.external_agent_stop_requested = false;
+                    self.external_agent_activity = Some(ExternalAgentActivity {
+                        label,
+                        cloud_name: cloud_name.clone(),
+                        started,
+                        last_heartbeat: now,
+                        ttl,
+                    });
+                    ok(json!({
+                        "active": true,
+                        "cloud_name": cloud_name,
+                        "ttl_secs": ttl_secs,
+                        "stop_requested": false,
+                    }))
                 } else {
                     self.external_agent_activity = None;
+                    ok(json!({
+                        "active": false,
+                        "stop_requested": self.external_agent_stop_requested,
+                    }))
                 }
-                ok(json!({ "active": active }))
             }
             "pcc.measure" => {
                 let parse_pt3 = |v: &Value| -> Option<[f64; 3]> {
@@ -2462,7 +2520,10 @@ impl PccApp {
             cancel.store(true, Ordering::Relaxed);
             self.status_msg = "Batch queue cancellation requested".into();
         }
-        self.external_agent_activity = None;
+        if self.external_agent_activity.take().is_some() {
+            self.external_agent_stop_requested = true;
+            self.status_msg = "Requested external AI agent stop".into();
+        }
     }
 
     /// Top-center floating AI Activity Island + subtle breathing viewport border.
@@ -2471,6 +2532,11 @@ impl PccApp {
     fn draw_ai_activity_overlay(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
         const AGENT_TOAST_TTL: Duration = Duration::from_secs(3);
         let now = Instant::now();
+        if let Some(act) = &self.external_agent_activity {
+            if now.saturating_duration_since(act.last_heartbeat) >= act.ttl {
+                self.external_agent_activity = None;
+            }
+        }
         if let Some((_, t)) = &self.agent_toast {
             if now.saturating_duration_since(*t) >= AGENT_TOAST_TTL {
                 self.agent_toast = None;
@@ -2509,8 +2575,13 @@ impl PccApp {
                 t,
                 true,
             ))
-        } else if let Some((label, t)) = &self.external_agent_activity {
-            Some((label.clone(), *t, true))
+        } else if let Some(act) = &self.external_agent_activity {
+            let display = if act.cloud_name == self.cloud.name {
+                act.label.clone()
+            } else {
+                format!("{} (for {})", act.label, act.cloud_name)
+            };
+            Some((display, act.started, true))
         } else {
             None
         };
@@ -4913,6 +4984,7 @@ mod tests {
             copilot_started: None,
             agent_toast: None,
             external_agent_activity: None,
+            external_agent_stop_requested: false,
             pending_copilot_qa: Vec::new(),
             show_guide: false,
             guide_step: GuideStep::Inspect,
@@ -5443,18 +5515,36 @@ mod tests {
         assert_eq!(app.highlight_class, None);
         assert!(app.agent_toast.is_some());
 
-        // External AI activity indicator (`pcc.activity`) sets and clears cleanly.
+        // External AI activity indicator (`pcc.activity`) binds cloud_name, refreshes heartbeat,
+        // and sets observable `external_agent_stop_requested` when Stop is clicked.
         let act_on = app
             .handle_control_rpc(
                 json!(9),
                 "pcc.activity",
-                &json!({"active": true, "label": "Canopy & Tree AI · RTX 4090"}),
+                &json!({"active": true, "label": "Canopy & Tree AI · RTX 4090", "ttl_secs": 30}),
             )
             .unwrap();
         assert_eq!(act_on["result"]["active"], true);
+        assert_eq!(act_on["result"]["ttl_secs"], 30);
         assert!(app.external_agent_activity.is_some());
+        assert!(!app.external_agent_stop_requested);
         app.cancel_active_ai();
         assert!(app.external_agent_activity.is_none());
+        assert!(app.external_agent_stop_requested);
+
+        // Pre-flight guard blocks Roadway Extraction AI on a small 20m plot unless force:true.
+        app.cloud.source_path = Some(PathBuf::from("/tmp/small_plot.laz"));
+        app.cloud.bounds.min_local = [-10.0, -10.0, 0.0];
+        app.cloud.bounds.max_local = [10.0, 10.0, 25.0];
+        let blocked = app
+            .handle_control_rpc(json!(90), "pcc.run_ai", &json!({"workflow": "corridor"}))
+            .unwrap();
+        assert_eq!(blocked["error"]["code"], -32000);
+        assert!(blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Pre-flight mismatch"));
+        app.cloud.source_path = None;
 
         // Batch RPC validation: reject invalid workflows/targets, accept valid batch, reject overlap.
         let bad_wf = app

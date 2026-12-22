@@ -1,4 +1,4 @@
-use crate::{PccError, Result};
+use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -133,6 +133,90 @@ pub struct EngineHealth {
     pub is_local: bool,
     pub endpoint: String,
     pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NarrowAiPreflight {
+    pub ok: bool,
+    pub warnings: Vec<String>,
+    pub blocking_reason: Option<String>,
+}
+
+/// Fast deterministic pre-flight check before submitting a cloud to a Narrow AI workflow,
+/// catching obvious workflow-vs-scan mismatches (e.g., running Roadway Extraction AI on a
+/// 28m forestry plot, or Canopy & Tree AI on a flat road-only scan).
+pub fn preflight_narrow_ai(cloud: &PointCloud, workflow: NarrowAiWorkflow) -> NarrowAiPreflight {
+    let mut warnings = Vec::new();
+    let mut blocking_reason = None;
+    let total = cloud.points.len();
+    if total == 0 {
+        return NarrowAiPreflight {
+            ok: false,
+            warnings,
+            blocking_reason: Some("Point cloud is empty".into()),
+        };
+    }
+
+    if cloud.crs.units.eq_ignore_ascii_case("unknown") {
+        warnings.push(
+            "CRS linear units are unknown — exported CAD coordinates will be unreferenced".into(),
+        );
+    }
+
+    let dx = (cloud.bounds.max_local[0] - cloud.bounds.min_local[0]).abs();
+    let dy = (cloud.bounds.max_local[1] - cloud.bounds.min_local[1]).abs();
+    let dz = (cloud.bounds.max_local[2] - cloud.bounds.min_local[2]).abs();
+    let xy_span = dx.max(dy);
+
+    let mut veg_count = 0usize;
+    let mut road_count = 0usize;
+    let mut building_count = 0usize;
+    if cloud.has_classifications {
+        for p in cloud.points.iter() {
+            match p.classification() {
+                3..=5 => veg_count += 1,
+                11 => road_count += 1,
+                6 => building_count += 1,
+                _ => {}
+            }
+        }
+    }
+
+    match workflow {
+        NarrowAiWorkflow::Corridor => {
+            if xy_span < 35.0 {
+                blocking_reason = Some(format!(
+                    "Cloud extent ({:.1} m) is too small for Roadway Extraction AI (expected >= 35 m corridor)",
+                    xy_span
+                ));
+            } else if cloud.has_classifications && veg_count * 4 > total * 3 && road_count == 0 {
+                blocking_reason = Some(
+                    "Cloud is >75% vegetation with 0 road points — looks like a forest stand rather than a roadway corridor".into(),
+                );
+            }
+        }
+        NarrowAiWorkflow::Canopy => {
+            if dz < 2.5 {
+                blocking_reason = Some(format!(
+                    "Vertical relief ({:.1} m) is too flat for Canopy & Tree AI (expected >= 2.5 m)",
+                    dz
+                ));
+            } else if cloud.has_classifications
+                && veg_count == 0
+                && (road_count + building_count) * 2 > total
+            {
+                blocking_reason = Some(
+                    "Classified cloud has 0 vegetation points and is mostly road/building — looks like a built roadway rather than canopy".into(),
+                );
+            }
+        }
+    }
+
+    NarrowAiPreflight {
+        ok: blocking_reason.is_none(),
+        warnings,
+        blocking_reason,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,5 +606,30 @@ mod tests {
         assert_eq!(done[1].state, BatchItemState::Cancelled);
         assert_eq!(done[2].state, BatchItemState::Cancelled);
         assert_eq!(done[3].state, BatchItemState::Cancelled);
+    }
+
+    #[test]
+    fn preflight_blocks_obvious_workflow_vs_scan_mismatches() {
+        // Built-in 80m demo corridor passes Corridor preflight cleanly.
+        let corridor = PointCloud::demo_corridor();
+        let pf_ok = preflight_narrow_ai(&corridor, NarrowAiWorkflow::Corridor);
+        assert!(pf_ok.ok);
+        assert!(pf_ok.blocking_reason.is_none());
+
+        // Small 20m forest plot is blocked for Roadway Extraction AI.
+        let mut plot = PointCloud::demo_corridor();
+        plot.bounds.min_local = [-10.0, -10.0, 0.0];
+        plot.bounds.max_local = [10.0, 10.0, 25.0];
+        let pf_small = preflight_narrow_ai(&plot, NarrowAiWorkflow::Corridor);
+        assert!(!pf_small.ok);
+        assert!(pf_small.blocking_reason.unwrap().contains("too small"));
+
+        // Flat (<2.5m Z) scan is blocked for Canopy & Tree AI.
+        let mut flat = PointCloud::demo_corridor();
+        flat.bounds.min_local = [-50.0, -10.0, 0.0];
+        flat.bounds.max_local = [50.0, 10.0, 1.2];
+        let pf_flat = preflight_narrow_ai(&flat, NarrowAiWorkflow::Canopy);
+        assert!(!pf_flat.ok);
+        assert!(pf_flat.blocking_reason.unwrap().contains("too flat"));
     }
 }

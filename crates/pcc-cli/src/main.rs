@@ -283,13 +283,14 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_run_narrow_ai",
-                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud).",
+                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud, force: bool to override domain mismatch pre-flight guard).",
                         "inputSchema": {
                             "type": "object",
                             "required": ["workflow"],
                             "properties": {
                                 "workflow": { "type": "string", "description": "corridor | canopy" },
-                                "target": { "type": "string", "description": "auto | local | cloud" }
+                                "target": { "type": "string", "description": "auto | local | cloud" },
+                                "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
                             }
                         }
                     },
