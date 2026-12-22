@@ -1,9 +1,16 @@
+pub mod audit;
 pub mod cloud;
+pub mod control;
 pub mod copilot;
 pub mod dxf;
 pub mod qa;
 
+pub use audit::{audit_scan, ScanAudit};
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, PointCloud};
+pub use control::{
+    control_port_from_env, create_and_write_control_token, parse_control_line,
+    send_control_request, validate_screenshot_path, DEFAULT_CONTROL_PORT, MAX_CONTROL_LINE_BYTES,
+};
 pub use copilot::{
     fallback_parse_intent, parse_copilot_plan, run_copilot_query, CameraViewArg, ColorModeArg,
     CopilotBackend, CopilotConfig, CopilotContext, CopilotPlan, PccAction, PROFILE_DEPTH_MAX,

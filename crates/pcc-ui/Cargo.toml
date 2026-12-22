@@ -20,4 +20,5 @@ image.workspace = true
 pcc-core = { path = "../pcc-core" }
 pcc-render = { path = "../pcc-render" }
 rfd.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true

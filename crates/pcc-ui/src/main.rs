@@ -1,18 +1,96 @@
 use eframe::egui;
 use pcc_core::{
-    run_copilot_query, CameraViewArg, CloudPointGpu, ColorModeArg, CopilotConfig, CopilotContext,
-    CopilotPlan, DxfDocument, PccAction, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
-    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    audit_scan, control_port_from_env, create_and_write_control_token, parse_control_line,
+    run_copilot_query, validate_screenshot_path, CameraViewArg, CloudPointGpu, ColorModeArg,
+    CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, PccAction, PointCloud, QaQueue,
+    QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX,
+    PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
     ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, RenderParams, SliceBox,
 };
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+struct ControlEnvelope {
+    id: Value,
+    method: String,
+    params: Value,
+    reply_tx: Sender<Value>,
+}
+
+/// Spawn a strictly loopback (`127.0.0.1`), token-authenticated JSON-RPC 2.0 desktop
+/// control listener. Closes the connection on the FIRST parse/auth error (blocking browser
+/// cross-protocol `fetch(..., {mode:'no-cors'})` attacks) and caps line length to 64 KiB.
+fn spawn_control_server(
+    port: u16,
+    egui_ctx: egui::Context,
+) -> Option<(u16, Receiver<ControlEnvelope>)> {
+    // Bind FIRST so a second launch on an occupied port NEVER clobbers the live token file.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = TcpListener::bind(addr).ok()?;
+    let bound_port = listener.local_addr().ok()?.port();
+    let token = create_and_write_control_token().ok()?;
+    let (tx, rx) = mpsc::channel::<ControlEnvelope>();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            let ctx = egui_ctx.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let Ok(mut writer) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.take(MAX_CONTROL_LINE_BYTES as u64));
+                let mut line = String::new();
+                if let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        return;
+                    }
+                    let resp = match parse_control_line(&line, &token) {
+                        Ok((id, method, params)) => {
+                            let (rtx, rrx) = mpsc::channel();
+                            if tx
+                                .send(ControlEnvelope {
+                                    id: id.clone(),
+                                    method,
+                                    params,
+                                    reply_tx: rtx,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            ctx.request_repaint();
+                            rrx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "Control handler timeout" }
+                                })
+                            })
+                        }
+                        Err(err_resp) => err_resp,
+                    };
+                    let _ = writeln!(writer, "{}", resp);
+                    let _ = writer.flush();
+                }
+            });
+        }
+    });
+
+    Some((bound_port, rx))
+}
 
 struct ViewportCallback {
     params: RenderParams,
@@ -357,6 +435,9 @@ struct PccApp {
     screenshot_out: Option<PathBuf>,
     screenshot_frames: u32,
     screenshot_requested: bool,
+    rpc_screenshot_reply: Option<(Value, PathBuf, Instant, Sender<Value>)>,
+    control_port: Option<u16>,
+    control_rx: Option<Receiver<ControlEnvelope>>,
     pick_file_rx: Option<Receiver<Option<PathBuf>>>,
     save_file_rx: Option<Receiver<Option<PathBuf>>>,
     loading: Option<InFlightLoad>,
@@ -417,6 +498,14 @@ impl PccApp {
             Some(build_scene_lines(&cloud, &qa_queue, &slice))
         };
 
+        let (control_port, control_rx) = match spawn_control_server(
+            control_port_from_env(),
+            cc.egui_ctx.clone(),
+        ) {
+            Some((p, rx)) => (Some(p), Some(rx)),
+            None => (None, None),
+        };
+
         let mut app = Self {
             cloud,
             pending_gpu_upload,
@@ -454,6 +543,9 @@ impl PccApp {
             screenshot_out,
             screenshot_frames: 0,
             screenshot_requested: false,
+            rpc_screenshot_reply: None,
+            control_port,
+            control_rx,
             pick_file_rx: None,
             save_file_rx: None,
             loading: None,
@@ -781,6 +873,231 @@ impl PccApp {
         }
         self.copilot_reply = plan.reply.clone();
         self.status_msg = format!("Copilot: {}", plan.reply);
+    }
+
+    /// Handle a single live Desktop Control Protocol JSON-RPC call on the UI thread.
+    /// Returns `Some(response)` immediately for synchronous commands, or `None` when
+    /// an async screenshot capture will reply on the next frame.
+    fn handle_control_rpc(&mut self, id: Value, method: &str, params: &Value) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+
+        match method {
+            "pcc.ping" => ok(json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "control_port": self.control_port,
+            })),
+            "pcc.state" => {
+                let (pending, accepted, rejected) = self.qa_queue.counts();
+                let lens = match self.color_mode {
+                    ColorMode::Rgb => "rgb",
+                    ColorMode::Intensity => "intensity",
+                    ColorMode::Elevation => "elevation",
+                    ColorMode::AsprsClass => "asprs",
+                };
+                ok(json!({
+                    "cloud_name": self.cloud.name,
+                    "is_demo": self.cloud.is_demo,
+                    "point_count": self.cloud.points.len(),
+                    "crs": self.cloud.crs,
+                    "origin_world": self.cloud.origin_world.to_array(),
+                    "active_lens": lens,
+                    "profile_station_x": self.profile_center_x,
+                    "profile_depth": self.profile_depth,
+                    "profile_sync_3d": self.profile_sync_3d,
+                    "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
+                    "qa_flags": self.qa_queue.flags,
+                }))
+            }
+            "pcc.audit" => {
+                let audit = audit_scan(&self.cloud);
+                ok(serde_json::to_value(audit).unwrap_or(Value::Null))
+            }
+            "pcc.open" => {
+                if params.get("demo").and_then(|v| v.as_bool()) == Some(true) {
+                    self.execute_command("demo");
+                    return ok(json!({ "opened": "demo" }));
+                }
+                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'path' or demo:true");
+                };
+                self.load_cloud_path(PathBuf::from(path_str));
+                ok(json!({ "loading": path_str }))
+            }
+            "pcc.view" => {
+                // Phase 1: Parse and validate ALL parameters before mutating any state (atomic).
+                let parsed_lens = match params.get("lens") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                        "rgb" => Some(ColorMode::Rgb),
+                        "intensity" => Some(ColorMode::Intensity),
+                        "elevation" => Some(ColorMode::Elevation),
+                        "asprs" => Some(ColorMode::AsprsClass),
+                        _ => {
+                            return err(
+                                -32602,
+                                "Invalid lens (expected rgb|intensity|elevation|asprs)",
+                            );
+                        }
+                    },
+                    Some(_) => return err(-32602, "Invalid lens: expected string"),
+                };
+                let parsed_cam = match params.get("camera") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                        "top" => Some(CameraViewArg::Top),
+                        "iso" => Some(CameraViewArg::Iso),
+                        "front" => Some(CameraViewArg::Front),
+                        "fit" => Some(CameraViewArg::Fit),
+                        _ => return err(-32602, "Invalid camera (expected top|iso|front|fit)"),
+                    },
+                    Some(_) => return err(-32602, "Invalid camera: expected string"),
+                };
+                let parsed_qa_idx = match params.get("focus_qa") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(flag_id)) => {
+                        match self
+                            .qa_queue
+                            .flags
+                            .iter()
+                            .position(|f| f.id.eq_ignore_ascii_case(flag_id))
+                        {
+                            Some(idx) => Some(idx),
+                            None => return err(-32602, "QA flag id not found"),
+                        }
+                    }
+                    Some(_) => return err(-32602, "Invalid focus_qa: expected string"),
+                };
+                let parsed_sync = match params.get("sync_3d") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => return err(-32602, "Invalid sync_3d: expected boolean"),
+                };
+                let parsed_step = match params.get("step_profile") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_f64() {
+                        Some(d) if d.is_finite() => Some(d as f32),
+                        _ => return err(-32602, "Invalid step_profile: expected finite number"),
+                    },
+                };
+
+                // Phase 2: Apply all validated changes atomically.
+                let mut lines_dirty = false;
+                if let Some(lens) = parsed_lens {
+                    self.color_mode = lens;
+                }
+                if let Some(cam) = parsed_cam {
+                    match cam {
+                        CameraViewArg::Top => self.camera.set_top_view(),
+                        CameraViewArg::Iso => self.camera.set_iso_view(),
+                        CameraViewArg::Front => self.camera.set_front_view(),
+                        CameraViewArg::Fit => self
+                            .camera
+                            .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local),
+                    }
+                }
+                if let Some(idx) = parsed_qa_idx {
+                    self.show_qa = true;
+                    self.qa_queue.active_index = idx;
+                    self.focus_active_qa();
+                }
+                if let Some(sync) = parsed_sync {
+                    self.profile_sync_3d = sync;
+                    if sync {
+                        self.show_profile = true;
+                        self.sync_slice_to_profile();
+                    } else {
+                        self.slice.enabled = self.show_slicer;
+                    }
+                    lines_dirty = true;
+                }
+                if let Some(delta) = parsed_step {
+                    self.step_profile(delta);
+                }
+                if lines_dirty {
+                    self.refresh_lines();
+                }
+                ok(json!({ "updated": true }))
+            }
+            _ => err(-32601, "Method not found"),
+        }
+    }
+
+    fn expire_stale_rpc_screenshot(&mut self, timeout: Duration) {
+        let expired = self
+            .rpc_screenshot_reply
+            .as_ref()
+            .is_some_and(|(_, _, started, _)| started.elapsed() >= timeout);
+        if expired {
+            if let Some((id, _, _, reply_tx)) = self.rpc_screenshot_reply.take() {
+                let _ = reply_tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "Screenshot capture timed out" }
+                }));
+            }
+        }
+    }
+
+    fn poll_control_requests(&mut self, ctx: &egui::Context) {
+        self.expire_stale_rpc_screenshot(Duration::from_secs(10));
+        let mut envelopes = Vec::new();
+        if let Some(rx) = &self.control_rx {
+            while let Ok(env) = rx.try_recv() {
+                envelopes.push(env);
+            }
+        }
+        for env in envelopes {
+            if env.method == "pcc.screenshot" {
+                if self.rpc_screenshot_reply.is_some() {
+                    let _ = env.reply_tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": env.id,
+                        "error": { "code": -32000, "message": "Screenshot already in progress" }
+                    }));
+                    continue;
+                }
+                let out_res = env
+                    .params
+                    .get("out")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Invalid params: expected string 'out'".to_string())
+                    .and_then(|s| validate_screenshot_path(s).map_err(|e| e.to_string()));
+                match out_res {
+                    Ok(valid_path) => {
+                        self.rpc_screenshot_reply =
+                            Some((env.id, valid_path, Instant::now(), env.reply_tx));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::UserData::default(),
+                        ));
+                    }
+                    Err(msg) => {
+                        let _ = env.reply_tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": env.id,
+                            "error": { "code": -32602, "message": msg }
+                        }));
+                    }
+                }
+                continue;
+            }
+            if let Some(resp) = self.handle_control_rpc(env.id, &env.method, &env.params) {
+                let _ = env.reply_tx.send(resp);
+            }
+        }
     }
 
     fn poll_background_copilot(&mut self) {
@@ -1694,6 +2011,7 @@ impl eframe::App for PccApp {
         self.poll_background_export();
         self.poll_background_profile();
         self.poll_background_copilot();
+        self.poll_control_requests(ctx);
 
         // Drag-and-drop .las/.laz directly onto the window
         let (dropped, hovering_files) =
@@ -1701,6 +2019,49 @@ impl eframe::App for PccApp {
         if let Some(file) = dropped.first() {
             if let Some(path) = &file.path {
                 self.load_cloud_path(path.clone());
+            }
+        }
+
+        // Handle live RPC screenshot capture (`pcc.screenshot`) without closing the window.
+        if self.rpc_screenshot_reply.is_some() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                    _ => None,
+                })
+            });
+            if let Some(img) = captured {
+                if let Some((id, out_path, _, reply_tx)) = self.rpc_screenshot_reply.take() {
+                    let w = img.size[0] as u32;
+                    let h = img.size[1] as u32;
+                    let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                    let resp = match image::RgbaImage::from_raw(w, h, raw)
+                        .ok_or_else(|| "Failed to construct RGBA buffer".to_string())
+                        .and_then(|buf| {
+                            // Open with create_new(true) to eliminate TOCTOU overwrite races.
+                            let file = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&out_path)
+                                .map_err(|e| format!("Failed to create PNG: {}", e))?;
+                            let mut writer = std::io::BufWriter::new(file);
+                            image::DynamicImage::ImageRgba8(buf)
+                                .write_to(&mut writer, image::ImageFormat::Png)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(()) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "path": out_path.display().to_string(), "width": w, "height": h }
+                        }),
+                        Err(e) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": e }
+                        }),
+                    };
+                    let _ = reply_tx.send(resp);
+                }
             }
         }
 
@@ -2271,6 +2632,7 @@ impl eframe::App for PccApp {
             || self.save_file_rx.is_some()
             || self.profile_inflight.is_some()
             || self.copilot_rx.is_some()
+            || self.rpc_screenshot_reply.is_some()
             || self.screenshot_out.is_some();
         if has_bg_work {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -2357,6 +2719,9 @@ mod tests {
             screenshot_out: None,
             screenshot_frames: 0,
             screenshot_requested: false,
+            rpc_screenshot_reply: None,
+            control_port: None,
+            control_rx: None,
             pick_file_rx: None,
             save_file_rx: None,
             loading: None,
@@ -2758,5 +3123,63 @@ mod tests {
         // Loading a new cloud must clear staged QA confirmations.
         app.apply_load_result(Ok(PointCloud::demo_corridor()), 5);
         assert!(app.pending_copilot_qa.is_empty());
+    }
+
+    #[test]
+    fn control_rpc_handles_state_audit_and_view_deterministically() {
+        let mut app = test_app(false);
+        let state = app
+            .handle_control_rpc(json!(1), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(state["result"]["point_count"], 135_000);
+
+        let audit = app
+            .handle_control_rpc(json!(2), "pcc.audit", &json!({}))
+            .unwrap();
+        assert_eq!(audit["result"]["meets_uav_15_spec"], true);
+
+        let view = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.view",
+                &json!({"lens": "asprs", "camera": "top", "focus_qa": "QA-002"}),
+            )
+            .unwrap();
+        assert_eq!(view["result"]["updated"], true);
+        assert_eq!(app.color_mode, ColorMode::AsprsClass);
+        assert_eq!(app.qa_queue.active_index, 1);
+
+        let bad_qa = app
+            .handle_control_rpc(json!(4), "pcc.view", &json!({"focus_qa": "QA-999"}))
+            .unwrap();
+        assert_eq!(bad_qa["error"]["code"], -32602);
+
+        // Atomic validation: invalid camera must NOT mutate lens.
+        app.color_mode = ColorMode::Rgb;
+        let bad_combo = app
+            .handle_control_rpc(
+                json!(5),
+                "pcc.view",
+                &json!({"lens": "intensity", "camera": "bogus"}),
+            )
+            .unwrap();
+        assert_eq!(bad_combo["error"]["code"], -32602);
+        assert_eq!(app.color_mode, ColorMode::Rgb);
+    }
+
+    #[test]
+    fn expired_rpc_screenshot_clears_slot() {
+        let mut app = test_app(false);
+        let (tx, rx) = mpsc::channel();
+        app.rpc_screenshot_reply = Some((
+            json!(9),
+            PathBuf::from("/tmp/pcc_expire_test.png"),
+            Instant::now() - Duration::from_secs(12),
+            tx,
+        ));
+        app.expire_stale_rpc_screenshot(Duration::from_secs(10));
+        assert!(app.rpc_screenshot_reply.is_none());
+        let resp = rx.try_recv().unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
     }
 }
