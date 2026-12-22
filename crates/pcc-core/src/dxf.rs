@@ -2,7 +2,7 @@ use crate::{PccError, PointCloud, QaQueue, QaStatus, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// DXF AutoCAD version written by PointCloudCraft (R12 / AC1009).
@@ -103,6 +103,151 @@ impl DxfDocument {
                 .map(|p| [o.x + p[0] as f64, o.y + p[1] as f64, o.z + p[2] as f64])
                 .collect();
             doc.add_polyline(target_layer, world_verts, false)?;
+        }
+
+        Ok(doc)
+    }
+
+    /// Parse 3D `POLYLINE`/`VERTEX`/`SEQEND` and `LINE` entities from an ASCII DXF file
+    /// (R12 / AC1009 or compatible) into full `f64` world-space polylines for 3D overlay.
+    pub fn from_dxf_path(path: impl AsRef<Path>) -> Result<Self> {
+        let file = File::open(path.as_ref())?;
+        let mut lines = BufReader::new(file).lines();
+        let mut doc = Self::default();
+
+        let mut in_entities = false;
+        let mut cur_section = false;
+        let mut mode: Option<&'static str> = None;
+        let mut poly_layer = String::from("0");
+        let mut poly_closed = false;
+        let mut poly_verts: Vec<[f64; 3]> = Vec::new();
+        let mut vx = 0.0f64;
+        let mut vy = 0.0f64;
+        let mut vz = 0.0f64;
+        let mut line_layer = String::from("0");
+        let mut lx0 = 0.0f64;
+        let mut ly0 = 0.0f64;
+        let mut lz0 = 0.0f64;
+        let mut lx1 = 0.0f64;
+        let mut ly1 = 0.0f64;
+        let mut lz1 = 0.0f64;
+
+        while let (Some(code_res), Some(val_res)) = (lines.next(), lines.next()) {
+            let code_str = code_res?;
+            let val_str = val_res?;
+            let Ok(code) = code_str.trim().parse::<i32>() else {
+                continue;
+            };
+            let val = val_str.trim();
+
+            if code == 0 {
+                match mode {
+                    Some("VERTEX") if vx.is_finite() && vy.is_finite() && vz.is_finite() => {
+                        poly_verts.push([vx, vy, vz]);
+                    }
+                    Some("LINE")
+                        if lx0.is_finite()
+                            && ly0.is_finite()
+                            && lz0.is_finite()
+                            && lx1.is_finite()
+                            && ly1.is_finite()
+                            && lz1.is_finite() =>
+                    {
+                        doc.polylines.push(DxfPolyline3d {
+                            layer: line_layer.clone(),
+                            vertices: vec![[lx0, ly0, lz0], [lx1, ly1, lz1]],
+                            closed: false,
+                        });
+                    }
+                    _ => {}
+                }
+
+                if val == "SECTION" {
+                    cur_section = true;
+                    mode = None;
+                } else if val == "ENDSEC" {
+                    in_entities = false;
+                    cur_section = false;
+                    mode = None;
+                } else if in_entities {
+                    match val {
+                        "POLYLINE" => {
+                            poly_layer = String::from("0");
+                            poly_closed = false;
+                            poly_verts.clear();
+                            mode = Some("POLYLINE");
+                        }
+                        "VERTEX" => {
+                            vx = 0.0;
+                            vy = 0.0;
+                            vz = 0.0;
+                            mode = Some("VERTEX");
+                        }
+                        "SEQEND" => {
+                            if poly_verts.len() >= 2 {
+                                doc.polylines.push(DxfPolyline3d {
+                                    layer: poly_layer.clone(),
+                                    vertices: std::mem::take(&mut poly_verts),
+                                    closed: poly_closed,
+                                });
+                            }
+                            mode = None;
+                        }
+                        "LINE" => {
+                            line_layer = String::from("0");
+                            lx0 = 0.0;
+                            ly0 = 0.0;
+                            lz0 = 0.0;
+                            lx1 = 0.0;
+                            ly1 = 0.0;
+                            lz1 = 0.0;
+                            mode = Some("LINE");
+                        }
+                        _ => {
+                            mode = None;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if cur_section && code == 2 {
+                in_entities = val == "ENTITIES";
+                cur_section = false;
+                continue;
+            }
+            if !in_entities {
+                continue;
+            }
+
+            match mode {
+                Some("POLYLINE") => match code {
+                    8 => poly_layer = val.to_string(),
+                    70 => {
+                        if let Ok(flags) = val.parse::<i32>() {
+                            poly_closed = (flags & 1) != 0;
+                        }
+                    }
+                    _ => {}
+                },
+                Some("VERTEX") => match code {
+                    10 => vx = val.parse().unwrap_or(vx),
+                    20 => vy = val.parse().unwrap_or(vy),
+                    30 => vz = val.parse().unwrap_or(vz),
+                    _ => {}
+                },
+                Some("LINE") => match code {
+                    8 => line_layer = val.to_string(),
+                    10 => lx0 = val.parse().unwrap_or(lx0),
+                    20 => ly0 = val.parse().unwrap_or(ly0),
+                    30 => lz0 = val.parse().unwrap_or(lz0),
+                    11 => lx1 = val.parse().unwrap_or(lx1),
+                    21 => ly1 = val.parse().unwrap_or(ly1),
+                    31 => lz1 = val.parse().unwrap_or(lz1),
+                    _ => {}
+                },
+                _ => {}
+            }
         }
 
         Ok(doc)
@@ -272,5 +417,33 @@ mod tests {
         let doc = DxfDocument::from_cloud_and_qa(&cloud, &qa).unwrap();
         assert!(doc.polylines.is_empty());
         assert_eq!(qa.counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn dxf_writer_and_reader_roundtrip_3d_polylines() {
+        let mut doc = DxfDocument::default();
+        doc.add_polyline(
+            "CURB",
+            vec![[100.5, 200.25, 10.0], [110.5, 200.25, 10.2], [120.5, 205.0, 10.4]],
+            false,
+        )
+        .unwrap();
+        doc.add_polyline(
+            "SUGGEST_MARKING",
+            vec![[102.0, 198.0, 9.9], [108.0, 198.0, 9.9]],
+            true,
+        )
+        .unwrap();
+
+        let out = std::env::temp_dir().join("pcc_dxf_roundtrip.dxf");
+        doc.write_dxf(&out).unwrap();
+        let loaded = DxfDocument::from_dxf_path(&out).unwrap();
+        assert_eq!(loaded.polylines.len(), 2);
+        assert_eq!(loaded.polylines[0].layer, "CURB");
+        assert_eq!(loaded.polylines[0].vertices.len(), 3);
+        assert!((loaded.polylines[0].vertices[0][0] - 100.5).abs() < 1e-6);
+        assert_eq!(loaded.polylines[1].layer, "SUGGEST_MARKING");
+        assert!(loaded.polylines[1].closed);
+        let _ = std::fs::remove_file(&out);
     }
 }

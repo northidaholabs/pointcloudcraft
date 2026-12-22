@@ -268,10 +268,19 @@ fn default_color_mode_for_cloud(cloud: &PointCloud) -> ColorMode {
     }
 }
 
-/// Build 3D overlay line segments: ground reference grid + DXF baseline/accepted vectors
-/// + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
-fn build_scene_lines(cloud: &PointCloud, qa: &QaQueue, slice: &SliceBox) -> Arc<[LineVertexGpu]> {
+/// Build 3D overlay line segments: ground reference grid + imported DXF overlay +
+/// DXF baseline/accepted vectors + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
+fn build_scene_lines(
+    cloud: &PointCloud,
+    qa: &QaQueue,
+    slice: &SliceBox,
+    overlay_dxf: Option<&DxfDocument>,
+) -> Arc<[LineVertexGpu]> {
     let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
+
+    if let Some(ov) = overlay_dxf {
+        lines.extend(build_dxf_overlay_lines(ov, cloud.origin_world));
+    }
 
     if let Ok(doc) = DxfDocument::from_cloud_and_qa(cloud, qa) {
         lines.extend(build_dxf_overlay_lines(&doc, cloud.origin_world));
@@ -556,6 +565,7 @@ struct PccApp {
     profile_sync_3d: bool,
     show_qa: bool,
     qa_queue: QaQueue,
+    overlay_dxf: Option<DxfDocument>,
     show_palette: bool,
     palette_query: String,
     show_copilot: bool,
@@ -660,7 +670,7 @@ impl PccApp {
         let pending_lines_upload = if has_initial {
             Some(Arc::from(Vec::new()))
         } else {
-            Some(build_scene_lines(&cloud, &qa_queue, &slice))
+            Some(build_scene_lines(&cloud, &qa_queue, &slice, None))
         };
 
         let (control_port, control_rx) = match spawn_control_server(
@@ -697,6 +707,7 @@ impl PccApp {
             profile_sync_3d: false,
             show_qa: true,
             qa_queue,
+            overlay_dxf: None,
             show_palette: false,
             palette_query: String::new(),
             show_copilot: false,
@@ -754,8 +765,12 @@ impl PccApp {
     }
 
     fn refresh_lines(&mut self) {
-        self.pending_lines_upload =
-            Some(build_scene_lines(&self.cloud, &self.qa_queue, &self.slice));
+        self.pending_lines_upload = Some(build_scene_lines(
+            &self.cloud,
+            &self.qa_queue,
+            &self.slice,
+            self.overlay_dxf.as_ref(),
+        ));
     }
 
     fn sync_slice_to_profile(&mut self) {
@@ -833,6 +848,7 @@ impl PccApp {
                 };
                 self.pending_gpu_upload = Some(Arc::clone(&c.points));
                 self.qa_queue = QaQueue::default();
+                self.overlay_dxf = None;
                 self.pending_copilot_qa.clear();
                 self.exported_once = false;
                 self.status_msg = format!(
@@ -898,6 +914,7 @@ impl PccApp {
                         max: bounds.max_local,
                     };
                     self.qa_queue = QaQueue::default();
+                    self.overlay_dxf = None;
                     self.pending_copilot_qa.clear();
                     self.exported_once = false;
                     self.pending_gpu_upload = None;
@@ -1495,6 +1512,49 @@ impl PccApp {
                     "completed": completed,
                     "failed": failed,
                     "items": self.batch_items,
+                }))
+            }
+            "pcc.load_overlay" => {
+                let dxf_path = params.get("dxf_path").and_then(|v| v.as_str());
+                let qa_path = params.get("qa_json_path").and_then(|v| v.as_str());
+                if dxf_path.is_none() && qa_path.is_none() {
+                    return err(
+                        -32602,
+                        "Invalid params: provide 'dxf_path' and/or 'qa_json_path'",
+                    );
+                }
+                let mut poly_count = 0usize;
+                if let Some(p) = dxf_path {
+                    match DxfDocument::from_dxf_path(p) {
+                        Ok(doc) => {
+                            poly_count = doc.polylines.len();
+                            self.overlay_dxf = Some(doc);
+                        }
+                        Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
+                    }
+                }
+                let mut qa_count = self.qa_queue.flags.len();
+                if let Some(p) = qa_path {
+                    match QaQueue::from_corridor_qa_json(p, self.cloud.origin_world) {
+                        Ok(q) => {
+                            qa_count = q.flags.len();
+                            self.qa_queue = q;
+                            self.show_qa = true;
+                        }
+                        Err(e) => return err(-32000, &format!("Failed to load QA JSON: {}", e)),
+                    }
+                }
+                self.refresh_lines();
+                let msg = format!(
+                    "Loaded CAD overlay ({} polylines, {} QA pins)",
+                    poly_count, qa_count
+                );
+                self.status_msg = msg.clone();
+                self.agent_toast = Some((msg, Instant::now()));
+                ok(json!({
+                    "loaded": true,
+                    "polylines": poly_count,
+                    "qa_flags": qa_count,
                 }))
             }
             "pcc.activity" => {
@@ -2541,39 +2601,42 @@ impl PccApp {
                 egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(12, 15, 20)),
             );
 
-            let label = format!("{} · {}", flag.id, flag.layer);
-            let galley = painter.layout_no_wrap(
-                label,
-                egui::FontId::proportional(11.5),
-                egui::Color32::from_rgb(240, 245, 252),
-            );
-            let tag_pos = egui::pos2(screen_pos.x + 11.0, screen_pos.y - galley.size().y * 0.5);
-            let tag_rect = egui::Rect::from_min_size(
-                tag_pos - egui::vec2(5.0, 2.0),
-                galley.size() + egui::vec2(10.0, 4.0),
-            );
-            painter.rect_filled(
-                tag_rect,
-                5.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    14,
-                    18,
-                    26,
-                    if is_active { 235 } else { 190 },
-                ),
-            );
-            painter.rect_stroke(
-                tag_rect,
-                5.0,
-                egui::Stroke::new(1.0_f32, color),
-                egui::StrokeKind::Inside,
-            );
-            painter.galley(tag_pos, galley, egui::Color32::WHITE);
-
-            let hit_rect = tag_rect.union(egui::Rect::from_center_size(
-                screen_pos,
-                egui::vec2(24.0, 24.0),
-            ));
+            let hit_rect = if is_active || self.qa_queue.flags.len() <= 12 {
+                let label = format!("{} · {}", flag.id, flag.layer);
+                let galley = painter.layout_no_wrap(
+                    label,
+                    egui::FontId::proportional(11.5),
+                    egui::Color32::from_rgb(240, 245, 252),
+                );
+                let tag_pos = egui::pos2(screen_pos.x + 11.0, screen_pos.y - galley.size().y * 0.5);
+                let tag_rect = egui::Rect::from_min_size(
+                    tag_pos - egui::vec2(5.0, 2.0),
+                    galley.size() + egui::vec2(10.0, 4.0),
+                );
+                painter.rect_filled(
+                    tag_rect,
+                    5.0,
+                    egui::Color32::from_rgba_unmultiplied(
+                        14,
+                        18,
+                        26,
+                        if is_active { 235 } else { 190 },
+                    ),
+                );
+                painter.rect_stroke(
+                    tag_rect,
+                    5.0,
+                    egui::Stroke::new(1.0_f32, color),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(tag_pos, galley, egui::Color32::WHITE);
+                tag_rect.union(egui::Rect::from_center_size(
+                    screen_pos,
+                    egui::vec2(24.0, 24.0),
+                ))
+            } else {
+                egui::Rect::from_center_size(screen_pos, egui::vec2(16.0, 16.0))
+            };
             let resp = ui.interact(
                 hit_rect,
                 egui::Id::new(("qa_pin", idx)),
@@ -3199,6 +3262,10 @@ impl eframe::App for PccApp {
                     ui.separator();
 
                     let mut clicked_idx = None;
+                    let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
                     for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
                         let selected = idx == self.qa_queue.active_index;
                         let (badge, color) = match flag.status {
@@ -3257,6 +3324,7 @@ impl eframe::App for PccApp {
                         }
                         ui.add_space(6.0);
                     }
+                    });
                     if let Some(idx) = clicked_idx {
                         self.qa_queue.active_index = idx;
                         self.focus_active_qa();
@@ -3775,6 +3843,7 @@ mod tests {
             profile_sync_3d: false,
             show_qa: true,
             qa_queue: QaQueue::demo_corridor_flags(),
+            overlay_dxf: None,
             show_palette: false,
             palette_query: String::new(),
             show_copilot: false,

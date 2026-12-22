@@ -1,4 +1,5 @@
-use crate::{CrsInfo, PointCloud, Result, DXF_FORMAT_LABEL};
+use crate::{CrsInfo, PccError, PointCloud, Result, DXF_FORMAT_LABEL};
+use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -64,6 +65,61 @@ impl QaQueue {
             ],
             active_index: 0,
         }
+    }
+
+    /// Load low-confidence Glass-Box QA flags from North Idaho Labs `corridor.deliver`
+    /// `qa_flags.json` (`"flagged": [{layer, kind, x, y, z, confidence, vertices?}]`),
+    /// shifting full `f64` world coordinates into camera-local space relative to `origin_world`.
+    pub fn from_corridor_qa_json(path: impl AsRef<Path>, origin_world: DVec3) -> Result<Self> {
+        let raw = std::fs::read_to_string(path.as_ref())?;
+        let doc: serde_json::Value = serde_json::from_str(&raw)?;
+        let arr = doc
+            .get("flagged")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                PccError::InvalidData("qa_flags.json missing 'flagged' array".into())
+            })?;
+        let mut flags = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let layer = item
+                .get("layer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UNKNOWN")
+                .to_string();
+            let kind = item
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("feature");
+            let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let z = item.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let conf = item
+                .get("confidence")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5) as f32;
+            let verts = item.get("vertices").and_then(|v| v.as_u64());
+            let reason = match verts {
+                Some(n) => format!("Low-conf {} ({} verts, {:.0}%)", kind, n, conf * 100.0),
+                None => format!("Low-conf {} ({:.0}%)", kind, conf * 100.0),
+            };
+            flags.push(QaFlag {
+                id: format!("QA-{:03}", i + 1),
+                layer,
+                reason,
+                confidence: conf,
+                pos_local: [
+                    (x - origin_world.x) as f32,
+                    (y - origin_world.y) as f32,
+                    (z - origin_world.z) as f32,
+                ],
+                polyline_local: Vec::new(),
+                status: QaStatus::Pending,
+            });
+        }
+        Ok(Self {
+            flags,
+            active_index: 0,
+        })
     }
 
     pub fn active(&self) -> Option<&QaFlag> {
@@ -289,5 +345,21 @@ mod tests {
         let got = sha256_file(&large).unwrap();
         assert_eq!(got, expected);
         let _ = std::fs::remove_file(large);
+    }
+
+    #[test]
+    fn corridor_qa_json_loader_shifts_f64_world_coords_to_local_pins() {
+        let p = std::env::temp_dir().join("pcc_corridor_qa_test.json");
+        std::fs::write(
+            &p,
+            r#"{"flagged":[{"layer":"POLE","kind":"point","x":105.0,"y":210.0,"z":55.0,"confidence":0.24}]}"#,
+        )
+        .unwrap();
+        let qa = QaQueue::from_corridor_qa_json(&p, DVec3::new(100.0, 200.0, 50.0)).unwrap();
+        assert_eq!(qa.flags.len(), 1);
+        assert_eq!(qa.flags[0].id, "QA-001");
+        assert_eq!(qa.flags[0].layer, "POLE");
+        assert_eq!(qa.flags[0].pos_local, [5.0, 10.0, 5.0]);
+        let _ = std::fs::remove_file(&p);
     }
 }

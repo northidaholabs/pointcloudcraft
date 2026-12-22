@@ -308,6 +308,17 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         "name": "pcc_batch_status",
                         "description": "Inspect the live FIFO Batch Queue status (queued/running/completed/failed items) in PointCloudCraft.",
                         "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "pcc_load_overlay",
+                        "description": "Overlay an extracted 3D DXF file and/or North Idaho Labs qa_flags.json directly onto the live PointCloudCraft 3D viewport.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "dxf_path": { "type": "string", "description": "Path to 3D .dxf file" },
+                                "qa_json_path": { "type": "string", "description": "Path to corridor.deliver qa_flags.json" }
+                            }
+                        }
                     }
                 ]
             }
@@ -391,6 +402,9 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 }
                 "pcc_batch_status" => {
                     mcp_tool_result(id, send_control_request(port, "pcc.batch_status", json!({})).map_err(|e| e.to_string()))
+                }
+                "pcc_load_overlay" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.load_overlay", args_val).map_err(|e| e.to_string()))
                 }
                 _ => json!({
                     "jsonrpc": "2.0",
