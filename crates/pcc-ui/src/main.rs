@@ -2,8 +2,8 @@ use eframe::egui;
 use pcc_core::{
     audit_scan, control_port_from_env, create_and_write_control_token, parse_control_line,
     run_copilot_query, validate_screenshot_path, CameraViewArg, CloudPointGpu, ColorModeArg,
-    CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, PccAction, PointCloud, QaQueue,
-    QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX,
+    CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, LoadStreamEvent, PccAction, PointCloud,
+    QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX,
     PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
@@ -164,6 +164,9 @@ where
 struct ViewportCallback {
     params: RenderParams,
     pending_upload: Option<Arc<Vec<CloudPointGpu>>>,
+    clear_gpu_points: bool,
+    pending_chunks: Vec<Vec<CloudPointGpu>>,
+    pending_lod_rebuild: Option<Arc<Vec<CloudPointGpu>>>,
     pending_lines: Option<Arc<[LineVertexGpu]>>,
 }
 
@@ -177,8 +180,17 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(renderer) = callback_resources.get_mut::<PointCloudRenderer>() {
+            if self.clear_gpu_points {
+                renderer.clear_points();
+            }
             if let Some(points) = &self.pending_upload {
                 renderer.upload_points(device, points);
+            }
+            for chunk in &self.pending_chunks {
+                renderer.append_point_chunk(device, chunk);
+            }
+            if let Some(lod_src) = &self.pending_lod_rebuild {
+                renderer.rebuild_lod_vbo(device, lod_src);
             }
             if let Some(lines) = &self.pending_lines {
                 renderer.upload_lines(device, lines);
@@ -502,7 +514,12 @@ fn resolve_palette_enter(query: &str) -> String {
 struct InFlightLoad {
     started: Instant,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<pcc_core::Result<PointCloud>>,
+    rx: Receiver<LoadStreamEvent>,
+    expected_points: u64,
+    streamed_points: Vec<CloudPointGpu>,
+    received_header: bool,
+    lens_picked: bool,
+    copc_node_count: Option<usize>,
 }
 
 struct InFlightProfile {
@@ -514,6 +531,9 @@ struct InFlightProfile {
 struct PccApp {
     cloud: PointCloud,
     pending_gpu_upload: Option<Arc<Vec<CloudPointGpu>>>,
+    pending_gpu_clear: bool,
+    pending_gpu_chunks: Vec<Vec<CloudPointGpu>>,
+    pending_gpu_lod_rebuild: Option<Arc<Vec<CloudPointGpu>>>,
     pending_lines_upload: Option<Arc<[LineVertexGpu]>>,
     startup_load_pending: bool,
     camera: OrbitCamera,
@@ -630,6 +650,9 @@ impl PccApp {
         let mut app = Self {
             cloud,
             pending_gpu_upload,
+            pending_gpu_clear: false,
+            pending_gpu_chunks: Vec::new(),
+            pending_gpu_lod_rebuild: None,
             pending_lines_upload,
             startup_load_pending: has_initial,
             camera,
@@ -730,14 +753,19 @@ impl PccApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
-        self.status_msg = format!("Loading {} on background worker…", label);
+        self.status_msg = format!("Streaming {}…", label);
         self.loading = Some(InFlightLoad {
             started: Instant::now(),
             cancel,
             rx,
+            expected_points: 0,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
         });
         std::thread::spawn(move || {
-            let _ = tx.send(PointCloud::from_las_path_cancellable(&path, &cancel_worker));
+            PointCloud::stream_from_las_path(&path, &cancel_worker, &tx);
         });
     }
 
@@ -786,14 +814,144 @@ impl PccApp {
     }
 
     fn poll_background_load(&mut self) {
-        let state = self.loading.as_ref().map(|l| l.rx.try_recv());
-        match state {
-            Some(Ok(result)) => {
-                let load = self.loading.take().unwrap();
-                self.apply_load_result(result, load.started.elapsed().as_millis());
+        // Drain up to 4 chunks per frame (~2M pts/frame) so progressive streaming fills
+        // smoothly while keeping the viewport at 60-120 FPS during background decode.
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(load) = &self.loading {
+            for _ in 0..4 {
+                match load.rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                let load = self.loading.take().unwrap();
+        }
+
+        for ev in events {
+            match ev {
+                LoadStreamEvent::Header {
+                    source_path,
+                    name,
+                    expected_points,
+                    origin_world,
+                    bounds,
+                    crs,
+                    copc_node_count,
+                } => {
+                    self.startup_load_pending = false;
+                    self.camera.fit_bounds(bounds.min_local, bounds.max_local);
+                    self.highlight_class = None;
+                    self.profile_center_x = (bounds.min_local[0] + bounds.max_local[0]) * 0.5;
+                    self.profile_sync_3d = false;
+                    self.show_slicer = false;
+                    self.slice = SliceBox {
+                        enabled: false,
+                        min: bounds.min_local,
+                        max: bounds.max_local,
+                    };
+                    self.qa_queue = QaQueue::default();
+                    self.pending_copilot_qa.clear();
+                    self.exported_once = false;
+                    self.pending_gpu_upload = None;
+                    self.pending_gpu_chunks.clear();
+                    self.pending_gpu_clear = true;
+                    self.cloud = PointCloud {
+                        source_path: Some(source_path),
+                        input_sha256: None,
+                        name: name.clone(),
+                        is_demo: false,
+                        origin_world,
+                        bounds,
+                        crs,
+                        has_rgb: false,
+                        has_classifications: false,
+                        points: Arc::new(Vec::new()),
+                    };
+                    self.refresh_lines();
+                    if let Some(load) = &mut self.loading {
+                        load.expected_points = expected_points;
+                        load.received_header = true;
+                        load.copc_node_count = copc_node_count;
+                        load.streamed_points
+                            .reserve((expected_points as usize).min(16_000_000));
+                    }
+                    self.status_msg = match copc_node_count {
+                        Some(n) => format!("Streaming {} (COPC {} nodes)…", name, n),
+                        None => format!("Streaming {}…", name),
+                    };
+                }
+                LoadStreamEvent::Chunk {
+                    points,
+                    has_rgb,
+                    has_classifications,
+                } => {
+                    if let Some(load) = &mut self.loading {
+                        if !load.lens_picked {
+                            self.cloud.has_rgb = has_rgb;
+                            self.cloud.has_classifications = has_classifications;
+                            self.color_mode = default_color_mode_for_cloud(&self.cloud);
+                            load.lens_picked = true;
+                        } else {
+                            self.cloud.has_rgb |= has_rgb;
+                            self.cloud.has_classifications |= has_classifications;
+                        }
+                        load.streamed_points.extend_from_slice(&points);
+                        self.pending_gpu_chunks.push(points);
+                        let got = load.streamed_points.len();
+                        let pct = if load.expected_points > 0 {
+                            ((got as f64 / load.expected_points as f64) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        self.status_msg = format!(
+                            "Streaming {}: {:.1}M / {:.1}M pts ({:.0}%)…",
+                            self.cloud.name,
+                            got as f64 / 1_000_000.0,
+                            load.expected_points as f64 / 1_000_000.0,
+                            pct
+                        );
+                    }
+                }
+                LoadStreamEvent::Finished {
+                    input_sha256,
+                    bounds,
+                    has_rgb,
+                    has_classifications,
+                } => {
+                    if let Some(load) = self.loading.take() {
+                        let elapsed_ms = load.started.elapsed().as_millis();
+                        let pts = Arc::new(load.streamed_points);
+                        self.cloud.input_sha256 = Some(input_sha256);
+                        self.cloud.bounds = bounds;
+                        self.cloud.has_rgb = has_rgb;
+                        self.cloud.has_classifications = has_classifications;
+                        self.cloud.points = Arc::clone(&pts);
+                        self.pending_gpu_lod_rebuild = Some(pts);
+                        self.status_msg = format!(
+                            "Loaded {} ({} pts in {} ms)",
+                            self.cloud.name,
+                            self.cloud.points.len(),
+                            elapsed_ms
+                        );
+                        self.refresh_lines();
+                    }
+                    return;
+                }
+                LoadStreamEvent::Error(err) => {
+                    if let Some(load) = self.loading.take() {
+                        self.apply_load_result(Err(err), load.started.elapsed().as_millis());
+                    }
+                    return;
+                }
+            }
+        }
+
+        if disconnected {
+            if let Some(load) = self.loading.take() {
                 self.apply_load_result(
                     Err(pcc_core::PccError::InvalidData(
                         "Background load worker terminated unexpectedly".into(),
@@ -801,7 +959,6 @@ impl PccApp {
                     load.started.elapsed().as_millis(),
                 );
             }
-            _ => {}
         }
     }
 
@@ -2837,6 +2994,9 @@ impl eframe::App for PccApp {
                 let callback = ViewportCallback {
                     params,
                     pending_upload: self.pending_gpu_upload.take(),
+                    clear_gpu_points: std::mem::take(&mut self.pending_gpu_clear),
+                    pending_chunks: std::mem::take(&mut self.pending_gpu_chunks),
+                    pending_lod_rebuild: self.pending_gpu_lod_rebuild.take(),
                     pending_lines: self.pending_lines_upload.take(),
                 };
                 ui.painter()
@@ -2933,6 +3093,9 @@ mod tests {
         PccApp {
             cloud,
             pending_gpu_upload: None,
+            pending_gpu_clear: false,
+            pending_gpu_chunks: Vec::new(),
+            pending_gpu_lod_rebuild: None,
             pending_lines_upload: None,
             startup_load_pending: startup_pending,
             camera: OrbitCamera::default(),
@@ -3152,6 +3315,11 @@ mod tests {
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
+            expected_points: 0,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
         });
         app.export_dxf_dialog();
         assert!(app.save_file_rx.is_none());
@@ -3246,6 +3414,11 @@ mod tests {
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
+            expected_points: 0,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
         });
         drop(tx);
         app.poll_background_load();

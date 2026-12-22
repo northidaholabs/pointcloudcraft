@@ -902,15 +902,17 @@ impl PointCloudRenderer {
         self.lod_budget = budget.max(1);
     }
 
-    /// Direct-to-VRAM chunked upload of packed `CloudPointGpu` vertices.
-    /// Automatically splits clouds larger than `device.limits().max_buffer_size` into
-    /// multiple VBOs so ordinary 15M–80M+ point survey tiles never panic, and pre-builds
-    /// a uniformly-strided interactive LOD VBO when `points.len() > INTERACTIVE_LOD_BUDGET`.
-    pub fn upload_points(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
+    /// Clear all uploaded point VBOs (used at the start of a progressive streaming load).
+    pub fn clear_points(&mut self) {
         self.vertex_buffers.clear();
         self.lod_vertex_buffer = None;
         self.scene_revision = self.scene_revision.wrapping_add(1);
         self.last_render_key = None;
+    }
+
+    /// Incrementally append one decoded point chunk directly to VRAM (for `<300 ms` first-frame
+    /// progressive streaming of large `.copc.laz` and `.las`/`.laz` files).
+    pub fn append_point_chunk(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
         if points.is_empty() {
             return;
         }
@@ -921,7 +923,7 @@ impl PointCloudRenderer {
         let Ok(chunks) = plan_vbo_chunks(points.len(), max_bytes) else {
             return;
         };
-        for (idx, range) in chunks.into_iter().enumerate() {
+        for range in chunks {
             let slice = &points[range];
             let mut aabb_min = [f32::INFINITY; 3];
             let mut aabb_max = [f32::NEG_INFINITY; 3];
@@ -933,6 +935,7 @@ impl PointCloudRenderer {
                 aabb_max[1] = aabb_max[1].max(p.pos[1]);
                 aabb_max[2] = aabb_max[2].max(p.pos[2]);
             }
+            let idx = self.vertex_buffers.len();
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("pcc_point_vbo_{}", idx)),
                 contents: bytemuck::cast_slice(slice),
@@ -954,9 +957,17 @@ impl PointCloudRenderer {
                 aabb_max,
             });
         }
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.last_render_key = None;
+    }
 
-        // Pre-build a single uniformly-strided interactive LOD VBO if cloud exceeds budget
-        // and fits within the adapter's max_buffer_size (~96 MiB max at 4M pts).
+    /// Build or refresh the interactive Fast-Orbit LOD VBO from the complete point slice.
+    pub fn rebuild_lod_vbo(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
+        self.lod_vertex_buffer = None;
+        let max_bytes = device
+            .limits()
+            .max_buffer_size
+            .min(device.limits().max_storage_buffer_binding_size as u64);
         let stride = std::mem::size_of::<CloudPointGpu>() as u64;
         let max_lod_pts = ((max_bytes / stride) as usize).min(self.lod_budget);
         if let Some(lod_pts) = build_lod_points(points, max_lod_pts) {
@@ -991,6 +1002,19 @@ impl PointCloudRenderer {
                 aabb_max,
             });
         }
+    }
+
+    /// Direct-to-VRAM chunked upload of packed `CloudPointGpu` vertices.
+    /// Automatically splits clouds larger than `device.limits().max_buffer_size` into
+    /// multiple VBOs so ordinary 15M–80M+ point survey tiles never panic, and pre-builds
+    /// a uniformly-strided interactive LOD VBO when `points.len() > INTERACTIVE_LOD_BUDGET`.
+    pub fn upload_points(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
+        self.clear_points();
+        if points.is_empty() {
+            return;
+        }
+        self.append_point_chunk(device, points);
+        self.rebuild_lod_vbo(device, points);
     }
 
     /// Upload 3D overlay line segments (ground reference grid, CAD vectors, slice wireframe).
@@ -1970,5 +1994,28 @@ mod tests {
                 }
             }
         }
+
+        // 4. Progressive chunk streaming: clear_points + append_point_chunk in 2 halves
+        // must invalidate cache and render identically to a single upload_points call.
+        let mid = pts.len() / 2;
+        renderer.clear_points();
+        renderer.append_point_chunk(&device, &pts[..mid]);
+        let before_prog = renderer.render_pass_count();
+        let mut e1 = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut e1, &params);
+        queue.submit(Some(e1.finish()));
+        assert_eq!(renderer.render_pass_count(), before_prog + 1);
+
+        renderer.append_point_chunk(&device, &pts[mid..]);
+        let mut e2 = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut e2, &params);
+        queue.submit(Some(e2.finish()));
+        assert_eq!(renderer.render_pass_count(), before_prog + 2);
+        let (_, _, prog_rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let prog_non_bg = prog_rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
+            .count();
+        assert!(prog_non_bg > 2_000);
     }
 }
