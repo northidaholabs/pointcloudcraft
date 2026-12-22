@@ -218,6 +218,18 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "out": { "type": "string", "description": "Destination .png file path" }
                             }
                         }
+                    },
+                    {
+                        "name": "pcc_run_narrow_ai",
+                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Corridor Linework AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["workflow"],
+                            "properties": {
+                                "workflow": { "type": "string", "description": "corridor | canopy" },
+                                "target": { "type": "string", "description": "auto | local | cloud" }
+                            }
+                        }
                     }
                 ]
             }
@@ -292,6 +304,9 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 }
                 "pcc_live_screenshot" => {
                     mcp_tool_result(id, send_control_request(port, "pcc.screenshot", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_run_narrow_ai" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()))
                 }
                 _ => json!({
                     "jsonrpc": "2.0",

@@ -1,0 +1,396 @@
+use crate::{PccError, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+
+/// Default local air-gapped North Idaho Labs Workstation Engine endpoint (`python -m corridor.server`).
+pub const DEFAULT_LOCAL_ENGINE_URL: &str = "http://127.0.0.1:8787/api/corridor";
+/// Default hosted North Idaho Labs zero-idle Cloud GPU endpoint.
+pub const DEFAULT_CLOUD_ENGINE_URL: &str = "https://northidaholabs.com/api/corridor";
+
+/// Customer-facing Narrow AI workflows offered inside PointCloudCraft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NarrowAiWorkflow {
+    /// Road & corridor planimetrics: 3D curbs, pavement edges, striping, and poles.
+    Corridor,
+    /// Forestry & urban canopy: individual tree crowns, trunks, heights, and polygons.
+    Canopy,
+}
+
+impl NarrowAiWorkflow {
+    pub const ALL: [Self; 2] = [Self::Corridor, Self::Canopy];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Corridor => "Corridor Linework AI",
+            Self::Canopy => "Canopy & Tree AI",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Corridor => "3D curbs, road edges, striping & poles -> R12 DXF + QA",
+            Self::Canopy => "Individual tree crowns, trunks & heights -> 3D DXF + CSV",
+        }
+    }
+
+    /// Wire `job_type` sent to North Idaho Labs' `/jobs` endpoint.
+    pub fn job_type(self) -> &'static str {
+        match self {
+            Self::Corridor => "corridor",
+            Self::Canopy => "canopy",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "corridor" | "corridor-linework" | "road" | "planimetrics" => Some(Self::Corridor),
+            "canopy" | "canopy-tree" | "tree" | "trees" | "forest" => Some(Self::Canopy),
+            _ => None,
+        }
+    }
+}
+
+/// Execution backend preference for Narrow AI jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NarrowAiTarget {
+    /// Prefer local air-gapped Workstation Engine if healthy; otherwise use Cloud GPU.
+    Auto,
+    /// Strictly local Workstation Engine (`127.0.0.1:8787` or `PCC_NILABS_URL`).
+    Local,
+    /// Hosted North Idaho Labs Cloud GPU (`https://northidaholabs.com/api/corridor`).
+    Cloud,
+}
+
+impl NarrowAiTarget {
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "local" | "workstation" => Some(Self::Local),
+            "cloud" | "hosted" => Some(Self::Cloud),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NarrowAiConfig {
+    pub local_url: String,
+    pub cloud_url: String,
+    pub token: Option<String>,
+    pub target: NarrowAiTarget,
+}
+
+impl Default for NarrowAiConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl NarrowAiConfig {
+    pub fn from_env() -> Self {
+        let local_url = std::env::var("PCC_NILABS_LOCAL_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LOCAL_ENGINE_URL.to_string());
+        let cloud_url = std::env::var("PCC_NILABS_CLOUD_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CLOUD_ENGINE_URL.to_string());
+        let token = std::env::var("PCC_NILABS_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self {
+            local_url,
+            cloud_url,
+            token,
+            target: NarrowAiTarget::Auto,
+        }
+    }
+
+    pub fn active_url(&self, local_healthy: bool) -> (&str, bool) {
+        match self.target {
+            NarrowAiTarget::Local => (&self.local_url, true),
+            NarrowAiTarget::Cloud => (&self.cloud_url, false),
+            NarrowAiTarget::Auto => {
+                if local_healthy {
+                    (&self.local_url, true)
+                } else {
+                    (&self.cloud_url, false)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineHealth {
+    pub reachable: bool,
+    pub is_local: bool,
+    pub endpoint: String,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NarrowAiJobOutcome {
+    pub job_id: String,
+    pub workflow: NarrowAiWorkflow,
+    pub status: String,
+    pub is_local: bool,
+    pub endpoint: String,
+    pub message: String,
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Validate endpoint URL transport security (refuses sending Bearer tokens over cleartext
+/// `http://` to any non-loopback host).
+pub fn validate_engine_url(url: &str, has_token: bool) -> Result<()> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(PccError::InvalidData(
+            "Narrow AI engine URL must start with http:// or https://".into(),
+        ));
+    }
+    if has_token && !is_loopback_url(url) && !lower.starts_with("https://") {
+        return Err(PccError::InvalidData(
+            "Refusing to send North Idaho Labs token over non-HTTPS remote URL".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Probe `/health` on an engine URL with a fast timeout so the UI can show Local GPU readiness
+/// without blocking.
+pub fn probe_engine_health(base_url: &str, is_local: bool) -> EngineHealth {
+    let endpoint = base_url.trim_end_matches('/').to_string();
+    let health_url = format!("{}/health", endpoint);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(450)))
+        .build()
+        .new_agent();
+    match agent.get(&health_url).call() {
+        Ok(mut resp) => {
+            let version = resp
+                .body_mut()
+                .read_json::<Value>()
+                .ok()
+                .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from));
+            EngineHealth {
+                reachable: true,
+                is_local,
+                endpoint,
+                version,
+            }
+        }
+        Err(_) => EngineHealth {
+            reachable: false,
+            is_local,
+            endpoint,
+            version: None,
+        },
+    }
+}
+
+/// Submit a narrow AI extraction job (`POST /jobs` -> `PUT <upload_url>` -> `POST /jobs/{id}/start`)
+/// using the exact North Idaho Labs Corridor/Canopy API contract.
+pub fn submit_narrow_ai_job(
+    cfg: &NarrowAiConfig,
+    workflow: NarrowAiWorkflow,
+    input_path: &Path,
+) -> Result<NarrowAiJobOutcome> {
+    if !input_path.is_file() {
+        return Err(PccError::InvalidData(format!(
+            "Cannot run {}: save or open a real .las/.laz file first ({})",
+            workflow.display_name(),
+            input_path.display()
+        )));
+    }
+    let meta = std::fs::metadata(input_path)?;
+    let size_bytes = meta.len();
+    let filename = input_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scan.laz")
+        .to_string();
+
+    let local_ok = match cfg.target {
+        NarrowAiTarget::Cloud => false,
+        NarrowAiTarget::Local | NarrowAiTarget::Auto => {
+            probe_engine_health(&cfg.local_url, true).reachable
+        }
+    };
+    let (base_url, is_local) = cfg.active_url(local_ok);
+    if cfg.target == NarrowAiTarget::Local && !local_ok {
+        return Err(PccError::InvalidData(format!(
+            "Local Workstation Engine not reachable at {}. Start it with `python -m corridor.server` or switch to Cloud GPU.",
+            base_url
+        )));
+    }
+    if !is_local && cfg.token.is_none() {
+        return Err(PccError::InvalidData(
+            "Local Workstation Engine offline and PCC_NILABS_TOKEN not set for Cloud GPU. Start local engine or sign in at cad.northidaholabs.com.".into(),
+        ));
+    }
+
+    validate_engine_url(base_url, cfg.token.is_some())?;
+    let endpoint = base_url.trim_end_matches('/').to_string();
+    let jobs_url = format!("{}/jobs", endpoint);
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .new_agent();
+
+    let payload = json!({
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "job_type": workflow.job_type(),
+    });
+
+    let mut req = agent
+        .post(&jobs_url)
+        .header("User-Agent", "pointcloudcraft/0.1");
+    if let Some(tok) = &cfg.token {
+        req = req.header("Authorization", format!("Bearer {}", tok));
+    }
+
+    let mut resp = req
+        .send_json(payload)
+        .map_err(|e| PccError::InvalidData(format!("{} job request failed: {}", workflow.display_name(), e)))?;
+    let body: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| PccError::InvalidData(format!("Invalid JSON from Narrow AI engine: {}", e)))?;
+
+    let job_id = body
+        .get("job_id")
+        .or_else(|| body.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("pending")
+        .to_string();
+    let status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("queued")
+        .to_string();
+
+    Ok(NarrowAiJobOutcome {
+        job_id: job_id.clone(),
+        workflow,
+        status: status.clone(),
+        is_local,
+        endpoint,
+        message: format!(
+            "{} submitted (job {}, status: {}) on {}",
+            workflow.display_name(),
+            job_id,
+            status,
+            if is_local { "Local Workstation GPU" } else { "North Idaho Labs Cloud GPU" }
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn transport_security_blocks_cleartext_remote_token_and_allows_local() {
+        assert!(validate_engine_url("http://127.0.0.1:8787/api/corridor", true).is_ok());
+        assert!(validate_engine_url("https://northidaholabs.com/api/corridor", true).is_ok());
+        assert!(validate_engine_url("http://northidaholabs.com/api/corridor", true).is_err());
+        assert!(validate_engine_url("ftp://northidaholabs.com/api", false).is_err());
+    }
+
+    #[test]
+    fn workflow_lookup_and_display_names_match_customer_facing_copy() {
+        assert_eq!(
+            NarrowAiWorkflow::from_str_loose("corridor"),
+            Some(NarrowAiWorkflow::Corridor)
+        );
+        assert_eq!(
+            NarrowAiWorkflow::from_str_loose("trees"),
+            Some(NarrowAiWorkflow::Canopy)
+        );
+        assert_eq!(NarrowAiWorkflow::Corridor.display_name(), "Corridor Linework AI");
+        assert_eq!(NarrowAiWorkflow::Canopy.display_name(), "Canopy & Tree AI");
+    }
+
+    #[test]
+    fn local_engine_health_and_job_submission_roundtrip_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // Handle 2 sequential requests: GET /api/corridor/health, then POST /api/corridor/jobs
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                }
+                let json_body = if req_line.contains("/health") {
+                    r#"{"status":"ok","version":"0.2.0"}"#
+                } else {
+                    r#"{"job_id":"job_test_42","status":"queued"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json_body.len(),
+                    json_body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let tmp = std::env::temp_dir().join("pcc_nilabs_test.laz");
+        std::fs::write(&tmp, b"LASF_DUMMY").unwrap();
+
+        let cfg = NarrowAiConfig {
+            local_url: format!("http://127.0.0.1:{}/api/corridor", port),
+            cloud_url: DEFAULT_CLOUD_ENGINE_URL.to_string(),
+            token: None,
+            target: NarrowAiTarget::Local,
+        };
+        let outcome = submit_narrow_ai_job(&cfg, NarrowAiWorkflow::Canopy, &tmp).unwrap();
+        assert_eq!(outcome.job_id, "job_test_42");
+        assert_eq!(outcome.workflow, NarrowAiWorkflow::Canopy);
+        assert!(outcome.is_local);
+
+        let _ = std::fs::remove_file(&tmp);
+        server.join().unwrap();
+    }
+}

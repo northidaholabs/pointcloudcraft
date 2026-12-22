@@ -4,6 +4,7 @@ pub mod control;
 pub mod copc;
 pub mod copilot;
 pub mod dxf;
+pub mod nilabs;
 pub mod qa;
 
 pub use audit::{audit_scan, ScanAudit};
@@ -22,6 +23,11 @@ pub use copilot::{
     PROFILE_DEPTH_MIN,
 };
 pub use dxf::{DxfDocument, DxfPolyline3d, DXF_ACADVER, DXF_FORMAT_LABEL};
+pub use nilabs::{
+    probe_engine_health, submit_narrow_ai_job, validate_engine_url, EngineHealth, NarrowAiConfig,
+    NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow, DEFAULT_CLOUD_ENGINE_URL,
+    DEFAULT_LOCAL_ENGINE_URL,
+};
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 
 use thiserror::Error;

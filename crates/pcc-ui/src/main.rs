@@ -1,10 +1,11 @@
 use eframe::egui;
 use pcc_core::{
     audit_scan, control_port_from_env, create_and_write_control_token, parse_control_line,
-    run_copilot_query, validate_screenshot_path, CameraViewArg, CloudPointGpu, ColorModeArg,
-    CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, LoadStreamEvent, PccAction, PointCloud,
-    QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX,
-    PROFILE_DEPTH_MIN,
+    probe_engine_health, run_copilot_query, submit_narrow_ai_job, validate_screenshot_path,
+    CameraViewArg, CloudPointGpu, ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan,
+    DxfDocument, LoadStreamEvent, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiTarget,
+    NarrowAiWorkflow, PccAction, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
+    MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
@@ -557,6 +558,12 @@ struct PccApp {
     show_palette: bool,
     palette_query: String,
     show_copilot: bool,
+    show_narrow_ai: bool,
+    narrow_ai_config: NarrowAiConfig,
+    narrow_ai_local_ready: bool,
+    narrow_ai_health_rx: Option<Receiver<bool>>,
+    narrow_ai_rx: Option<Receiver<pcc_core::Result<NarrowAiJobOutcome>>>,
+    narrow_ai_last_msg: String,
     copilot_prompt: String,
     copilot_reply: String,
     copilot_config: CopilotConfig,
@@ -676,6 +683,12 @@ impl PccApp {
             show_palette: false,
             palette_query: String::new(),
             show_copilot: false,
+            show_narrow_ai: false,
+            narrow_ai_config: NarrowAiConfig::from_env(),
+            narrow_ai_local_ready: false,
+            narrow_ai_health_rx: None,
+            narrow_ai_rx: None,
+            narrow_ai_last_msg: String::new(),
             copilot_prompt: String::new(),
             copilot_reply: String::new(),
             copilot_config: CopilotConfig::from_env(),
@@ -1365,6 +1378,31 @@ impl PccApp {
                 }
                 ok(json!({ "updated": true }))
             }
+            "pcc.run_ai" => {
+                let Some(wf_str) = params.get("workflow").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'workflow' (corridor|canopy)");
+                };
+                let Some(workflow) = NarrowAiWorkflow::from_str_loose(wf_str) else {
+                    return err(-32602, "Invalid workflow (expected corridor|canopy)");
+                };
+                let target = match params.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match NarrowAiTarget::from_str_loose(s) {
+                        Some(t) => Some(t),
+                        None => return err(-32602, "Invalid target (expected auto|local|cloud)"),
+                    },
+                    Some(_) => return err(-32602, "Invalid target: expected string"),
+                };
+                if self.cloud.source_path.is_none() {
+                    return err(-32000, "No local .las/.laz file is currently loaded");
+                }
+                self.trigger_narrow_ai(workflow, target);
+                ok(json!({
+                    "started": true,
+                    "workflow": workflow.job_type(),
+                    "display_name": workflow.display_name(),
+                }))
+            }
             _ => err(-32601, "Method not found"),
         }
     }
@@ -1429,6 +1467,81 @@ impl PccApp {
             }
             if let Some(resp) = self.handle_control_rpc(env.id, &env.method, &env.params) {
                 let _ = env.reply_tx.send(resp);
+            }
+        }
+    }
+
+    fn refresh_narrow_ai_health(&mut self) {
+        if self.narrow_ai_health_rx.is_some() {
+            return;
+        }
+        let url = self.narrow_ai_config.local_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.narrow_ai_health_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_engine_health(&url, true).reachable);
+        });
+    }
+
+    fn trigger_narrow_ai(&mut self, workflow: NarrowAiWorkflow, target_override: Option<NarrowAiTarget>) {
+        if self.narrow_ai_rx.is_some() {
+            self.status_msg = "A Narrow AI extraction job is already running…".into();
+            return;
+        }
+        let Some(path) = self.cloud.source_path.clone() else {
+            let msg = format!(
+                "Open a local .las/.laz file first to run {}",
+                workflow.display_name()
+            );
+            self.narrow_ai_last_msg = msg.clone();
+            self.status_msg = msg;
+            return;
+        };
+        let mut cfg = self.narrow_ai_config.clone();
+        if let Some(t) = target_override {
+            cfg.target = t;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.narrow_ai_rx = Some(rx);
+        self.narrow_ai_last_msg = format!("Submitting {}…", workflow.display_name());
+        self.status_msg = format!("Running {}…", workflow.display_name());
+        std::thread::spawn(move || {
+            let _ = tx.send(submit_narrow_ai_job(&cfg, workflow, &path));
+        });
+    }
+
+    fn poll_background_narrow_ai(&mut self) {
+        if let Some(rx) = &self.narrow_ai_health_rx {
+            match rx.try_recv() {
+                Ok(ready) => {
+                    self.narrow_ai_local_ready = ready;
+                    self.narrow_ai_health_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.narrow_ai_health_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.narrow_ai_rx {
+            match rx.try_recv() {
+                Ok(Ok(outcome)) => {
+                    self.narrow_ai_rx = None;
+                    self.narrow_ai_last_msg = outcome.message.clone();
+                    self.status_msg = outcome.message;
+                }
+                Ok(Err(e)) => {
+                    self.narrow_ai_rx = None;
+                    let msg = e.to_string();
+                    self.narrow_ai_last_msg = msg.clone();
+                    self.status_msg = msg;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.narrow_ai_rx = None;
+                    self.narrow_ai_last_msg = "Narrow AI worker disconnected".into();
+                    self.status_msg = self.narrow_ai_last_msg.clone();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -2344,6 +2457,7 @@ impl eframe::App for PccApp {
         self.poll_background_export();
         self.poll_background_profile();
         self.poll_background_copilot();
+        self.poll_background_narrow_ai();
         self.poll_control_requests(ctx);
 
         // Drag-and-drop .las/.laz directly onto the window
@@ -2476,6 +2590,14 @@ impl eframe::App for PccApp {
                         .clicked()
                     {
                         self.show_palette = !self.show_palette;
+                    }
+                    if ui
+                        .toggle_value(&mut self.show_narrow_ai, "Run AI")
+                        .on_hover_text("Run Corridor Linework AI or Canopy & Tree AI on the loaded cloud")
+                        .changed()
+                        && self.show_narrow_ai
+                    {
+                        self.refresh_narrow_ai_health();
                     }
                     ui.toggle_value(&mut self.show_copilot, "AI Copilot")
                         .on_hover_text("Toggle local-first Foundation LLM Copilot (Cmd/Ctrl+I)");
@@ -2812,6 +2934,86 @@ impl eframe::App for PccApp {
                 });
         }
 
+        // Narrow AI Extraction Drawer (Corridor Linework AI + Canopy & Tree AI)
+        if self.show_narrow_ai {
+            egui::Window::new("North Idaho Labs — Narrow AI Extraction")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_TOP, [-14.0, 72.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.horizontal(|ui| {
+                        let (badge, col) = if self.narrow_ai_local_ready {
+                            ("Local Workstation GPU: Ready", egui::Color32::from_rgb(76, 214, 130))
+                        } else if self.narrow_ai_config.token.is_some() {
+                            ("Cloud GPU (PAYG): Ready", egui::Color32::from_rgb(100, 185, 255))
+                        } else {
+                            ("Local GPU Offline · Cloud Sign-In Required", egui::Color32::from_rgb(245, 180, 70))
+                        };
+                        ui.label(egui::RichText::new(badge).small().strong().color(col));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("x").clicked() {
+                                self.show_narrow_ai = false;
+                            }
+                            if ui.small_button("Refresh").clicked() {
+                                self.refresh_narrow_ai_health();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Engine:").small().weak());
+                        ui.selectable_value(&mut self.narrow_ai_config.target, NarrowAiTarget::Auto, "Auto");
+                        ui.selectable_value(&mut self.narrow_ai_config.target, NarrowAiTarget::Local, "Local GPU");
+                        ui.selectable_value(&mut self.narrow_ai_config.target, NarrowAiTarget::Cloud, "Cloud GPU");
+                    });
+                    ui.separator();
+
+                    let busy = self.narrow_ai_rx.is_some();
+                    for wf in NarrowAiWorkflow::ALL {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(22, 27, 37))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 56, 74)))
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.strong(wf.display_name());
+                                        ui.label(
+                                            egui::RichText::new(wf.subtitle())
+                                                .small()
+                                                .color(egui::Color32::from_rgb(175, 188, 206)),
+                                        );
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new("Run")
+                                                    .fill(egui::Color32::from_rgb(34, 104, 196)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.trigger_narrow_ai(wf, None);
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+
+                    if !self.narrow_ai_last_msg.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.narrow_ai_last_msg)
+                                .small()
+                                .color(egui::Color32::from_rgb(200, 214, 232)),
+                        );
+                    }
+                });
+        }
+
         // Cmd/Ctrl+K Unified Command Palette & AI Copilot
         if self.show_palette {
             egui::Window::new("Command Palette & AI Copilot (Cmd/Ctrl+K)")
@@ -3039,6 +3241,8 @@ impl eframe::App for PccApp {
             || self.save_file_rx.is_some()
             || self.profile_inflight.is_some()
             || self.copilot_rx.is_some()
+            || self.narrow_ai_rx.is_some()
+            || self.narrow_ai_health_rx.is_some()
             || self.rpc_screenshot_reply.is_some()
             || self.screenshot_out.is_some();
         if has_bg_work {
@@ -3119,6 +3323,12 @@ mod tests {
             show_palette: false,
             palette_query: String::new(),
             show_copilot: false,
+            show_narrow_ai: false,
+            narrow_ai_config: NarrowAiConfig::from_env(),
+            narrow_ai_local_ready: false,
+            narrow_ai_health_rx: None,
+            narrow_ai_rx: None,
+            narrow_ai_last_msg: String::new(),
             copilot_prompt: String::new(),
             copilot_reply: String::new(),
             copilot_config: CopilotConfig {
