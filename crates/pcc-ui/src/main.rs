@@ -563,11 +563,18 @@ struct PccApp {
     narrow_ai_local_ready: bool,
     narrow_ai_health_rx: Option<Receiver<bool>>,
     narrow_ai_rx: Option<Receiver<pcc_core::Result<NarrowAiJobOutcome>>>,
+    narrow_ai_started: Option<Instant>,
+    narrow_ai_active_label: String,
     narrow_ai_last_msg: String,
     copilot_prompt: String,
     copilot_reply: String,
     copilot_config: CopilotConfig,
     copilot_rx: Option<Receiver<pcc_core::Result<CopilotPlan>>>,
+    copilot_started: Option<Instant>,
+    /// Brief activity toast for external MCP / control-socket agent actions (shown in top-center AI island).
+    agent_toast: Option<(String, Instant)>,
+    /// Persistent external agent activity indicator (set via `pcc.activity` while external GPU jobs run).
+    external_agent_activity: Option<(String, Instant)>,
     /// Staged LLM-proposed QA decisions awaiting explicit human click confirmation
     /// (prevents untrusted LAS/CRS prompt-injection from silently signing off QA receipts).
     pending_copilot_qa: Vec<(String, QaStatus)>,
@@ -688,11 +695,16 @@ impl PccApp {
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
             narrow_ai_rx: None,
+            narrow_ai_started: None,
+            narrow_ai_active_label: String::new(),
             narrow_ai_last_msg: String::new(),
             copilot_prompt: String::new(),
             copilot_reply: String::new(),
             copilot_config: CopilotConfig::from_env(),
             copilot_rx: None,
+            copilot_started: None,
+            agent_toast: None,
+            external_agent_activity: None,
             pending_copilot_qa: Vec::new(),
             show_guide: !has_initial,
             guide_step: GuideStep::Inspect,
@@ -1057,7 +1069,8 @@ impl PccApp {
         let cfg = self.copilot_config.clone();
         let (tx, rx) = mpsc::channel();
         self.copilot_rx = Some(rx);
-        self.copilot_reply = "Thinking…".into();
+        self.copilot_started = Some(Instant::now());
+        self.copilot_reply = "Planning actions…".into();
         self.status_msg = format!("Copilot ({}): running…", cfg.model);
         std::thread::spawn(move || {
             let _ = tx.send(run_copilot_query(&cfg, &prompt, &ctx));
@@ -1238,6 +1251,7 @@ impl PccApp {
                     return err(-32602, "Invalid params: expected string 'path' or demo:true");
                 };
                 self.load_cloud_path(PathBuf::from(path_str));
+                self.agent_toast = Some((format!("Opened {}", path_str), Instant::now()));
                 ok(json!({ "loading": path_str }))
             }
             "pcc.view" => {
@@ -1376,6 +1390,7 @@ impl PccApp {
                 if lines_dirty {
                     self.refresh_lines();
                 }
+                self.agent_toast = Some(("Updated viewport".into(), Instant::now()));
                 ok(json!({ "updated": true }))
             }
             "pcc.run_ai" => {
@@ -1402,6 +1417,23 @@ impl PccApp {
                     "workflow": workflow.job_type(),
                     "display_name": workflow.display_name(),
                 }))
+            }
+            "pcc.activity" => {
+                let active = params
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if active {
+                    let label = params
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("AI Agent working…")
+                        .to_string();
+                    self.external_agent_activity = Some((label, Instant::now()));
+                } else {
+                    self.external_agent_activity = None;
+                }
+                ok(json!({ "active": active }))
             }
             _ => err(-32601, "Method not found"),
         }
@@ -1503,6 +1535,8 @@ impl PccApp {
         }
         let (tx, rx) = mpsc::channel();
         self.narrow_ai_rx = Some(rx);
+        self.narrow_ai_started = Some(Instant::now());
+        self.narrow_ai_active_label = workflow.display_name().to_string();
         self.narrow_ai_last_msg = format!("Submitting {}…", workflow.display_name());
         self.status_msg = format!("Running {}…", workflow.display_name());
         std::thread::spawn(move || {
@@ -1527,17 +1561,20 @@ impl PccApp {
             match rx.try_recv() {
                 Ok(Ok(outcome)) => {
                     self.narrow_ai_rx = None;
+                    self.narrow_ai_started = None;
                     self.narrow_ai_last_msg = outcome.message.clone();
                     self.status_msg = outcome.message;
                 }
                 Ok(Err(e)) => {
                     self.narrow_ai_rx = None;
+                    self.narrow_ai_started = None;
                     let msg = e.to_string();
                     self.narrow_ai_last_msg = msg.clone();
                     self.status_msg = msg;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.narrow_ai_rx = None;
+                    self.narrow_ai_started = None;
                     self.narrow_ai_last_msg = "Narrow AI worker disconnected".into();
                     self.status_msg = self.narrow_ai_last_msg.clone();
                 }
@@ -1551,20 +1588,145 @@ impl PccApp {
         match state {
             Some(Ok(Ok(plan))) => {
                 self.copilot_rx = None;
+                self.copilot_started = None;
                 self.apply_copilot_plan(plan);
             }
             Some(Ok(Err(err))) => {
                 self.copilot_rx = None;
+                self.copilot_started = None;
                 self.copilot_reply = format!("Error: {}", err);
                 self.status_msg = format!("Copilot error: {}", err);
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.copilot_rx = None;
+                self.copilot_started = None;
                 self.copilot_reply = "Copilot worker terminated unexpectedly".into();
                 self.status_msg = self.copilot_reply.clone();
             }
             _ => {}
         }
+    }
+
+    fn cancel_active_ai(&mut self) {
+        if self.copilot_rx.take().is_some() {
+            self.copilot_started = None;
+            self.copilot_reply = "Cancelled.".into();
+            self.status_msg = "Copilot request cancelled".into();
+        }
+        if self.narrow_ai_rx.take().is_some() {
+            self.narrow_ai_started = None;
+            self.narrow_ai_last_msg = "Cancelled.".into();
+            self.status_msg = "Narrow AI submission cancelled".into();
+        }
+        self.external_agent_activity = None;
+    }
+
+    /// Top-center floating AI Activity Island + subtle breathing viewport border.
+    /// Zero footprint when idle; never collides with Top-Left Guide, Top-Right Legend/Drawer,
+    /// or Bottom-Center Camera Pill.
+    fn draw_ai_activity_overlay(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        const AGENT_TOAST_TTL: Duration = Duration::from_secs(3);
+        let now = Instant::now();
+        if let Some((_, t)) = &self.agent_toast {
+            if now.saturating_duration_since(*t) >= AGENT_TOAST_TTL {
+                self.agent_toast = None;
+            }
+        }
+
+        let active_in_flight: Option<(String, Instant, bool)> = if let Some(t) = self.copilot_started
+        {
+            Some((
+                format!("Copilot ({}) · Planning…", self.copilot_config.model),
+                t,
+                true,
+            ))
+        } else if let Some(t) = self.narrow_ai_started {
+            Some((format!("{} · Running…", self.narrow_ai_active_label), t, true))
+        } else if let Some((label, t)) = &self.external_agent_activity {
+            Some((label.clone(), *t, true))
+        } else {
+            None
+        };
+
+        let toast_label = if active_in_flight.is_none() {
+            self.agent_toast.as_ref().map(|(l, _)| l.clone())
+        } else {
+            None
+        };
+
+        if active_in_flight.is_none() && toast_label.is_none() {
+            return;
+        }
+
+        // Subtle 2 px breathing cyan/indigo border around the 3D viewport perimeter.
+        let phase = (ctx.input(|i| i.time) * 3.2).sin() as f32 * 0.5 + 0.5;
+        let border_alpha = if active_in_flight.is_some() {
+            (95.0 + phase * 115.0) as u8
+        } else {
+            130u8
+        };
+        let accent = egui::Color32::from_rgba_unmultiplied(78, 188, 255, border_alpha);
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("pcc_ai_border"),
+        ))
+        .rect_stroke(
+            viewport_rect.shrink(1.0),
+            0.0,
+            egui::Stroke::new(2.0_f32, accent),
+            egui::StrokeKind::Inside,
+        );
+
+        let top_center = egui::pos2(viewport_rect.center().x, viewport_rect.top() + 18.0);
+        egui::Area::new(egui::Id::new("pcc_ai_activity_island"))
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(top_center)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 22, 34, 240))
+                    .stroke(egui::Stroke::new(
+                        1.2_f32,
+                        egui::Color32::from_rgb(74, 168, 248),
+                    ))
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some((label, started, cancellable)) = &active_in_flight {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                let secs = now.saturating_duration_since(*started).as_secs_f32();
+                                ui.label(
+                                    egui::RichText::new(format!("{}  {:.1}s", label, secs))
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(220, 238, 255)),
+                                );
+                                if *cancellable
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Stop")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(255, 195, 195)),
+                                            )
+                                            .fill(egui::Color32::from_rgb(96, 34, 38)),
+                                        )
+                                        .clicked()
+                                {
+                                    self.cancel_active_ai();
+                                }
+                            } else if let Some(label) = &toast_label {
+                                ui.label(
+                                    egui::RichText::new(format!("AI Agent -> {}", label))
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(138, 214, 255)),
+                                );
+                            }
+                        });
+                    });
+            });
     }
 
     fn poll_background_profile(&mut self) {
@@ -3230,6 +3392,7 @@ impl eframe::App for PccApp {
 
                 self.draw_coach_card(ctx, rect);
                 self.draw_lens_legend(ctx, rect);
+                self.draw_ai_activity_overlay(ctx, rect);
                 self.draw_viewport_hud_pill(ctx, rect);
             });
 
@@ -3243,6 +3406,8 @@ impl eframe::App for PccApp {
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()
             || self.narrow_ai_health_rx.is_some()
+            || self.agent_toast.is_some()
+            || self.external_agent_activity.is_some()
             || self.rpc_screenshot_reply.is_some()
             || self.screenshot_out.is_some();
         if has_bg_work {
@@ -3328,6 +3493,8 @@ mod tests {
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
             narrow_ai_rx: None,
+            narrow_ai_started: None,
+            narrow_ai_active_label: String::new(),
             narrow_ai_last_msg: String::new(),
             copilot_prompt: String::new(),
             copilot_reply: String::new(),
@@ -3339,6 +3506,9 @@ mod tests {
                 timeout_secs: 5,
             },
             copilot_rx: None,
+            copilot_started: None,
+            agent_toast: None,
+            external_agent_activity: None,
             pending_copilot_qa: Vec::new(),
             show_guide: false,
             guide_step: GuideStep::Inspect,
@@ -3867,6 +4037,20 @@ mod tests {
             .unwrap();
         assert_eq!(clear["result"]["updated"], true);
         assert_eq!(app.highlight_class, None);
+        assert!(app.agent_toast.is_some());
+
+        // External AI activity indicator (`pcc.activity`) sets and clears cleanly.
+        let act_on = app
+            .handle_control_rpc(
+                json!(9),
+                "pcc.activity",
+                &json!({"active": true, "label": "Canopy & Tree AI · RTX 4090"}),
+            )
+            .unwrap();
+        assert_eq!(act_on["result"]["active"], true);
+        assert!(app.external_agent_activity.is_some());
+        app.cancel_active_ai();
+        assert!(app.external_agent_activity.is_none());
     }
 
     #[test]
