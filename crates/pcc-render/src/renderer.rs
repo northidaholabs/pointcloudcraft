@@ -411,6 +411,7 @@ pub struct PointCloudRenderer {
     scene_revision: u64,
     last_render_key: Option<RenderCacheKey>,
     render_pass_count: u64,
+    compute_pass_count: u64,
     culled_chunks_last_frame: usize,
     offscreen_size: [u32; 2],
     color_format: wgpu::TextureFormat,
@@ -870,6 +871,7 @@ impl PointCloudRenderer {
             scene_revision: 0,
             last_render_key: None,
             render_pass_count: 0,
+            compute_pass_count: 0,
             culled_chunks_last_frame: 0,
             offscreen_size: [0, 0],
             color_format,
@@ -883,6 +885,11 @@ impl PointCloudRenderer {
     /// Total number of offscreen GPU render passes executed (used to verify render caching).
     pub fn render_pass_count(&self) -> u64 {
         self.render_pass_count
+    }
+
+    /// Total number of compute-shader software raster passes executed.
+    pub fn compute_pass_count(&self) -> u64 {
+        self.compute_pass_count
     }
 
     /// Number of VBO chunks skipped by 6-plane frustum culling in the most recent render pass.
@@ -1183,6 +1190,7 @@ impl PointCloudRenderer {
             && self.resolve_bg.is_some();
 
         if run_compute {
+            self.compute_pass_count += 1;
             let [fb_w, fb_h] = self.offscreen_size;
             let frustum = ViewFrustum::from_view_proj(params.view_proj);
             let mut visible_indices = Vec::new();
@@ -1675,5 +1683,209 @@ mod tests {
         assert!(frustum.intersects_aabb([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]));
         // Box far off to the side/behind camera must be culled.
         assert!(!frustum.intersects_aabb([500.0, 500.0, 500.0], [510.0, 510.0, 510.0]));
+    }
+
+    fn readback_texture_rgba(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_test_readback"),
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for row in 0..h {
+            let start = (row * bytes_per_row) as usize;
+            rgba.extend_from_slice(&mapped[start..start + (w * 4) as usize]);
+        }
+        rgba
+    }
+
+    #[test]
+    fn headless_compute_occludes_rear_wall_at_close_zoom_and_edl_adds_depth_contrast() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        })) else {
+            return;
+        };
+        let (device, queue) = block_on_simple(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("pcc_headless_regression_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: Default::default(),
+            },
+            None,
+        ))
+        .unwrap();
+
+        // Build a sparse red front wall (y = 0) in front of a dense blue rear wall (y = 3.0).
+        // Camera looks from (0, -8, 0) toward (0, 0, 0), so y = 0 is closer than y = 3.0.
+        let mut pts = Vec::new();
+        for ix in -20..=20 {
+            for iz in -20..=20 {
+                pts.push(CloudPointGpu::new(
+                    [ix as f32 * 0.14, 0.0, iz as f32 * 0.14],
+                    0.8,
+                    [245, 5, 5, 255],
+                    6,
+                ));
+            }
+        }
+        for ix in -85..=85 {
+            for iz in -85..=85 {
+                pts.push(CloudPointGpu::new(
+                    [ix as f32 * 0.06, 3.0, iz as f32 * 0.06],
+                    0.8,
+                    [5, 5, 245, 255],
+                    6,
+                ));
+            }
+        }
+
+        let mut cam = crate::OrbitCamera::default();
+        cam.focus_on([0.0, 0.0, 0.0], 8.0);
+        cam.yaw = -std::f32::consts::FRAC_PI_2;
+        cam.pitch = 0.0;
+
+        let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        renderer.upload_points(&device, &pts);
+
+        // 1. Compute mode must remain active at close-up point_size = 8.0 and prevent blue bleedthrough.
+        let params = RenderParams {
+            view_proj: cam.view_proj(1.0),
+            viewport_size: [160, 160],
+            point_size: 8.0,
+            color_mode: ColorMode::Rgb,
+            highlight_class: None,
+            interactive_lod: false,
+            edl_strength: 0.0,
+            use_compute_raster: true,
+            z_min: -5.0,
+            z_max: 5.0,
+            slice: SliceBox::default(),
+        };
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc, &params);
+        queue.submit(Some(enc.finish()));
+        assert_eq!(
+            renderer.compute_pass_count(),
+            1,
+            "compute rasterizer must stay active at close zoom (point_size=8.0)"
+        );
+
+        let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let mut red_center = 0usize;
+        let mut blue_bleed = 0usize;
+        for y in 55..105 {
+            for x in 55..105 {
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                if r > 180 && b < 80 && g < 80 {
+                    red_center += 1;
+                } else if b > 150 && r < 80 {
+                    blue_bleed += 1;
+                }
+            }
+        }
+        assert!(red_center > 2_000, "expected solid red front wall, got {}", red_center);
+        assert_eq!(
+            blue_bleed, 0,
+            "rear blue wall bled through front red wall in compute mode ({} pixels)",
+            blue_bleed
+        );
+
+        // 2. EDL blit post-pass must darken depth-step edges vs edl_strength=0 without touching sky.
+        let blit_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pcc_test_edl_target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let blit_view = blit_target.create_view(&Default::default());
+
+        let run_blit = |renderer: &mut PointCloudRenderer, edl: f32| -> Vec<u8> {
+            let mut p = params;
+            p.edl_strength = edl;
+            let mut e = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut e, &p);
+            {
+                let mut rpass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pcc_test_blit_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &blit_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                renderer.blit(&mut rpass);
+            }
+            queue.submit(Some(e.finish()));
+            readback_texture_rgba(&device, &queue, &blit_target, w, h)
+        };
+
+        let flat_px = run_blit(&mut renderer, 0.0);
+        let edl_px = run_blit(&mut renderer, 0.6);
+        assert_ne!(flat_px, edl_px, "EDL=0.6 must modify depth-step shading vs EDL=0.0");
+        // Corner (0, 0) is background sky — EDL must leave it identical.
+        assert_eq!(&flat_px[0..4], &edl_px[0..4], "EDL must not alter background sky");
+        // Verify EDL darkens crevices (total luminance strictly lower with EDL on).
+        let sum_flat: u64 = flat_px.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+        let sum_edl: u64 = edl_px.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+        assert!(sum_edl < sum_flat, "EDL should darken depth discontinuities");
     }
 }

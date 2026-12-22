@@ -195,7 +195,9 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
     if (d_c >= 0.9999) {
         return col;
     }
-    let log_c = log2(max(d_c, 1e-6));
+    // Linearize perspective depth (`z_lin ∝ 1 / (1 - d)`) so log-depth EDL contrast is
+    // scale-invariant across close-up and far views instead of compressed near 1.0.
+    let log_c = -log2(max(1.0 - d_c, 1e-6));
     var response = 0.0;
     let offsets = array<vec2<i32>, 4>(
         vec2<i32>(-1,  0),
@@ -207,9 +209,10 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
         let np = clamp(px + offsets[i], vec2<i32>(0), max_c);
         let d_n = textureLoad(depth_tex, np, 0);
         if (d_n < 0.9999) {
-            response += max(0.0, log_c - log2(max(d_n, 1e-6)));
+            let log_n = -log2(max(1.0 - d_n, 1e-6));
+            response += max(0.0, log_c - log_n);
         }
     }
-    let shade = exp(-blit_u.edl_strength * 55.0 * response);
+    let shade = exp(-blit_u.edl_strength * 2.2 * response);
     return vec4<f32>(col.rgb * clamp(shade, 0.25, 1.0), col.a);
 }
