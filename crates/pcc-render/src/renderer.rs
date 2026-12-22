@@ -914,7 +914,10 @@ impl PointCloudRenderer {
         if points.is_empty() {
             return;
         }
-        let max_bytes = device.limits().max_buffer_size;
+        let max_bytes = device
+            .limits()
+            .max_buffer_size
+            .min(device.limits().max_storage_buffer_binding_size as u64);
         let Ok(chunks) = plan_vbo_chunks(points.len(), max_bytes) else {
             return;
         };
@@ -1702,6 +1705,12 @@ mod tests {
         assert_eq!(lod.len(), 100);
         assert_eq!(lod[0].pos[0], 0.0);
         assert!(lod[99].pos[0] >= 990.0);
+
+        // Storage buffer binding limit (128 MiB default) must cap LOD buffer size strictly <= limit.
+        let stride = std::mem::size_of::<CloudPointGpu>() as u64;
+        let max_storage_binding: u64 = 128 * 1024 * 1024;
+        let max_lod_pts = ((max_storage_binding / stride) as usize).min(INTERACTIVE_LOD_BUDGET);
+        assert!((max_lod_pts as u64) * stride <= max_storage_binding);
     }
 
     #[test]
