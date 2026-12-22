@@ -221,7 +221,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_run_narrow_ai",
-                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Corridor Linework AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud).",
+                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud).",
                         "inputSchema": {
                             "type": "object",
                             "required": ["workflow"],

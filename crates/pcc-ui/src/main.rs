@@ -2593,7 +2593,7 @@ impl eframe::App for PccApp {
                     }
                     if ui
                         .toggle_value(&mut self.show_narrow_ai, "Run AI")
-                        .on_hover_text("Run Corridor Linework AI or Canopy & Tree AI on the loaded cloud")
+                        .on_hover_text("Run Roadway Extraction AI or Canopy & Tree AI on the loaded cloud")
                         .changed()
                         && self.show_narrow_ai
                     {

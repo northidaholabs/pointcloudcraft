@@ -24,7 +24,7 @@ impl NarrowAiWorkflow {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Corridor => "Corridor Linework AI",
+            Self::Corridor => "Roadway Extraction AI",
             Self::Canopy => "Canopy & Tree AI",
         }
     }
@@ -332,7 +332,7 @@ mod tests {
             NarrowAiWorkflow::from_str_loose("trees"),
             Some(NarrowAiWorkflow::Canopy)
         );
-        assert_eq!(NarrowAiWorkflow::Corridor.display_name(), "Corridor Linework AI");
+        assert_eq!(NarrowAiWorkflow::Corridor.display_name(), "Roadway Extraction AI");
         assert_eq!(NarrowAiWorkflow::Canopy.display_name(), "Canopy & Tree AI");
     }
 
