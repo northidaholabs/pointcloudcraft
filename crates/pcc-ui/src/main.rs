@@ -208,6 +208,29 @@ enum GuideStep {
     Export,
 }
 
+/// Compute effective logical point size in pixels.
+/// When `auto_enabled` is true, smoothly grows splats as the camera zooms in (preventing
+/// sparse gaps on close inspection) and shrinks them when zoomed out (keeping overviews crisp).
+fn effective_point_size(
+    base_px: f32,
+    auto_enabled: bool,
+    cam_distance: f32,
+    cloud_min: [f32; 3],
+    cloud_max: [f32; 3],
+) -> f32 {
+    if !auto_enabled {
+        return base_px;
+    }
+    let dx = cloud_max[0] - cloud_min[0];
+    let dy = cloud_max[1] - cloud_min[1];
+    let dz = cloud_max[2] - cloud_min[2];
+    let extent = (dx * dx + dy * dy + dz * dz).sqrt().max(5.0);
+    let ref_dist = extent * 0.75;
+    let dist = cam_distance.max(0.5);
+    let factor = (ref_dist / dist).powf(0.45).clamp(0.45, 2.6);
+    (base_px * factor).clamp(1.0, 10.0)
+}
+
 /// Pick the zero-friction default lens for a newly loaded cloud so colorized scans
 /// immediately show true RGB, classified LiDAR without RGB shows ASPRS classes, and
 /// raw unclassified LiDAR shows a readable elevation ramp instead of flat gray.
@@ -487,6 +510,7 @@ struct PccApp {
     color_mode: ColorMode,
     highlight_class: Option<u8>,
     point_size: f32,
+    auto_point_size: bool,
     slice: SliceBox,
     show_slicer: bool,
     show_profile: bool,
@@ -598,6 +622,7 @@ impl PccApp {
             color_mode: ColorMode::Rgb,
             highlight_class: None,
             point_size: 2.6,
+            auto_point_size: true,
             slice,
             show_slicer: false,
             show_profile: true,
@@ -2315,6 +2340,8 @@ impl eframe::App for PccApp {
 
                 ui.separator();
                 ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Point px"));
+                ui.checkbox(&mut self.auto_point_size, "Auto")
+                    .on_hover_text("Automatically scale point size with camera zoom distance");
                 if let Some(cls) = self.highlight_class {
                     ui.separator();
                     let cls_name = match cls {
@@ -2742,10 +2769,17 @@ impl eframe::App for PccApp {
                 let h = ((rect.height() * ppp).round() as u32).max(1);
                 let aspect = w as f32 / h as f32;
 
+                let eff_px = effective_point_size(
+                    self.point_size,
+                    self.auto_point_size,
+                    self.camera.distance,
+                    self.cloud.bounds.min_local,
+                    self.cloud.bounds.max_local,
+                );
                 let params = RenderParams {
                     view_proj: self.camera.view_proj(aspect),
                     viewport_size: [w, h],
-                    point_size: self.point_size * ppp,
+                    point_size: eff_px * ppp,
                     color_mode: self.color_mode,
                     highlight_class: self.highlight_class,
                     z_min: self.cloud.bounds.min_local[2],
@@ -2851,6 +2885,7 @@ mod tests {
             color_mode: ColorMode::Rgb,
             highlight_class: None,
             point_size: 2.6,
+            auto_point_size: true,
             slice: SliceBox::default(),
             show_slicer: false,
             show_profile: true,
@@ -3319,6 +3354,21 @@ mod tests {
         raw_cloud.has_classifications = false;
         app.apply_load_result(Ok(raw_cloud), 5);
         assert_eq!(app.color_mode, ColorMode::Elevation);
+    }
+
+    #[test]
+    fn auto_point_size_scales_with_zoom_and_respects_toggle() {
+        let min = [-40.0, -13.5, 0.0];
+        let max = [40.0, 13.5, 7.5];
+        let far = effective_point_size(2.6, true, 200.0, min, max);
+        let mid = effective_point_size(2.6, true, 63.0, min, max);
+        let near = effective_point_size(2.6, true, 12.0, min, max);
+        assert!(far < mid && mid < near);
+        assert!(far >= 1.0 && near <= 10.0);
+
+        // Disabled auto mode returns the exact manual slider value.
+        assert_eq!(effective_point_size(3.5, false, 12.0, min, max), 3.5);
+        assert_eq!(effective_point_size(3.5, false, 200.0, min, max), 3.5);
     }
 
     #[test]
