@@ -1,11 +1,12 @@
 use eframe::egui;
 use pcc_core::{
-    audit_scan, control_port_from_env, create_and_write_control_token, parse_control_line,
-    probe_engine_health, run_copilot_query, submit_narrow_ai_job, validate_screenshot_path,
-    CameraViewArg, CloudPointGpu, ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan,
-    DxfDocument, LoadStreamEvent, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiTarget,
-    NarrowAiWorkflow, PccAction, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
-    MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    audit_scan, build_batch_items, control_port_from_env, create_and_write_control_token,
+    parse_control_line, probe_engine_health, run_batch_fifo, run_copilot_query,
+    submit_narrow_ai_job, validate_screenshot_path, BatchItemState, BatchQueueItem, CameraViewArg,
+    CloudPointGpu, ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan, DxfDocument,
+    LoadStreamEvent, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow,
+    PccAction, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES,
+    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
@@ -559,6 +560,7 @@ struct PccApp {
     palette_query: String,
     show_copilot: bool,
     show_narrow_ai: bool,
+    narrow_ai_batch_tab: bool,
     narrow_ai_config: NarrowAiConfig,
     narrow_ai_local_ready: bool,
     narrow_ai_health_rx: Option<Receiver<bool>>,
@@ -566,6 +568,14 @@ struct PccApp {
     narrow_ai_started: Option<Instant>,
     narrow_ai_active_label: String,
     narrow_ai_last_msg: String,
+    batch_files: Vec<PathBuf>,
+    batch_wf_corridor: bool,
+    batch_wf_canopy: bool,
+    batch_items: Vec<BatchQueueItem>,
+    batch_rx: Option<Receiver<BatchQueueItem>>,
+    batch_cancel: Option<Arc<AtomicBool>>,
+    batch_started: Option<Instant>,
+    pick_batch_files_rx: Option<Receiver<Option<Vec<PathBuf>>>>,
     copilot_prompt: String,
     copilot_reply: String,
     copilot_config: CopilotConfig,
@@ -691,6 +701,7 @@ impl PccApp {
             palette_query: String::new(),
             show_copilot: false,
             show_narrow_ai: false,
+            narrow_ai_batch_tab: false,
             narrow_ai_config: NarrowAiConfig::from_env(),
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
@@ -698,6 +709,14 @@ impl PccApp {
             narrow_ai_started: None,
             narrow_ai_active_label: String::new(),
             narrow_ai_last_msg: String::new(),
+            batch_files: Vec::new(),
+            batch_wf_corridor: true,
+            batch_wf_canopy: true,
+            batch_items: Vec::new(),
+            batch_rx: None,
+            batch_cancel: None,
+            batch_started: None,
+            pick_batch_files_rx: None,
             copilot_prompt: String::new(),
             copilot_reply: String::new(),
             copilot_config: CopilotConfig::from_env(),
@@ -1418,6 +1437,66 @@ impl PccApp {
                     "display_name": workflow.display_name(),
                 }))
             }
+            "pcc.batch_submit" => {
+                let Some(files_arr) = params.get("files").and_then(|v| v.as_array()) else {
+                    return err(-32602, "Invalid params: expected string array 'files'");
+                };
+                let mut files = Vec::new();
+                for f in files_arr {
+                    let Some(s) = f.as_str() else {
+                        return err(-32602, "Invalid params: every item in 'files' must be a string");
+                    };
+                    files.push(PathBuf::from(s));
+                }
+                let Some(wf_arr) = params.get("workflows").and_then(|v| v.as_array()) else {
+                    return err(-32602, "Invalid params: expected string array 'workflows'");
+                };
+                let mut workflows = Vec::new();
+                for w in wf_arr {
+                    let Some(s) = w.as_str().and_then(NarrowAiWorkflow::from_str_loose) else {
+                        return err(-32602, "Invalid workflow in 'workflows' (expected corridor|canopy)");
+                    };
+                    if !workflows.contains(&s) {
+                        workflows.push(s);
+                    }
+                }
+                let target = match params.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match NarrowAiTarget::from_str_loose(s) {
+                        Some(t) => Some(t),
+                        None => return err(-32602, "Invalid target (expected auto|local|cloud)"),
+                    },
+                    Some(_) => return err(-32602, "Invalid target: expected string"),
+                };
+                match self.start_batch_queue(files, workflows, target) {
+                    Ok(total) => {
+                        self.show_narrow_ai = true;
+                        self.narrow_ai_batch_tab = true;
+                        self.agent_toast = Some((format!("Started batch ({} jobs)", total), Instant::now()));
+                        ok(json!({ "started": true, "total_jobs": total }))
+                    }
+                    Err(msg) => err(-32000, &msg),
+                }
+            }
+            "pcc.batch_status" => {
+                let completed = self
+                    .batch_items
+                    .iter()
+                    .filter(|i| i.state == BatchItemState::Completed)
+                    .count();
+                let failed = self
+                    .batch_items
+                    .iter()
+                    .filter(|i| i.state == BatchItemState::Failed)
+                    .count();
+                ok(json!({
+                    "running": self.batch_rx.is_some(),
+                    "total": self.batch_items.len(),
+                    "completed": completed,
+                    "failed": failed,
+                    "items": self.batch_items,
+                }))
+            }
             "pcc.activity" => {
                 let active = params
                     .get("active")
@@ -1544,7 +1623,95 @@ impl PccApp {
         });
     }
 
+    fn start_batch_queue(
+        &mut self,
+        files: Vec<PathBuf>,
+        workflows: Vec<NarrowAiWorkflow>,
+        target_override: Option<NarrowAiTarget>,
+    ) -> Result<usize, String> {
+        if self.batch_rx.is_some() {
+            return Err("A batch queue is already running".into());
+        }
+        if files.is_empty() || workflows.is_empty() {
+            return Err("Select at least one file and one Narrow AI workflow".into());
+        }
+        let items = build_batch_items(&files, &workflows);
+        let total = items.len();
+        self.batch_items = items.clone();
+        let mut cfg = self.narrow_ai_config.clone();
+        if let Some(t) = target_override {
+            cfg.target = t;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.batch_cancel = Some(cancel);
+        self.batch_rx = Some(rx);
+        self.batch_started = Some(Instant::now());
+        self.status_msg = format!("Batch queue started ({} jobs)…", total);
+        std::thread::spawn(move || {
+            let _ = run_batch_fifo(&cfg, items, &cancel_worker, |it| {
+                let _ = tx.send(it.clone());
+            });
+        });
+        Ok(total)
+    }
+
     fn poll_background_narrow_ai(&mut self) {
+        if let Some(rx) = &self.pick_batch_files_rx {
+            match rx.try_recv() {
+                Ok(Some(paths)) => {
+                    self.pick_batch_files_rx = None;
+                    for p in paths {
+                        if !self.batch_files.contains(&p) {
+                            self.batch_files.push(p);
+                        }
+                    }
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pick_batch_files_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.batch_rx {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(updated) => {
+                        if let Some(slot) = self.batch_items.iter_mut().find(|i| i.id == updated.id) {
+                            *slot = updated;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                self.batch_rx = None;
+                self.batch_cancel = None;
+                self.batch_started = None;
+                let ok = self
+                    .batch_items
+                    .iter()
+                    .filter(|i| i.state == BatchItemState::Completed)
+                    .count();
+                let err = self
+                    .batch_items
+                    .iter()
+                    .filter(|i| i.state == BatchItemState::Failed)
+                    .count();
+                self.status_msg = format!(
+                    "Batch finished: {} completed, {} failed ({} total)",
+                    ok,
+                    err,
+                    self.batch_items.len()
+                );
+            }
+        }
         if let Some(rx) = &self.narrow_ai_health_rx {
             match rx.try_recv() {
                 Ok(ready) => {
@@ -1618,6 +1785,10 @@ impl PccApp {
             self.narrow_ai_last_msg = "Cancelled.".into();
             self.status_msg = "Narrow AI submission cancelled".into();
         }
+        if let Some(cancel) = self.batch_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.status_msg = "Batch queue cancellation requested".into();
+        }
         self.external_agent_activity = None;
     }
 
@@ -1642,6 +1813,29 @@ impl PccApp {
             ))
         } else if let Some(t) = self.narrow_ai_started {
             Some((format!("{} · Running…", self.narrow_ai_active_label), t, true))
+        } else if let Some(t) = self.batch_started {
+            let done_cnt = self
+                .batch_items
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.state,
+                        BatchItemState::Completed | BatchItemState::Failed | BatchItemState::Cancelled
+                    )
+                })
+                .count();
+            let total = self.batch_items.len().max(1);
+            let cur_wf = self
+                .batch_items
+                .iter()
+                .find(|i| i.state == BatchItemState::Running)
+                .map(|i| i.workflow.display_name())
+                .unwrap_or("Batch");
+            Some((
+                format!("Batch {}/{} · {}", (done_cnt + 1).min(total), total, cur_wf),
+                t,
+                true,
+            ))
         } else if let Some((label, t)) = &self.external_agent_activity {
             Some((label.clone(), *t, true))
         } else {
@@ -3124,6 +3318,14 @@ impl eframe::App for PccApp {
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.narrow_ai_batch_tab, false, "Single Cloud");
+                        ui.selectable_value(
+                            &mut self.narrow_ai_batch_tab,
+                            true,
+                            format!("Batch Queue ({})", self.batch_files.len()),
+                        );
+                    });
+                    ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Engine:").small().weak());
                         ui.selectable_value(&mut self.narrow_ai_config.target, NarrowAiTarget::Auto, "Auto");
                         ui.selectable_value(&mut self.narrow_ai_config.target, NarrowAiTarget::Local, "Local GPU");
@@ -3131,39 +3333,125 @@ impl eframe::App for PccApp {
                     });
                     ui.separator();
 
-                    let busy = self.narrow_ai_rx.is_some();
-                    for wf in NarrowAiWorkflow::ALL {
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(22, 27, 37))
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 56, 74)))
-                            .corner_radius(7.0)
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.strong(wf.display_name());
-                                        ui.label(
-                                            egui::RichText::new(wf.subtitle())
-                                                .small()
-                                                .color(egui::Color32::from_rgb(175, 188, 206)),
-                                        );
-                                    });
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !busy,
-                                                egui::Button::new("Run")
-                                                    .fill(egui::Color32::from_rgb(34, 104, 196)),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.trigger_narrow_ai(wf, None);
-                                        }
+                    if !self.narrow_ai_batch_tab {
+                        let busy = self.narrow_ai_rx.is_some();
+                        for wf in NarrowAiWorkflow::ALL {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(22, 27, 37))
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 56, 74)))
+                                .corner_radius(7.0)
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.strong(wf.display_name());
+                                            ui.label(
+                                                egui::RichText::new(wf.subtitle())
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(175, 188, 206)),
+                                            );
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Run")
+                                                        .fill(egui::Color32::from_rgb(34, 104, 196)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.trigger_narrow_ai(wf, None);
+                                            }
+                                        });
                                     });
                                 });
-                            });
-                        ui.add_space(6.0);
+                            ui.add_space(6.0);
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.pick_batch_files_rx.is_none(),
+                                    egui::Button::new("+ Add Files…"),
+                                )
+                                .clicked()
+                            {
+                                let (tx, rx) = mpsc::channel();
+                                self.pick_batch_files_rx = Some(rx);
+                                std::thread::spawn(move || {
+                                    let picked = rfd::FileDialog::new()
+                                        .add_filter("LiDAR Point Clouds", &["las", "laz", "LAS", "LAZ"])
+                                        .pick_files();
+                                    let _ = tx.send(picked);
+                                });
+                            }
+                            if let Some(cur) = self.cloud.source_path.clone() {
+                                if ui.button("+ Current").clicked() && !self.batch_files.contains(&cur) {
+                                    self.batch_files.push(cur);
+                                }
+                            }
+                            if ui.button("Clear").clicked() && self.batch_rx.is_none() {
+                                self.batch_files.clear();
+                                self.batch_items.clear();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.batch_wf_corridor, "Roadway Extraction AI");
+                            ui.checkbox(&mut self.batch_wf_canopy, "Canopy & Tree AI");
+                        });
+                        let mut selected_wfs = Vec::new();
+                        if self.batch_wf_corridor {
+                            selected_wfs.push(NarrowAiWorkflow::Corridor);
+                        }
+                        if self.batch_wf_canopy {
+                            selected_wfs.push(NarrowAiWorkflow::Canopy);
+                        }
+                        let total_jobs = self.batch_files.len() * selected_wfs.len();
+                        if ui
+                            .add_enabled(
+                                self.batch_rx.is_none() && total_jobs > 0,
+                                egui::Button::new(format!("Start Batch ({} jobs)", total_jobs))
+                                    .fill(egui::Color32::from_rgb(34, 104, 196)),
+                            )
+                            .clicked()
+                        {
+                            let files = self.batch_files.clone();
+                            if let Err(e) = self.start_batch_queue(files, selected_wfs, None) {
+                                self.narrow_ai_last_msg = e;
+                            }
+                        }
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            if self.batch_items.is_empty() {
+                                for p in &self.batch_files {
+                                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("tile.laz");
+                                    ui.label(egui::RichText::new(format!("• {}", name)).small());
+                                }
+                            } else {
+                                for it in &self.batch_items {
+                                    let (tag, col) = match it.state {
+                                        BatchItemState::Queued => ("QUEUED", egui::Color32::GRAY),
+                                        BatchItemState::Running => ("RUN", egui::Color32::from_rgb(100, 190, 255)),
+                                        BatchItemState::Completed => ("DONE", egui::Color32::from_rgb(76, 214, 130)),
+                                        BatchItemState::Failed => ("ERR", egui::Color32::from_rgb(235, 92, 92)),
+                                        BatchItemState::Cancelled => ("STOP", egui::Color32::from_rgb(230, 180, 75)),
+                                    };
+                                    let name = it.file.file_name().and_then(|s| s.to_str()).unwrap_or("tile.laz");
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(tag).small().strong().color(col));
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                name,
+                                                it.workflow.display_name()
+                                            ))
+                                            .small(),
+                                        );
+                                    });
+                                }
+                            }
+                        });
                     }
 
                     if !self.narrow_ai_last_msg.is_empty() {
@@ -3406,6 +3694,8 @@ impl eframe::App for PccApp {
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()
             || self.narrow_ai_health_rx.is_some()
+            || self.batch_rx.is_some()
+            || self.pick_batch_files_rx.is_some()
             || self.agent_toast.is_some()
             || self.external_agent_activity.is_some()
             || self.rpc_screenshot_reply.is_some()
@@ -3489,6 +3779,7 @@ mod tests {
             palette_query: String::new(),
             show_copilot: false,
             show_narrow_ai: false,
+            narrow_ai_batch_tab: false,
             narrow_ai_config: NarrowAiConfig::from_env(),
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
@@ -3496,6 +3787,14 @@ mod tests {
             narrow_ai_started: None,
             narrow_ai_active_label: String::new(),
             narrow_ai_last_msg: String::new(),
+            batch_files: Vec::new(),
+            batch_wf_corridor: true,
+            batch_wf_canopy: true,
+            batch_items: Vec::new(),
+            batch_rx: None,
+            batch_cancel: None,
+            batch_started: None,
+            pick_batch_files_rx: None,
             copilot_prompt: String::new(),
             copilot_reply: String::new(),
             copilot_config: CopilotConfig {

@@ -1,11 +1,13 @@
 use clap::{Parser, Subcommand};
 use pcc_core::{
-    audit_scan, control_port_from_env, send_control_request, DxfDocument, PointCloud, QaQueue,
-    Receipt,
+    audit_scan, build_batch_items, control_port_from_env, run_batch_fifo, send_control_request,
+    BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud,
+    QaQueue, Receipt,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
 #[command(
@@ -44,6 +46,18 @@ enum Commands {
         #[arg(default_value = "{}")]
         params: String,
     },
+    /// Run a FIFO batch of Narrow AI workflows (roadway/canopy) across multiple .las/.laz tiles
+    Batch {
+        /// Narrow AI workflows to run (repeatable: roadway|corridor, canopy|trees)
+        #[arg(short, long = "workflow", required = true)]
+        workflows: Vec<String>,
+        /// Execution target (auto|local|cloud)
+        #[arg(long, default_value = "auto")]
+        target: String,
+        /// Input .las/.laz point cloud tiles
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
     Mcp,
 }
@@ -78,6 +92,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parsed: Value = serde_json::from_str(&params)?;
             let res = send_control_request(control_port_from_env(), &method, parsed)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Batch {
+            workflows,
+            target,
+            files,
+        } => {
+            let mut parsed_wfs = Vec::new();
+            for w in &workflows {
+                let wf = NarrowAiWorkflow::from_str_loose(w)
+                    .ok_or_else(|| format!("Unknown workflow '{}' (expected corridor|canopy)", w))?;
+                if !parsed_wfs.contains(&wf) {
+                    parsed_wfs.push(wf);
+                }
+            }
+            let tgt = NarrowAiTarget::from_str_loose(&target)
+                .ok_or_else(|| format!("Unknown target '{}' (expected auto|local|cloud)", target))?;
+            let mut cfg = NarrowAiConfig::from_env();
+            cfg.target = tgt;
+            let items = build_batch_items(&files, &parsed_wfs);
+            let cancel = AtomicBool::new(false);
+            let done = run_batch_fifo(&cfg, items, &cancel, |it| {
+                eprintln!(
+                    "[batch #{}] {:?} {} ({})",
+                    it.id,
+                    it.state,
+                    it.workflow.display_name(),
+                    it.file.display()
+                );
+            });
+            let completed = done
+                .iter()
+                .filter(|i| i.state == BatchItemState::Completed)
+                .count();
+            let failed = done
+                .iter()
+                .filter(|i| i.state == BatchItemState::Failed)
+                .count();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "total": done.len(),
+                    "completed": completed,
+                    "failed": failed,
+                    "items": done,
+                }))?
+            );
         }
         Commands::Mcp => run_mcp_stdio()?,
     }
@@ -230,6 +290,24 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "target": { "type": "string", "description": "auto | local | cloud" }
                             }
                         }
+                    },
+                    {
+                        "name": "pcc_batch_submit",
+                        "description": "Submit a FIFO batch queue of .las/.laz tiles and Narrow AI workflows ('corridor', 'canopy') to the live PointCloudCraft desktop window.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["files", "workflows"],
+                            "properties": {
+                                "files": { "type": "array", "items": { "type": "string" } },
+                                "workflows": { "type": "array", "items": { "type": "string" } },
+                                "target": { "type": "string", "description": "auto | local | cloud" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_batch_status",
+                        "description": "Inspect the live FIFO Batch Queue status (queued/running/completed/failed items) in PointCloudCraft.",
+                        "inputSchema": { "type": "object", "properties": {} }
                     }
                 ]
             }
@@ -307,6 +385,12 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 }
                 "pcc_run_narrow_ai" => {
                     mcp_tool_result(id, send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_batch_submit" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.batch_submit", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_batch_status" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.batch_status", json!({})).map_err(|e| e.to_string()))
                 }
                 _ => json!({
                     "jsonrpc": "2.0",

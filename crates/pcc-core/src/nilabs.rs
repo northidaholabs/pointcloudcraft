@@ -1,7 +1,8 @@
 use crate::{PccError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Default local air-gapped North Idaho Labs Workstation Engine endpoint (`python -m corridor.server`).
@@ -142,6 +143,81 @@ pub struct NarrowAiJobOutcome {
     pub is_local: bool,
     pub endpoint: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchItemState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchQueueItem {
+    pub id: usize,
+    pub file: PathBuf,
+    pub workflow: NarrowAiWorkflow,
+    pub state: BatchItemState,
+    pub detail: String,
+}
+
+/// Expand `(files × workflows)` into an ordered FIFO batch queue.
+pub fn build_batch_items(files: &[PathBuf], workflows: &[NarrowAiWorkflow]) -> Vec<BatchQueueItem> {
+    let mut items = Vec::with_capacity(files.len() * workflows.len());
+    let mut id = 1usize;
+    for file in files {
+        for &workflow in workflows {
+            items.push(BatchQueueItem {
+                id,
+                file: file.clone(),
+                workflow,
+                state: BatchItemState::Queued,
+                detail: "Queued".to_string(),
+            });
+            id += 1;
+        }
+    }
+    items
+}
+
+/// Execute a FIFO batch queue sequentially, isolating per-item errors so one failed tile
+/// never aborts the remaining tiles, and respecting `cancel` between items.
+pub fn run_batch_fifo<F>(
+    cfg: &NarrowAiConfig,
+    mut items: Vec<BatchQueueItem>,
+    cancel: &AtomicBool,
+    mut on_update: F,
+) -> Vec<BatchQueueItem>
+where
+    F: FnMut(&BatchQueueItem),
+{
+    for item in &mut items {
+        if cancel.load(Ordering::Relaxed) {
+            item.state = BatchItemState::Cancelled;
+            item.detail = "Cancelled".to_string();
+            on_update(item);
+            continue;
+        }
+        item.state = BatchItemState::Running;
+        item.detail = format!("Submitting {}…", item.workflow.display_name());
+        on_update(item);
+
+        match submit_narrow_ai_job(cfg, item.workflow, &item.file) {
+            Ok(out) => {
+                item.state = BatchItemState::Completed;
+                item.detail = out.message;
+            }
+            Err(err) => {
+                item.state = BatchItemState::Failed;
+                item.detail = err.to_string();
+            }
+        }
+        on_update(item);
+    }
+    items
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -392,5 +468,31 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn batch_fifo_expands_cartesian_and_isolates_per_file_errors() {
+        let f1 = PathBuf::from("/tmp/pcc_nonexistent_batch_1.laz");
+        let f2 = PathBuf::from("/tmp/pcc_nonexistent_batch_2.laz");
+        let items = build_batch_items(
+            &[f1, f2],
+            &[NarrowAiWorkflow::Corridor, NarrowAiWorkflow::Canopy],
+        );
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].workflow, NarrowAiWorkflow::Corridor);
+        assert_eq!(items[1].workflow, NarrowAiWorkflow::Canopy);
+
+        let cfg = NarrowAiConfig {
+            local_url: "http://127.0.0.1:1/api/corridor".into(),
+            cloud_url: DEFAULT_CLOUD_ENGINE_URL.into(),
+            token: None,
+            target: NarrowAiTarget::Local,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut updates = 0usize;
+        let done = run_batch_fifo(&cfg, items, &cancel, |_| updates += 1);
+        assert_eq!(done.len(), 4);
+        assert!(done.iter().all(|i| i.state == BatchItemState::Failed));
+        assert_eq!(updates, 8); // Running + Failed for each of 4 items
     }
 }

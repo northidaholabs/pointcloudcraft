@@ -24,7 +24,8 @@ pub use copilot::{
 };
 pub use dxf::{DxfDocument, DxfPolyline3d, DXF_ACADVER, DXF_FORMAT_LABEL};
 pub use nilabs::{
-    probe_engine_health, submit_narrow_ai_job, validate_engine_url, EngineHealth, NarrowAiConfig,
+    build_batch_items, probe_engine_health, run_batch_fifo, submit_narrow_ai_job,
+    validate_engine_url, BatchItemState, BatchQueueItem, EngineHealth, NarrowAiConfig,
     NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow, DEFAULT_CLOUD_ENGINE_URL,
     DEFAULT_LOCAL_ENGINE_URL,
 };
