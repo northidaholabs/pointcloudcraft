@@ -2620,6 +2620,7 @@ name = "pcc-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "getrandom 0.3.4",
  "glam",
  "hex",
  "las",
@@ -2653,6 +2654,7 @@ dependencies = [
  "pcc-core",
  "pcc-render",
  "rfd",
+ "serde_json",
  "wgpu",
 ]
 

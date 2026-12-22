@@ -14,21 +14,39 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_CONTROL_CONNS: usize = 8;
+/// Short pre-auth read timeout so idle local sockets cannot pin control slots.
+const CONTROL_PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// UI screenshot expiry sits 1 s below the TCP handler's 10 s reply timeout so the UI
+/// always delivers a single clean timeout reply instead of racing with the TCP thread.
+const RPC_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(9);
+const CONTROL_HANDLER_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct ControlEnvelope {
     id: Value,
     method: String,
     params: Value,
+    enqueued_at: Instant,
     reply_tx: Sender<Value>,
+}
+
+struct ControlConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ControlConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Spawn a strictly loopback (`127.0.0.1`), token-authenticated JSON-RPC 2.0 desktop
 /// control listener. Closes the connection on the FIRST parse/auth error (blocking browser
-/// cross-protocol `fetch(..., {mode:'no-cors'})` attacks) and caps line length to 64 KiB.
+/// cross-protocol `fetch(..., {mode:'no-cors'})` attacks), caps line length to 64 KiB,
+/// and bounds concurrent handler threads to `MAX_CONTROL_CONNS`.
 fn spawn_control_server(
     port: u16,
     egui_ctx: egui::Context,
@@ -36,18 +54,67 @@ fn spawn_control_server(
     // Bind FIRST so a second launch on an occupied port NEVER clobbers the live token file.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).ok()?;
-    let bound_port = listener.local_addr().ok()?.port();
     let token = create_and_write_control_token().ok()?;
+    spawn_control_server_on_listener(
+        listener,
+        token,
+        CONTROL_PRE_AUTH_READ_TIMEOUT,
+        move || egui_ctx.request_repaint(),
+    )
+}
+
+fn spawn_control_server_on_listener<F>(
+    listener: TcpListener,
+    token: String,
+    read_timeout: Duration,
+    wake: F,
+) -> Option<(u16, Receiver<ControlEnvelope>)>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let bound_port = listener.local_addr().ok()?.port();
     let (tx, rx) = mpsc::channel::<ControlEnvelope>();
+    let wake = Arc::new(wake);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for mut stream in listener.incoming().flatten() {
+            let acquired = loop {
+                let n = active_conns.load(Ordering::Acquire);
+                if n >= MAX_CONTROL_CONNS {
+                    break false;
+                }
+                if active_conns
+                    .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break true;
+                }
+            };
+            if !acquired {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32002, "message": "Control server busy" }
+                    })
+                );
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                drop(stream);
+                continue;
+            }
+            let guard = ControlConnGuard(Arc::clone(&active_conns));
             let tx = tx.clone();
-            let ctx = egui_ctx.clone();
+            let wake = Arc::clone(&wake);
             let token = token.clone();
             std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let _guard = guard;
+                let _ = stream.set_read_timeout(Some(read_timeout));
+                let _ = stream.set_write_timeout(Some(CONTROL_HANDLER_TIMEOUT));
                 let Ok(mut writer) = stream.try_clone() else {
                     return;
                 };
@@ -65,14 +132,15 @@ fn spawn_control_server(
                                     id: id.clone(),
                                     method,
                                     params,
+                                    enqueued_at: Instant::now(),
                                     reply_tx: rtx,
                                 })
                                 .is_err()
                             {
                                 return;
                             }
-                            ctx.request_repaint();
-                            rrx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| {
+                            wake();
+                            rrx.recv_timeout(CONTROL_HANDLER_TIMEOUT).unwrap_or_else(|_| {
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
@@ -84,6 +152,7 @@ fn spawn_control_server(
                     };
                     let _ = writeln!(writer, "{}", resp);
                     let _ = writer.flush();
+                    let _ = writer.shutdown(std::net::Shutdown::Write);
                 }
             });
         }
@@ -1053,7 +1122,7 @@ impl PccApp {
     }
 
     fn poll_control_requests(&mut self, ctx: &egui::Context) {
-        self.expire_stale_rpc_screenshot(Duration::from_secs(10));
+        self.expire_stale_rpc_screenshot(RPC_SCREENSHOT_TIMEOUT);
         let mut envelopes = Vec::new();
         if let Some(rx) = &self.control_rx {
             while let Ok(env) = rx.try_recv() {
@@ -1079,7 +1148,7 @@ impl PccApp {
                 match out_res {
                     Ok(valid_path) => {
                         self.rpc_screenshot_reply =
-                            Some((env.id, valid_path, Instant::now(), env.reply_tx));
+                            Some((env.id, valid_path, env.enqueued_at, env.reply_tx));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                             egui::UserData::default(),
                         ));
@@ -3181,5 +3250,116 @@ mod tests {
         assert!(app.rpc_screenshot_reply.is_none());
         let resp = rx.try_recv().unwrap();
         assert_eq!(resp["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn control_server_rejects_http_oversize_and_bad_token_over_tcp() {
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let (port, _rx) = spawn_control_server_on_listener(
+            listener,
+            "secret-token-xyz".into(),
+            CONTROL_PRE_AUTH_READ_TIMEOUT,
+            || {},
+        )
+        .unwrap();
+
+        let send_and_expect_closed = |payload: &[u8]| -> Value {
+            let mut stream = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = stream.write_all(payload);
+            let _ = stream.flush();
+
+            let mut reader = BufReader::new(stream);
+            let mut resp_line = String::new();
+            let n = reader.read_line(&mut resp_line).unwrap();
+            assert!(n > 0, "expected JSON-RPC error response line");
+
+            // Server must close the connection immediately after the single reply
+            // (EOF or RST if unread client bytes remained in the kernel recv buffer).
+            let mut trailing = String::new();
+            match reader.read_line(&mut trailing) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected server to close socket after error reply, got {:?}", other),
+            }
+
+            serde_json::from_str(&resp_line).unwrap()
+        };
+
+        // 1. Cross-protocol HTTP POST must be rejected immediately with -32700 and closed.
+        let http_resp = send_and_expect_closed(
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n{}\r\n",
+        );
+        assert_eq!(http_resp["error"]["code"], -32700);
+
+        // 2. Oversize 70 KiB payload without newline must hit the 64 KiB cap, return -32700, and close.
+        let mut oversize = Vec::with_capacity(70 * 1024);
+        oversize.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"pad\":\"");
+        oversize.resize(70 * 1024, b'a');
+        let oversize_resp = send_and_expect_closed(&oversize);
+        assert_eq!(oversize_resp["error"]["code"], -32700);
+
+        // 3. Valid JSON with wrong token must return -32001 Unauthorized and close.
+        let bad_tok_resp = send_and_expect_closed(
+            b"{\"jsonrpc\":\"2.0\",\"id\":7,\"token\":\"wrong\",\"method\":\"pcc.ping\",\"params\":{}}\n",
+        );
+        assert_eq!(bad_tok_resp["error"]["code"], -32001);
+        assert_eq!(bad_tok_resp["id"], 7);
+    }
+
+    #[test]
+    fn control_server_returns_busy_when_full_and_reclaims_slots_after_timeout() {
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        // Use a short 150ms pre-auth read timeout so the test exercises real slot reclaim quickly.
+        let (port, _rx) = spawn_control_server_on_listener(
+            listener,
+            "busy-test-tok".into(),
+            Duration::from_millis(150),
+            || {},
+        )
+        .unwrap();
+
+        // Hold all MAX_CONTROL_CONNS slots open without sending data.
+        let mut stalled = Vec::new();
+        for _ in 0..MAX_CONTROL_CONNS {
+            stalled.push(TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap());
+        }
+        // Brief pause so the accept thread acquires all 8 slots.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 9th connection must receive -32002 Server Busy immediately.
+        let ninth = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        ninth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(ninth);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0);
+        let busy_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(busy_resp["error"]["code"], -32002);
+
+        // Wait past the 150ms pre-auth read timeout so idle handlers exit and reclaim slots.
+        std::thread::sleep(Duration::from_millis(250));
+        drop(stalled);
+
+        // New connection must now be accepted and reach auth (-32001, not -32002).
+        let mut after = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        after.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        after
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"token\":\"bad\",\"method\":\"pcc.ping\"}\n")
+            .unwrap();
+        let mut reader2 = BufReader::new(after);
+        let mut line2 = String::new();
+        reader2.read_line(&mut line2).unwrap();
+        let resp2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(resp2["error"]["code"], -32001);
     }
 }

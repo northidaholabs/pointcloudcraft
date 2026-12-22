@@ -9,6 +9,7 @@ description = "Core f64 spatial engine, LAS/LAZ reader, R12 (AC1009) 3D DXF I/O,
 
 [dependencies]
 bytemuck.workspace = true
+getrandom.workspace = true
 glam.workspace = true
 hex.workspace = true
 las.workspace = true

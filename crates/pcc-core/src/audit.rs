@@ -25,11 +25,14 @@ pub struct ScanAudit {
     pub class_counts: Vec<(u8, usize)>,
 }
 
-fn linear_unit_to_meters(units: &str) -> f64 {
-    match units.to_ascii_lowercase().as_str() {
-        "us-ft" => 1200.0 / 3937.0,
-        "ft" => 0.3048,
-        _ => 1.0,
+fn linear_unit_to_meters(units: &str) -> Option<f64> {
+    match units.trim().to_ascii_lowercase().as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => Some(1.0),
+        "us-ft" | "us survey foot" | "us_survey_foot" | "survey foot" | "foot_us" => {
+            Some(1200.0 / 3937.0)
+        }
+        "ft" | "foot" | "feet" | "international foot" | "foot_international" => Some(0.3048),
+        _ => None,
     }
 }
 
@@ -56,7 +59,8 @@ pub fn audit_scan(cloud: &PointCloud) -> ScanAudit {
     } else {
         cloud.points.len() as f64 / occupied_cells_1u as f64
     };
-    let u2m = linear_unit_to_meters(&cloud.crs.units);
+    let recognized_u2m = linear_unit_to_meters(&cloud.crs.units);
+    let u2m = recognized_u2m.unwrap_or(1.0);
     let sq_m_per_sq_unit = u2m * u2m;
     let mean_density_per_sq_m = mean_density_per_sq_unit / sq_m_per_sq_unit;
     let p10_density_per_sq_unit = if densities.is_empty() {
@@ -71,8 +75,11 @@ pub fn audit_scan(cloud: &PointCloud) -> ScanAudit {
         .filter(|&&c| (c as f64) < low_threshold_per_sq_unit)
         .count();
 
-    let crs_warning = if cloud.crs.units == "unknown" {
-        Some("CRS linear units are unknown — verify EPSG / meters vs US Survey Feet before exporting CAD".into())
+    let crs_warning = if recognized_u2m.is_none() {
+        Some(format!(
+            "CRS linear units '{}' are unrecognized (assumed meters) — verify EPSG / meters vs US Survey Feet before exporting CAD",
+            cloud.crs.units
+        ))
     } else {
         None
     };
@@ -98,8 +105,8 @@ pub fn audit_scan(cloud: &PointCloud) -> ScanAudit {
         p10_density_per_sq_unit,
         p10_density_per_sq_m,
         low_density_cells,
-        meets_uav_15_spec: mean_density_per_sq_m >= 15.0,
-        meets_mobile_80_spec: mean_density_per_sq_m >= 80.0,
+        meets_uav_15_spec: recognized_u2m.is_some() && mean_density_per_sq_m >= 15.0,
+        meets_mobile_80_spec: recognized_u2m.is_some() && mean_density_per_sq_m >= 80.0,
         class_counts,
     }
 }
@@ -131,10 +138,33 @@ mod tests {
     }
 
     #[test]
-    fn unknown_crs_units_triggers_surveyor_warning() {
-        let mut cloud = PointCloud::demo_corridor();
-        cloud.crs.units = "unknown".into();
-        let audit = audit_scan(&cloud);
-        assert!(audit.crs_warning.is_some());
+    fn audit_recognizes_wkt_unit_aliases_and_fails_closed_on_unknown() {
+        for us_unit in ["US survey foot", "Foot_US"] {
+            let mut us_ft = PointCloud::demo_corridor();
+            us_ft.crs.units = us_unit.into();
+            let us_audit = audit_scan(&us_ft);
+            assert!(us_audit.crs_warning.is_none());
+            assert!(us_audit.mean_density_per_sq_m > us_audit.mean_density_per_sq_unit * 10.0);
+            assert!(us_audit.meets_uav_15_spec);
+        }
+
+        for unit in ["unknown", "Unknown", "furlongs"] {
+            let mut cloud = PointCloud::demo_corridor();
+            cloud.crs.units = unit.into();
+            let audit = audit_scan(&cloud);
+            assert!(
+                audit.crs_warning.is_some(),
+                "expected crs_warning for unrecognized unit '{}'",
+                unit
+            );
+            // Matches the warning's stated "assumed meters" fallback, and fails closed on spec gates.
+            assert!(
+                (audit.mean_density_per_sq_m - audit.mean_density_per_sq_unit).abs() < 1e-9,
+                "unrecognized unit '{}' should assume 1.0 m",
+                unit
+            );
+            assert!(!audit.meets_uav_15_spec);
+            assert!(!audit.meets_mobile_80_spec);
+        }
     }
 }

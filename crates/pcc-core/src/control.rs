@@ -1,13 +1,9 @@
 use crate::{PccError, Result};
 use serde_json::{json, Value};
-#[cfg(not(unix))]
-use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-#[cfg(not(unix))]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default local loopback port for the PointCloudCraft Desktop Control Protocol.
 /// Strictly bound to `127.0.0.1` — never exposed on non-loopback network interfaces.
@@ -44,7 +40,7 @@ pub fn control_token_path() -> Result<PathBuf> {
 }
 
 /// Generate a cryptographically random 32-byte hex session token from OS randomness
-/// (`/dev/urandom` on Unix) and write it atomically with mode `0600` (`O_NOFOLLOW`).
+/// (`getrandom`) and write it atomically with mode `0600` on Unix.
 pub fn create_and_write_control_token() -> Result<String> {
     let path = control_token_path()?;
     write_control_token_to_path(&path)
@@ -52,22 +48,12 @@ pub fn create_and_write_control_token() -> Result<String> {
 
 pub fn write_control_token_to_path(path: &Path) -> Result<String> {
     let mut entropy = [0u8; 32];
-    #[cfg(unix)]
-    {
-        let mut urandom = std::fs::File::open("/dev/urandom")?;
-        urandom.read_exact(&mut entropy)?;
-    }
-    #[cfg(not(unix))]
-    {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut hasher = Sha256::new();
-        hasher.update(nanos.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        entropy.copy_from_slice(&hasher.finalize());
-    }
+    getrandom::fill(&mut entropy).map_err(|e| {
+        PccError::InvalidData(format!(
+            "OS randomness failure generating control token: {}",
+            e
+        ))
+    })?;
     let token = hex::encode(entropy);
 
     #[cfg(unix)]
@@ -293,5 +279,40 @@ mod tests {
 
         assert!(write_control_token_to_path(&p).is_err());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_control_token_refuses_symlink() {
+        let dir = std::env::temp_dir();
+        let target = dir.join("pcc_symlink_target.txt");
+        let link = dir.join("pcc_symlink_test.token");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(write_control_token_to_path(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn write_control_token_generates_unique_os_random_tokens() {
+        let p1 = std::env::temp_dir().join("pcc_rand_tok_1.token");
+        let p2 = std::env::temp_dir().join("pcc_rand_tok_2.token");
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+
+        let t1 = write_control_token_to_path(&p1).unwrap();
+        let t2 = write_control_token_to_path(&p2).unwrap();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert_ne!(t1, t2);
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 }
