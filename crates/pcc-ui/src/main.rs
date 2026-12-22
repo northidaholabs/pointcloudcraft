@@ -208,6 +208,14 @@ enum GuideStep {
     Export,
 }
 
+/// Delay after camera orbit/strafe/zoom stops before automatically refining from
+/// the 4M-point interactive LOD pass to the full-resolution point cloud.
+const INTERACTIVE_REFINE_DELAY: Duration = Duration::from_millis(160);
+
+fn is_interactive_lod_active(last_interaction: Option<Instant>, now: Instant) -> bool {
+    last_interaction.is_some_and(|t| now.saturating_duration_since(t) < INTERACTIVE_REFINE_DELAY)
+}
+
 /// Compute effective logical point size in pixels.
 /// When `auto_enabled` is true, smoothly grows splats as the camera zooms in (preventing
 /// sparse gaps on close inspection) and shrinks them when zoomed out (keeping overviews crisp).
@@ -550,6 +558,7 @@ struct PccApp {
     loading: Option<InFlightLoad>,
     export_rx: Option<Receiver<Result<String, String>>>,
     last_frame: Instant,
+    last_camera_interaction: Option<Instant>,
     fps_ema: f32,
 }
 
@@ -660,6 +669,7 @@ impl PccApp {
             loading: None,
             export_rx: None,
             last_frame: Instant::now(),
+            last_camera_interaction: None,
             fps_ema: 60.0,
         };
         if let Some(path) = initial_path {
@@ -2698,18 +2708,25 @@ impl eframe::App for PccApp {
                 let rect = ui.max_rect();
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
+                let mut camera_moved = false;
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let d = response.drag_delta();
-                    if ui.input(|i| i.modifiers.shift) {
-                        self.camera.pan(d.x, d.y);
-                    } else {
-                        self.camera.orbit(d.x, d.y);
+                    if d.length_sq() > 1e-6 {
+                        if ui.input(|i| i.modifiers.shift) {
+                            self.camera.pan(d.x, d.y);
+                        } else {
+                            self.camera.orbit(d.x, d.y);
+                        }
+                        camera_moved = true;
                     }
                 } else if response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
                     let d = response.drag_delta();
-                    self.camera.pan(d.x, d.y);
+                    if d.length_sq() > 1e-6 {
+                        self.camera.pan(d.x, d.y);
+                        camera_moved = true;
+                    }
                 }
 
                 // Virtual Surveyor-style Right-Click Contextual Mini-Toolbar at the cursor
@@ -2761,7 +2778,17 @@ impl eframe::App for PccApp {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
                         self.camera.zoom(scroll);
+                        camera_moved = true;
                     }
+                }
+
+                let now = Instant::now();
+                if camera_moved {
+                    self.last_camera_interaction = Some(now);
+                }
+                let interactive_lod = is_interactive_lod_active(self.last_camera_interaction, now);
+                if !interactive_lod {
+                    self.last_camera_interaction = None;
                 }
 
                 let ppp = ctx.pixels_per_point();
@@ -2782,6 +2809,7 @@ impl eframe::App for PccApp {
                     point_size: eff_px * ppp,
                     color_mode: self.color_mode,
                     highlight_class: self.highlight_class,
+                    interactive_lod,
                     z_min: self.cloud.bounds.min_local[2],
                     z_max: self.cloud.bounds.max_local[2],
                     slice: self.slice,
@@ -2836,6 +2864,13 @@ impl eframe::App for PccApp {
             || self.screenshot_out.is_some();
         if has_bg_work {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if let Some(t) = self.last_camera_interaction {
+            let elapsed = Instant::now().saturating_duration_since(t);
+            if let Some(rem) = INTERACTIVE_REFINE_DELAY.checked_sub(elapsed) {
+                ctx.request_repaint_after(rem.max(Duration::from_millis(16)));
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -2929,6 +2964,7 @@ mod tests {
             loading: None,
             export_rx: None,
             last_frame: Instant::now(),
+            last_camera_interaction: None,
             fps_ema: 60.0,
         }
     }
@@ -3369,6 +3405,17 @@ mod tests {
         // Disabled auto mode returns the exact manual slider value.
         assert_eq!(effective_point_size(3.5, false, 12.0, min, max), 3.5);
         assert_eq!(effective_point_size(3.5, false, 200.0, min, max), 3.5);
+    }
+
+    #[test]
+    fn interactive_lod_activates_during_drag_and_refines_after_delay() {
+        let t0 = Instant::now();
+        assert!(!is_interactive_lod_active(None, t0));
+        assert!(is_interactive_lod_active(Some(t0), t0 + Duration::from_millis(50)));
+        assert!(!is_interactive_lod_active(
+            Some(t0),
+            t0 + INTERACTIVE_REFINE_DELAY + Duration::from_millis(1)
+        ));
     }
 
     #[test]

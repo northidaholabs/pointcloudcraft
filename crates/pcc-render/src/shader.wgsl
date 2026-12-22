@@ -70,13 +70,11 @@ fn vs_points(
         }
     }
 
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0,  1.0),
+    // Single circumscribing equilateral triangle around unit circle (3 verts vs 6-vert quad = 2x less VS work).
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.7320508, -1.0),
+        vec2<f32>( 1.7320508, -1.0),
+        vec2<f32>( 0.0,        2.0),
     );
     let corner = corners[vid];
     let clip = u.view_proj * vec4<f32>(inst.pos, 1.0);

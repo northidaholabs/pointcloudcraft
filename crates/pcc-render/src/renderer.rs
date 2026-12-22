@@ -54,6 +54,27 @@ impl Default for SliceBox {
     }
 }
 
+/// Maximum points drawn during interactive camera orbit/strafe/zoom for locked 120 FPS
+/// navigation on multi-million-point clouds before automatic full-res refine.
+pub const INTERACTIVE_LOD_BUDGET: usize = 4_000_000;
+
+/// Build a uniformly-strided subset of `points` capped at `budget` so interactive orbit/pan
+/// covers the entire spatial extent of an 80M+ point cloud in a single 96 MiB VBO draw.
+/// Returns `None` when `points.len() <= budget` (full-res is already fast).
+pub fn build_lod_points(points: &[CloudPointGpu], budget: usize) -> Option<Vec<CloudPointGpu>> {
+    let cap = budget.max(1);
+    if points.len() <= cap {
+        return None;
+    }
+    let len = points.len();
+    let mut out = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let idx = ((i as u128 * len as u128) / cap as u128) as usize;
+        out.push(points[idx]);
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RenderParams {
     pub view_proj: Mat4,
@@ -61,9 +82,60 @@ pub struct RenderParams {
     pub point_size: f32,
     pub color_mode: ColorMode,
     pub highlight_class: Option<u8>,
+    pub interactive_lod: bool,
     pub z_min: f32,
     pub z_max: f32,
     pub slice: SliceBox,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderCacheKey {
+    scene_revision: u64,
+    view_proj: [[u32; 4]; 4],
+    viewport_size: [u32; 2],
+    point_size_bits: u32,
+    color_mode: u32,
+    highlight_class: u32,
+    interactive_lod: bool,
+    z_min_bits: u32,
+    z_max_bits: u32,
+    slice_enabled: bool,
+    slice_min_bits: [u32; 3],
+    slice_max_bits: [u32; 3],
+}
+
+impl RenderCacheKey {
+    fn new(params: &RenderParams, scene_revision: u64) -> Self {
+        let cols = params.view_proj.to_cols_array_2d();
+        let view_proj = [
+            [cols[0][0].to_bits(), cols[0][1].to_bits(), cols[0][2].to_bits(), cols[0][3].to_bits()],
+            [cols[1][0].to_bits(), cols[1][1].to_bits(), cols[1][2].to_bits(), cols[1][3].to_bits()],
+            [cols[2][0].to_bits(), cols[2][1].to_bits(), cols[2][2].to_bits(), cols[2][3].to_bits()],
+            [cols[3][0].to_bits(), cols[3][1].to_bits(), cols[3][2].to_bits(), cols[3][3].to_bits()],
+        ];
+        Self {
+            scene_revision,
+            view_proj,
+            viewport_size: [params.viewport_size[0].max(1), params.viewport_size[1].max(1)],
+            point_size_bits: params.point_size.to_bits(),
+            color_mode: params.color_mode as u32,
+            highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
+            interactive_lod: params.interactive_lod,
+            z_min_bits: params.z_min.to_bits(),
+            z_max_bits: params.z_max.to_bits(),
+            slice_enabled: params.slice.enabled,
+            slice_min_bits: [
+                params.slice.min[0].to_bits(),
+                params.slice.min[1].to_bits(),
+                params.slice.min[2].to_bits(),
+            ],
+            slice_max_bits: [
+                params.slice.max[0].to_bits(),
+                params.slice.max[1].to_bits(),
+                params.slice.max[2].to_bits(),
+            ],
+        }
+    }
 }
 
 #[repr(C)]
@@ -245,8 +317,13 @@ pub struct PointCloudRenderer {
     blit_bind_group_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     vertex_buffers: Vec<(wgpu::Buffer, u32)>,
+    lod_vertex_buffer: Option<(wgpu::Buffer, u32)>,
+    lod_budget: usize,
     line_buffer: Option<wgpu::Buffer>,
     line_vertex_count: u32,
+    scene_revision: u64,
+    last_render_key: Option<RenderCacheKey>,
+    render_pass_count: u64,
     offscreen_size: [u32; 2],
     color_format: wgpu::TextureFormat,
     offscreen_color_tex: Option<wgpu::Texture>,
@@ -485,8 +562,13 @@ impl PointCloudRenderer {
             blit_bind_group_layout,
             blit_sampler,
             vertex_buffers: Vec::new(),
+            lod_vertex_buffer: None,
+            lod_budget: INTERACTIVE_LOD_BUDGET,
             line_buffer: None,
             line_vertex_count: 0,
+            scene_revision: 0,
+            last_render_key: None,
+            render_pass_count: 0,
             offscreen_size: [0, 0],
             color_format,
             offscreen_color_tex: None,
@@ -496,11 +578,25 @@ impl PointCloudRenderer {
         }
     }
 
+    /// Total number of offscreen GPU render passes executed (used to verify render caching).
+    pub fn render_pass_count(&self) -> u64 {
+        self.render_pass_count
+    }
+
+    /// Override the interactive LOD point budget (takes effect on the next `upload_points`).
+    pub fn set_lod_budget(&mut self, budget: usize) {
+        self.lod_budget = budget.max(1);
+    }
+
     /// Direct-to-VRAM chunked upload of packed `CloudPointGpu` vertices.
     /// Automatically splits clouds larger than `device.limits().max_buffer_size` into
-    /// multiple VBOs so ordinary 15M–50M point survey tiles never panic.
+    /// multiple VBOs so ordinary 15M–80M+ point survey tiles never panic, and pre-builds
+    /// a uniformly-strided interactive LOD VBO when `points.len() > INTERACTIVE_LOD_BUDGET`.
     pub fn upload_points(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
         self.vertex_buffers.clear();
+        self.lod_vertex_buffer = None;
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.last_render_key = None;
         if points.is_empty() {
             return;
         }
@@ -517,10 +613,28 @@ impl PointCloudRenderer {
             });
             self.vertex_buffers.push((buf, slice.len() as u32));
         }
+
+        // Pre-build a single uniformly-strided interactive LOD VBO if cloud exceeds budget
+        // and fits within the adapter's max_buffer_size (~96 MiB max at 4M pts).
+        let stride = std::mem::size_of::<CloudPointGpu>() as u64;
+        let max_lod_pts = ((max_bytes / stride) as usize).min(self.lod_budget);
+        if let Some(lod_pts) = build_lod_points(points, max_lod_pts) {
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pcc_point_lod_vbo"),
+                contents: bytemuck::cast_slice(&lod_pts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            self.lod_vertex_buffer = Some((buf, lod_pts.len() as u32));
+        }
     }
 
     /// Upload 3D overlay line segments (ground reference grid, CAD vectors, slice wireframe).
     pub fn upload_lines(&mut self, device: &wgpu::Device, lines: &[LineVertexGpu]) {
+        if lines.is_empty() && self.line_vertex_count == 0 {
+            return;
+        }
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.last_render_key = None;
         if lines.is_empty() {
             self.line_buffer = None;
             self.line_vertex_count = 0;
@@ -599,6 +713,8 @@ impl PointCloudRenderer {
     }
 
     /// Encode the depth-buffered point-cloud render pass onto `encoder`.
+    /// Skips the GPU pass completely when `params` and `scene_revision` match the cached
+    /// offscreen render, making UI hover/typing 0 ms GPU cost even on 80M+ point clouds.
     pub fn render_offscreen(
         &mut self,
         device: &wgpu::Device,
@@ -608,13 +724,29 @@ impl PointCloudRenderer {
     ) {
         self.ensure_offscreen(device, params.viewport_size);
 
+        let cache_key = RenderCacheKey::new(params, self.scene_revision);
+        if self.last_render_key.as_ref() == Some(&cache_key) && self.offscreen_color_view.is_some()
+        {
+            return;
+        }
+
+        let use_lod = params.interactive_lod && self.lod_vertex_buffer.is_some();
+        // Slightly widen splats during decimated LOD pass to reduce visual gaps while moving.
+        const LOD_POINT_SIZE_SCALE: f32 = 1.35;
+        const LOD_POINT_SIZE_MAX_PX: f32 = 24.0;
+        let draw_point_size = if use_lod {
+            (params.point_size * LOD_POINT_SIZE_SCALE).min(LOD_POINT_SIZE_MAX_PX)
+        } else {
+            params.point_size
+        };
+
         let uniforms = UniformsGpu {
             view_proj: params.view_proj.to_cols_array_2d(),
             viewport_size: [
                 params.viewport_size[0].max(1) as f32,
                 params.viewport_size[1].max(1) as f32,
             ],
-            point_size: params.point_size,
+            point_size: draw_point_size,
             color_mode: params.color_mode as u32,
             z_min: params.z_min,
             z_max: params.z_max,
@@ -630,6 +762,9 @@ impl PointCloudRenderer {
         else {
             return;
         };
+
+        self.last_render_key = Some(cache_key);
+        self.render_pass_count += 1;
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pcc_points_pass"),
@@ -658,13 +793,22 @@ impl PointCloudRenderer {
             occlusion_query_set: None,
         });
 
-        if !self.vertex_buffers.is_empty() {
+        if use_lod {
+            if let Some((vbo, count)) = &self.lod_vertex_buffer {
+                if *count > 0 {
+                    pass.set_pipeline(&self.point_pipeline);
+                    pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    pass.set_vertex_buffer(0, vbo.slice(..));
+                    pass.draw(0..3, 0..*count);
+                }
+            }
+        } else if !self.vertex_buffers.is_empty() {
             pass.set_pipeline(&self.point_pipeline);
             pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             for (vbo, count) in &self.vertex_buffers {
                 if *count > 0 {
                     pass.set_vertex_buffer(0, vbo.slice(..));
-                    pass.draw(0..6, 0..*count);
+                    pass.draw(0..3, 0..*count);
                 }
             }
         }
@@ -874,7 +1018,10 @@ mod tests {
         cam.fit_bounds(cloud.bounds.min_local, cloud.bounds.max_local);
 
         let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        // Exercise the real interactive LOD VBO path on the 135k-pt demo cloud.
+        renderer.set_lod_budget(10_000);
         renderer.upload_points(&device, &cloud.points);
+        assert!(renderer.lod_vertex_buffer.is_some());
         let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
         let slice = SliceBox {
             enabled: true,
@@ -890,6 +1037,7 @@ mod tests {
             point_size: 2.5,
             color_mode: ColorMode::AsprsClass,
             highlight_class: None,
+            interactive_lod: false,
             z_min: cloud.bounds.min_local[2],
             z_max: cloud.bounds.max_local[2],
             slice,
@@ -898,6 +1046,34 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.render_offscreen(&device, &queue, &mut encoder, &params);
         queue.submit(Some(encoder.finish()));
+        assert_eq!(renderer.render_pass_count(), 1);
+
+        // Identical RenderParams must hit the offscreen render cache (0 extra GPU passes).
+        let mut enc_cached = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc_cached, &params);
+        queue.submit(Some(enc_cached.finish()));
+        assert_eq!(renderer.render_pass_count(), 1);
+
+        // Interactive LOD draw path must invalidate cache and render a valid frame.
+        let mut lod_params = params;
+        lod_params.interactive_lod = true;
+        let mut enc_lod = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc_lod, &lod_params);
+        queue.submit(Some(enc_lod.finish()));
+        assert_eq!(renderer.render_pass_count(), 2);
+
+        // Re-uploading points or lines must invalidate the offscreen render cache.
+        renderer.upload_lines(&device, &lines);
+        let mut enc_lines = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc_lines, &params);
+        queue.submit(Some(enc_lines.finish()));
+        assert_eq!(renderer.render_pass_count(), 3);
+
+        renderer.upload_points(&device, &cloud.points);
+        let mut enc_pts = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc_pts, &params);
+        queue.submit(Some(enc_pts.finish()));
+        assert_eq!(renderer.render_pass_count(), 4);
 
         let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
         assert_eq!((w, h), (320, 240));
@@ -912,14 +1088,15 @@ mod tests {
             non_bg
         );
 
-        // Verify GPU Class Spotlight (`highlight_class: Some(15)` for Poles) changes output
-        // by dimming non-pole points and boosting orange pole pixels.
+        // Verify GPU Class Spotlight (`highlight_class: Some(15)` for Poles) invalidates cache
+        // and dims non-pole points while boosting orange pole pixels.
         let mut spot_params = params;
         spot_params.highlight_class = Some(15);
         spot_params.slice.enabled = false;
         let mut enc2 = device.create_command_encoder(&Default::default());
         renderer.render_offscreen(&device, &queue, &mut enc2, &spot_params);
         queue.submit(Some(enc2.finish()));
+        assert_eq!(renderer.render_pass_count(), 5);
         let (_, _, rgba_spot) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
         assert_ne!(rgba, rgba_spot);
         let orange_pixels = rgba_spot
@@ -931,5 +1108,24 @@ mod tests {
             "expected >50 bright orange spotlight pole pixels, got {}",
             orange_pixels
         );
+    }
+
+    #[test]
+    fn build_lod_points_skips_small_clouds_and_uniformly_strides_large_clouds() {
+        let pts: Vec<CloudPointGpu> = (0..1_000)
+            .map(|i| CloudPointGpu {
+                pos: [i as f32, 0.0, 0.0],
+                intensity: 1.0,
+                rgba: [255, 255, 255, 255],
+                classification: 2,
+            })
+            .collect();
+        assert!(build_lod_points(&pts, 1_000).is_none());
+        assert!(build_lod_points(&pts, 2_000).is_none());
+
+        let lod = build_lod_points(&pts, 100).unwrap();
+        assert_eq!(lod.len(), 100);
+        assert_eq!(lod[0].pos[0], 0.0);
+        assert!(lod[99].pos[0] >= 990.0);
     }
 }
