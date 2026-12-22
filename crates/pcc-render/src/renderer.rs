@@ -82,9 +82,20 @@ pub struct RenderParams {
     pub color_mode: ColorMode,
     pub highlight_class: Option<u8>,
     pub interactive_lod: bool,
+    /// Eye-Dome Lighting strength (`0.0` = off, `0.6` = default crisp depth shading).
+    pub edl_strength: f32,
     pub z_min: f32,
     pub z_max: f32,
     pub slice: SliceBox,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct BlitUniformsGpu {
+    edl_strength: f32,
+    tex_width: f32,
+    tex_height: f32,
+    _pad: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +324,7 @@ pub struct PointCloudRenderer {
     blit_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
+    blit_uniform_buffer: wgpu::Buffer,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     vertex_buffers: Vec<(wgpu::Buffer, u32)>,
@@ -386,16 +398,11 @@ impl PointCloudRenderer {
                 wgpu::VertexAttribute {
                     offset: 12,
                     shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
+                    format: wgpu::VertexFormat::Unorm8x4,
                 },
                 wgpu::VertexAttribute {
                     offset: 16,
                     shader_location: 2,
-                    format: wgpu::VertexFormat::Unorm8x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 20,
-                    shader_location: 3,
                     format: wgpu::VertexFormat::Uint32,
                 },
             ],
@@ -490,6 +497,13 @@ impl PointCloudRenderer {
             cache: None,
         });
 
+        let blit_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_blit_uniforms"),
+            size: std::mem::size_of::<BlitUniformsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let blit_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pcc_blit_bgl"),
@@ -508,6 +522,26 @@ impl PointCloudRenderer {
                         binding: 1,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                         count: None,
                     },
                 ],
@@ -558,6 +592,7 @@ impl PointCloudRenderer {
             blit_pipeline,
             uniform_buffer,
             uniform_bind_group,
+            blit_uniform_buffer,
             blit_bind_group_layout,
             blit_sampler,
             vertex_buffers: Vec::new(),
@@ -685,7 +720,7 @@ impl PointCloudRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&Default::default());
@@ -701,6 +736,14 @@ impl PointCloudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.blit_uniform_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -722,6 +765,16 @@ impl PointCloudRenderer {
         params: &RenderParams,
     ) {
         self.ensure_offscreen(device, params.viewport_size);
+
+        // Always update the cheap 16-byte EDL blit uniform so toggling EDL takes effect
+        // immediately without re-rasterizing the 80M-point offscreen buffer!
+        let blit_u = BlitUniformsGpu {
+            edl_strength: params.edl_strength.max(0.0),
+            tex_width: self.offscreen_size[0] as f32,
+            tex_height: self.offscreen_size[1] as f32,
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.blit_uniform_buffer, 0, bytemuck::bytes_of(&blit_u));
 
         let cache_key = RenderCacheKey::new(params, self.scene_revision);
         if self.last_render_key.as_ref() == Some(&cache_key) && self.offscreen_color_view.is_some()
@@ -1037,6 +1090,7 @@ mod tests {
             color_mode: ColorMode::AsprsClass,
             highlight_class: None,
             interactive_lod: false,
+            edl_strength: 0.6,
             z_min: cloud.bounds.min_local[2],
             z_max: cloud.bounds.max_local[2],
             slice,
@@ -1112,12 +1166,7 @@ mod tests {
     #[test]
     fn build_lod_points_skips_small_clouds_and_uniformly_strides_large_clouds() {
         let pts: Vec<CloudPointGpu> = (0..1_000)
-            .map(|i| CloudPointGpu {
-                pos: [i as f32, 0.0, 0.0],
-                intensity: 1.0,
-                rgba: [255, 255, 255, 255],
-                classification: 2,
-            })
+            .map(|i| CloudPointGpu::new([i as f32, 0.0, 0.0], 1.0, [255, 255, 255, 255], 2))
             .collect();
         assert!(build_lod_points(&pts, 1_000).is_none());
         assert!(build_lod_points(&pts, 2_000).is_none());

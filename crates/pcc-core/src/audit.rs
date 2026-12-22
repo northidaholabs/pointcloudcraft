@@ -47,7 +47,7 @@ pub fn audit_scan(cloud: &PointCloud) -> ScanAudit {
         let gx = p.pos[0].floor() as i32;
         let gy = p.pos[1].floor() as i32;
         *cell_counts.entry((gx, gy)).or_insert(0) += 1;
-        class_hist[(p.classification as usize) & 0xFF] += 1;
+        class_hist[p.classification() as usize] += 1;
     }
 
     let occupied_cells_1u = cell_counts.len();

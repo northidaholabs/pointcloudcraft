@@ -519,6 +519,7 @@ struct PccApp {
     highlight_class: Option<u8>,
     point_size: f32,
     auto_point_size: bool,
+    edl_enabled: bool,
     fast_orbit_lod: bool,
     slice: SliceBox,
     show_slicer: bool,
@@ -633,6 +634,7 @@ impl PccApp {
             highlight_class: None,
             point_size: 2.6,
             auto_point_size: true,
+            edl_enabled: true,
             fast_orbit_lod: false,
             slice,
             show_slicer: false,
@@ -2354,6 +2356,8 @@ impl eframe::App for PccApp {
                 ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Point px"));
                 ui.checkbox(&mut self.auto_point_size, "Auto")
                     .on_hover_text("Automatically scale point size with camera zoom distance");
+                ui.checkbox(&mut self.edl_enabled, "EDL")
+                    .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
                 ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit")
                     .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
                 if let Some(cls) = self.highlight_class {
@@ -2815,6 +2819,7 @@ impl eframe::App for PccApp {
                     color_mode: self.color_mode,
                     highlight_class: self.highlight_class,
                     interactive_lod,
+                    edl_strength: if self.edl_enabled { 0.6 } else { 0.0 },
                     z_min: self.cloud.bounds.min_local[2],
                     z_max: self.cloud.bounds.max_local[2],
                     slice: self.slice,
@@ -2926,6 +2931,7 @@ mod tests {
             highlight_class: None,
             point_size: 2.6,
             auto_point_size: true,
+            edl_enabled: true,
             fast_orbit_lod: false,
             slice: SliceBox::default(),
             show_slicer: false,
@@ -3021,25 +3027,10 @@ mod tests {
     fn profile_sampling_uses_active_slice_box_for_exact_cross_track_and_z() {
         let mut cloud = PointCloud::demo_corridor();
         cloud.points = Arc::new(vec![
-            CloudPointGpu {
-                pos: [2.0, 3.0, 4.5],
-                intensity: 1.0,
-                rgba: [255, 0, 0, 255],
-                classification: 2,
-            },
-            CloudPointGpu {
-                pos: [8.0, 3.5, 5.25],
-                intensity: 1.0,
-                rgba: [0, 255, 0, 255],
-                classification: 2,
-            },
+            CloudPointGpu::new([2.0, 3.0, 4.5], 1.0, [255, 0, 0, 255], 2),
+            CloudPointGpu::new([8.0, 3.5, 5.25], 1.0, [0, 255, 0, 255], 2),
             // Outside slice box (Y = 20.0)
-            CloudPointGpu {
-                pos: [5.0, 20.0, 9.0],
-                intensity: 1.0,
-                rgba: [0, 0, 255, 255],
-                classification: 2,
-            },
+            CloudPointGpu::new([5.0, 20.0, 9.0], 1.0, [0, 0, 255, 255], 2),
         ]);
         // Thin slab in Y (dy = 2 <= 10, dy < dx * 0.5): cross-track axis is X.
         let slice = SliceBox {
@@ -3128,12 +3119,7 @@ mod tests {
         let mut app = test_app(false);
         // 1M-point synthetic cloud
         let big = vec![
-            CloudPointGpu {
-                pos: [0.0, 1.0, 2.0],
-                intensity: 0.5,
-                rgba: [100, 100, 100, 255],
-                classification: 2,
-            };
+            CloudPointGpu::new([0.0, 1.0, 2.0], 0.5, [100, 100, 100, 255], 2);
             1_000_000
         ];
         app.cloud.points = Arc::new(big);

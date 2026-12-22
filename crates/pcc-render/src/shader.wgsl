@@ -16,9 +16,8 @@ var<uniform> u: Uniforms;
 
 struct PointInstance {
     @location(0) pos: vec3<f32>,
-    @location(1) intensity: f32,
-    @location(2) rgba: vec4<f32>,
-    @location(3) classification: u32,
+    @location(1) rgba: vec4<f32>,
+    @location(2) packed_ic: u32,
 };
 
 struct VsOut {
@@ -78,8 +77,10 @@ fn vs_points(
     );
     let corner = corners[vid];
     let clip = u.view_proj * vec4<f32>(inst.pos, 1.0);
+    let intensity = f32(inst.packed_ic >> 16u) / 65535.0;
+    let classification = inst.packed_ic & 0xFFu;
     let spotlight_on = u.highlight_class != 0xFFFFFFFFu;
-    let is_spotlight = spotlight_on && (inst.classification == u.highlight_class);
+    let is_spotlight = spotlight_on && (classification == u.highlight_class);
     let size_mul = select(select(1.0, 0.78, spotlight_on), 1.85, is_spotlight);
     let pixel_offset = corner * ((u.point_size * size_mul) / max(u.viewport_size, vec2<f32>(1.0)));
     out.clip_pos = vec4<f32>(clip.xy + pixel_offset * clip.w, clip.z, clip.w);
@@ -89,18 +90,18 @@ fn vs_points(
     if (u.color_mode == 0u) {
         base_color = inst.rgba.rgb;
     } else if (u.color_mode == 1u) {
-        let v = clamp(inst.intensity, 0.05, 1.0);
+        let v = clamp(intensity, 0.05, 1.0);
         base_color = vec3<f32>(v, v, v);
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
         base_color = elevation_ramp((inst.pos.z - u.z_min) / denom);
     } else {
-        base_color = asprs_color(inst.classification);
+        base_color = asprs_color(classification);
     }
 
     if (spotlight_on) {
         if (is_spotlight) {
-            out.color = clamp(asprs_color(inst.classification) * 1.25 + vec3<f32>(0.08, 0.04, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
+            out.color = clamp(asprs_color(classification) * 1.25 + vec3<f32>(0.08, 0.04, 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
         } else {
             let luma = dot(base_color, vec3<f32>(0.299, 0.587, 0.114));
             out.color = vec3<f32>(luma * 0.20 + 0.03, luma * 0.22 + 0.04, luma * 0.26 + 0.05);
@@ -146,11 +147,22 @@ fn fs_lines(in: LineOut) -> @location(0) vec4<f32> {
     return in.color;
 }
 
-// Fullscreen blit pass to composite the depth-buffered offscreen target into egui.
+// Fullscreen blit + Eye-Dome Lighting (EDL) depth-contrast post-pass.
+struct BlitUniforms {
+    edl_strength: f32,
+    tex_width: f32,
+    tex_height: f32,
+    _pad: f32,
+};
+
 @group(0) @binding(0)
 var blit_tex: texture_2d<f32>;
 @group(0) @binding(1)
 var blit_sampler: sampler;
+@group(0) @binding(2)
+var depth_tex: texture_depth_2d;
+@group(0) @binding(3)
+var<uniform> blit_u: BlitUniforms;
 
 struct BlitOut {
     @builtin(position) pos: vec4<f32>,
@@ -173,5 +185,31 @@ fn vs_blit(@builtin(vertex_index) vid: u32) -> BlitOut {
 
 @fragment
 fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
-    return textureSample(blit_tex, blit_sampler, in.uv);
+    let col = textureSample(blit_tex, blit_sampler, in.uv);
+    if (blit_u.edl_strength <= 0.001) {
+        return col;
+    }
+    let max_c = vec2<i32>(max(i32(blit_u.tex_width) - 1, 0), max(i32(blit_u.tex_height) - 1, 0));
+    let px = clamp(vec2<i32>(in.uv * vec2<f32>(blit_u.tex_width, blit_u.tex_height)), vec2<i32>(0), max_c);
+    let d_c = textureLoad(depth_tex, px, 0);
+    if (d_c >= 0.9999) {
+        return col;
+    }
+    let log_c = log2(max(d_c, 1e-6));
+    var response = 0.0;
+    let offsets = array<vec2<i32>, 4>(
+        vec2<i32>(-1,  0),
+        vec2<i32>( 1,  0),
+        vec2<i32>( 0, -1),
+        vec2<i32>( 0,  1),
+    );
+    for (var i = 0; i < 4; i = i + 1) {
+        let np = clamp(px + offsets[i], vec2<i32>(0), max_c);
+        let d_n = textureLoad(depth_tex, np, 0);
+        if (d_n < 0.9999) {
+            response += max(0.0, log_c - log2(max(d_n, 1e-6)));
+        }
+    }
+    let shade = exp(-blit_u.edl_strength * 55.0 * response);
+    return vec4<f32>(col.rgb * clamp(shade, 0.25, 1.0), col.a);
 }
