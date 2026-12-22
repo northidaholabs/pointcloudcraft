@@ -207,7 +207,8 @@ fn fs_resolve(in: ResolveOut) -> FragResolve {
     let max_y = i32(res_meta.fb_height) - 1;
     let px = i32(clamp(in.uv.x * f32(res_meta.fb_width), 0.0, f32(max_x)));
     let py = i32(clamp(in.uv.y * f32(res_meta.fb_height), 0.0, f32(max_y)));
-    let r = i32(clamp(floor(res_meta.point_size * 0.5), 0.0, 4.0));
+    // Match hardware splat diameter cleanly (radius up to 7 = 15x15 px circular gather).
+    let r = i32(clamp(round((res_meta.point_size - 1.0) * 0.5), 0.0, 7.0));
     let r2 = r * r;
 
     // Screen-space minimum-depth gather: keeps cs_depth/cs_color at 1 atomic per point

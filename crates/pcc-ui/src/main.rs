@@ -2362,10 +2362,12 @@ impl eframe::App for PccApp {
                     .on_hover_text("Automatically scale point size with camera zoom distance");
                 ui.checkbox(&mut self.edl_enabled, "EDL")
                     .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
-                ui.checkbox(&mut self.compute_raster, "Compute")
-                    .on_hover_text("Pure-WGSL compute-shader software rasterizer (1 px atomic depth+color)");
-                ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit")
-                    .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
+                ui.menu_button("Engine", |ui| {
+                    ui.checkbox(&mut self.compute_raster, "Compute Rasterizer")
+                        .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");
+                    ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit LOD (16M)")
+                        .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
+                });
                 if let Some(cls) = self.highlight_class {
                     ui.separator();
                     let cls_name = match cls {

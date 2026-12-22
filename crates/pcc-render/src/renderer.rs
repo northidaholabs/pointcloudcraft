@@ -404,7 +404,7 @@ pub struct PointCloudRenderer {
     resolve_bg: Option<wgpu::BindGroup>,
     blit_sampler: wgpu::Sampler,
     vertex_buffers: Vec<PointVboChunk>,
-    lod_vertex_buffer: Option<(wgpu::Buffer, u32)>,
+    lod_vertex_buffer: Option<PointVboChunk>,
     lod_budget: usize,
     line_buffer: Option<wgpu::Buffer>,
     line_vertex_count: u32,
@@ -957,12 +957,36 @@ impl PointCloudRenderer {
         let stride = std::mem::size_of::<CloudPointGpu>() as u64;
         let max_lod_pts = ((max_bytes / stride) as usize).min(self.lod_budget);
         if let Some(lod_pts) = build_lod_points(points, max_lod_pts) {
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let mut aabb_min = [f32::INFINITY; 3];
+            let mut aabb_max = [f32::NEG_INFINITY; 3];
+            for p in &lod_pts {
+                aabb_min[0] = aabb_min[0].min(p.pos[0]);
+                aabb_min[1] = aabb_min[1].min(p.pos[1]);
+                aabb_min[2] = aabb_min[2].min(p.pos[2]);
+                aabb_max[0] = aabb_max[0].max(p.pos[0]);
+                aabb_max[1] = aabb_max[1].max(p.pos[1]);
+                aabb_max[2] = aabb_max[2].max(p.pos[2]);
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("pcc_point_lod_vbo"),
                 contents: bytemuck::cast_slice(&lod_pts),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             });
-            self.lod_vertex_buffer = Some((buf, lod_pts.len() as u32));
+            let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pcc_point_lod_storage_bg"),
+                layout: &self.compute_chunk_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            self.lod_vertex_buffer = Some(PointVboChunk {
+                buffer,
+                storage_bg,
+                count: lod_pts.len() as u32,
+                aabb_min,
+                aabb_max,
+            });
         }
     }
 
@@ -1181,28 +1205,35 @@ impl PointCloudRenderer {
         self.render_pass_count += 1;
         self.culled_chunks_last_frame = 0;
 
-        // Compute rasterizer stays active at all zoom levels: 1 atomicMin/pt in compute +
-        // screen-space min-depth gather in fs_resolve closes gaps and blocks rear bleedthrough.
+        // Compute rasterizer stays active across ALL combinations (including Fast Orbit LOD
+        // and Auto close-up zooms) so toggling any combination never flips rendering pipelines.
         let run_compute = params.use_compute_raster
-            && !use_lod
-            && !self.vertex_buffers.is_empty()
+            && (!self.vertex_buffers.is_empty() || self.lod_vertex_buffer.is_some())
             && self.compute_global_bg.is_some()
             && self.resolve_bg.is_some();
 
         if run_compute {
             self.compute_pass_count += 1;
             let [fb_w, fb_h] = self.offscreen_size;
-            let frustum = ViewFrustum::from_view_proj(params.view_proj);
-            let mut visible_indices = Vec::new();
-            for (idx, chunk) in self.vertex_buffers.iter().enumerate() {
-                if chunk.count == 0 {
-                    continue;
+            let mut visible_chunks: Vec<&PointVboChunk> = Vec::new();
+            if use_lod {
+                if let Some(lod) = &self.lod_vertex_buffer {
+                    if lod.count > 0 {
+                        visible_chunks.push(lod);
+                    }
                 }
-                if !frustum.intersects_aabb(chunk.aabb_min, chunk.aabb_max) {
-                    self.culled_chunks_last_frame += 1;
-                    continue;
+            } else {
+                let frustum = ViewFrustum::from_view_proj(params.view_proj);
+                for chunk in &self.vertex_buffers {
+                    if chunk.count == 0 {
+                        continue;
+                    }
+                    if !frustum.intersects_aabb(chunk.aabb_min, chunk.aabb_max) {
+                        self.culled_chunks_last_frame += 1;
+                        continue;
+                    }
+                    visible_chunks.push(chunk);
                 }
-                visible_indices.push(idx);
             }
 
             if let Some(global_bg) = &self.compute_global_bg {
@@ -1229,8 +1260,7 @@ impl PointCloudRenderer {
                 });
                 dpass.set_pipeline(&self.cs_depth_pipeline);
                 dpass.set_bind_group(0, global_bg, &[]);
-                for &idx in &visible_indices {
-                    let chunk = &self.vertex_buffers[idx];
+                for chunk in &visible_chunks {
                     dpass.set_bind_group(1, &chunk.storage_bg, &[]);
                     dpass.dispatch_workgroups(chunk.count.div_ceil(256), 1, 1);
                 }
@@ -1242,8 +1272,7 @@ impl PointCloudRenderer {
                 });
                 colpass.set_pipeline(&self.cs_color_pipeline);
                 colpass.set_bind_group(0, global_bg, &[]);
-                for &idx in &visible_indices {
-                    let chunk = &self.vertex_buffers[idx];
+                for chunk in &visible_chunks {
                     colpass.set_bind_group(1, &chunk.storage_bg, &[]);
                     colpass.dispatch_workgroups(chunk.count.div_ceil(256), 1, 1);
                 }
@@ -1320,12 +1349,12 @@ impl PointCloudRenderer {
 
         self.culled_chunks_last_frame = 0;
         if use_lod {
-            if let Some((vbo, count)) = &self.lod_vertex_buffer {
-                if *count > 0 {
+            if let Some(lod) = &self.lod_vertex_buffer {
+                if lod.count > 0 {
                     pass.set_pipeline(&self.point_pipeline);
                     pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    pass.set_vertex_buffer(0, vbo.slice(..));
-                    pass.draw(0..3, 0..*count);
+                    pass.set_vertex_buffer(0, lod.buffer.slice(..));
+                    pass.draw(0..3, 0..lod.count);
                 }
             }
         } else if !self.vertex_buffers.is_empty() {
@@ -1887,5 +1916,50 @@ mod tests {
         let sum_flat: u64 = flat_px.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
         let sum_edl: u64 = edl_px.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
         assert!(sum_edl < sum_flat, "EDL should darken depth discontinuities");
+
+        // 3. Matrix test: EVERY combination of (use_compute × interactive_lod × edl × point_size)
+        // must render cleanly without panics, validation errors, or pipeline mismatch.
+        renderer.set_lod_budget(15_000);
+        renderer.upload_points(&device, &pts);
+        for use_compute in [false, true] {
+            for interactive_lod in [false, true] {
+                for edl in [0.0f32, 0.6f32] {
+                    for pt_px in [2.5f32, 10.0f32] {
+                        let before_cs = renderer.compute_pass_count();
+                        let mut p = params;
+                        p.use_compute_raster = use_compute;
+                        p.interactive_lod = interactive_lod;
+                        p.edl_strength = edl;
+                        p.point_size = pt_px;
+                        let mut e = device.create_command_encoder(&Default::default());
+                        renderer.render_offscreen(&device, &queue, &mut e, &p);
+                        queue.submit(Some(e.finish()));
+                        if use_compute {
+                            assert_eq!(
+                                renderer.compute_pass_count(),
+                                before_cs + 1,
+                                "Compute must stay active even when interactive_lod={} pt_px={}",
+                                interactive_lod,
+                                pt_px
+                            );
+                        }
+                        let (_, _, out) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+                        let non_bg = out
+                            .chunks_exact(4)
+                            .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
+                            .count();
+                        assert!(
+                            non_bg > 1_000,
+                            "combo compute={} lod={} edl={} pt={} rendered blank ({} px)",
+                            use_compute,
+                            interactive_lod,
+                            edl,
+                            pt_px,
+                            non_bg
+                        );
+                    }
+                }
+            }
+        }
     }
 }
