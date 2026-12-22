@@ -441,7 +441,11 @@ mod tests {
 
         let list = handle_mcp_line(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#).unwrap();
         assert_eq!(list["id"], 7);
-        assert!(list["result"]["tools"].as_array().unwrap().len() >= 7);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 10);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_batch_status"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

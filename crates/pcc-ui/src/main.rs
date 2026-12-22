@@ -4350,6 +4350,44 @@ mod tests {
         assert!(app.external_agent_activity.is_some());
         app.cancel_active_ai();
         assert!(app.external_agent_activity.is_none());
+
+        // Batch RPC validation: reject invalid workflows/targets, accept valid batch, reject overlap.
+        let bad_wf = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.batch_submit",
+                &json!({"files": ["/tmp/a.laz"], "workflows": ["bogus"]}),
+            )
+            .unwrap();
+        assert_eq!(bad_wf["error"]["code"], -32602);
+
+        let bad_tgt = app
+            .handle_control_rpc(
+                json!(11),
+                "pcc.batch_submit",
+                &json!({"files": ["/tmp/a.laz"], "workflows": ["corridor"], "target": "mars"}),
+            )
+            .unwrap();
+        assert_eq!(bad_tgt["error"]["code"], -32602);
+
+        let status0 = app
+            .handle_control_rpc(json!(12), "pcc.batch_status", &json!({}))
+            .unwrap();
+        assert_eq!(status0["result"]["running"], false);
+        assert_eq!(status0["result"]["total"], 0);
+
+        // Simulate an already-running batch and verify overlapping submit returns -32000.
+        let (_btx, brx) = mpsc::channel();
+        app.batch_rx = Some(brx);
+        let overlap = app
+            .handle_control_rpc(
+                json!(13),
+                "pcc.batch_submit",
+                &json!({"files": ["/tmp/a.laz"], "workflows": ["canopy"]}),
+            )
+            .unwrap();
+        assert_eq!(overlap["error"]["code"], -32000);
+        app.batch_rx = None;
     }
 
     #[test]

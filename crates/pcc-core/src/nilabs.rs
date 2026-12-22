@@ -495,4 +495,32 @@ mod tests {
         assert!(done.iter().all(|i| i.state == BatchItemState::Failed));
         assert_eq!(updates, 8); // Running + Failed for each of 4 items
     }
+
+    #[test]
+    fn batch_fifo_cancellation_marks_remaining_items_cancelled() {
+        let items = build_batch_items(
+            &[
+                PathBuf::from("/tmp/pcc_cancel_b1.laz"),
+                PathBuf::from("/tmp/pcc_cancel_b2.laz"),
+            ],
+            &[NarrowAiWorkflow::Corridor, NarrowAiWorkflow::Canopy],
+        );
+        let cfg = NarrowAiConfig {
+            local_url: "http://127.0.0.1:1/api/corridor".into(),
+            cloud_url: DEFAULT_CLOUD_ENGINE_URL.into(),
+            token: None,
+            target: NarrowAiTarget::Local,
+        };
+        let cancel = AtomicBool::new(false);
+        let done = run_batch_fifo(&cfg, items, &cancel, |it| {
+            // Cancel right after item #1 finishes.
+            if it.id == 1 && it.state != BatchItemState::Running {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(done[0].state, BatchItemState::Failed);
+        assert_eq!(done[1].state, BatchItemState::Cancelled);
+        assert_eq!(done[2].state, BatchItemState::Cancelled);
+        assert_eq!(done[3].state, BatchItemState::Cancelled);
+    }
 }
