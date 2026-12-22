@@ -208,6 +208,19 @@ enum GuideStep {
     Export,
 }
 
+/// Pick the zero-friction default lens for a newly loaded cloud so colorized scans
+/// immediately show true RGB, classified LiDAR without RGB shows ASPRS classes, and
+/// raw unclassified LiDAR shows a readable elevation ramp instead of flat gray.
+fn default_color_mode_for_cloud(cloud: &PointCloud) -> ColorMode {
+    if cloud.has_rgb {
+        ColorMode::Rgb
+    } else if cloud.has_classifications {
+        ColorMode::AsprsClass
+    } else {
+        ColorMode::Elevation
+    }
+}
+
 /// Build 3D overlay line segments: ground reference grid + DXF baseline/accepted vectors
 /// + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
 fn build_scene_lines(cloud: &PointCloud, qa: &QaQueue, slice: &SliceBox) -> Arc<[LineVertexGpu]> {
@@ -693,6 +706,8 @@ impl PccApp {
             Ok(c) => {
                 self.camera
                     .fit_bounds(c.bounds.min_local, c.bounds.max_local);
+                self.color_mode = default_color_mode_for_cloud(&c);
+                self.highlight_class = None;
                 self.profile_center_x = (c.bounds.min_local[0] + c.bounds.max_local[0]) * 0.5;
                 self.profile_sync_3d = false;
                 self.show_slicer = false;
@@ -3273,6 +3288,35 @@ mod tests {
         // Loading a new cloud must clear staged QA confirmations.
         app.apply_load_result(Ok(PointCloud::demo_corridor()), 5);
         assert!(app.pending_copilot_qa.is_empty());
+    }
+
+    #[test]
+    fn loading_cloud_auto_selects_best_lens_and_clears_stale_spotlight() {
+        let mut app = test_app(false);
+        app.color_mode = ColorMode::AsprsClass;
+        app.highlight_class = Some(15);
+
+        // 1. Colorized cloud must auto-select RGB and clear stale spotlight.
+        let mut rgb_cloud = PointCloud::demo_corridor();
+        rgb_cloud.has_rgb = true;
+        rgb_cloud.has_classifications = true;
+        app.apply_load_result(Ok(rgb_cloud), 5);
+        assert_eq!(app.color_mode, ColorMode::Rgb);
+        assert_eq!(app.highlight_class, None);
+
+        // 2. Uncolorized classified cloud must auto-select ASPRS.
+        let mut cls_cloud = PointCloud::demo_corridor();
+        cls_cloud.has_rgb = false;
+        cls_cloud.has_classifications = true;
+        app.apply_load_result(Ok(cls_cloud), 5);
+        assert_eq!(app.color_mode, ColorMode::AsprsClass);
+
+        // 3. Uncolorized unclassified cloud must auto-select Elevation (never flat gray).
+        let mut raw_cloud = PointCloud::demo_corridor();
+        raw_cloud.has_rgb = false;
+        raw_cloud.has_classifications = false;
+        app.apply_load_result(Ok(raw_cloud), 5);
+        assert_eq!(app.color_mode, ColorMode::Elevation);
     }
 
     #[test]

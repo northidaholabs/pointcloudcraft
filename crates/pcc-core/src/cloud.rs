@@ -69,6 +69,10 @@ pub struct PointCloud {
     pub origin_world: DVec3,
     pub bounds: CloudBounds,
     pub crs: CrsInfo,
+    /// True when the source cloud contains non-zero RGB color data.
+    pub has_rgb: bool,
+    /// True when the source cloud contains classified ASPRS points (code >= 2).
+    pub has_classifications: bool,
     /// Shared zero-copy GPU vertex buffer (Arc<Vec<...>> avoids reallocation on wrap).
     pub points: Arc<Vec<CloudPointGpu>>,
 }
@@ -266,6 +270,12 @@ impl PointCloud {
                     ));
                 };
 
+                let has_rgb = points
+                    .par_iter()
+                    .zip(has_color_flags.par_iter())
+                    .any(|(pt, &had)| had && (pt.rgba[0] != 0 || pt.rgba[1] != 0 || pt.rgba[2] != 0));
+                let has_classifications = points.par_iter().any(|pt| pt.classification > 1);
+
                 points
                     .par_iter_mut()
                     .zip(has_color_flags.par_iter())
@@ -310,6 +320,8 @@ impl PointCloud {
                     origin_world,
                     bounds,
                     crs,
+                    has_rgb,
+                    has_classifications,
                     points: Arc::new(points),
                 })
             })();
@@ -475,6 +487,8 @@ impl PointCloud {
                 units: "m".to_string(),
                 wkt: None,
             },
+            has_rgb: true,
+            has_classifications: true,
             points: Arc::new(points),
         }
     }
