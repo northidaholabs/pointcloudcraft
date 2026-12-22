@@ -371,7 +371,7 @@ struct ChunkMetaGpu {
     point_count: u32,
     fb_width: u32,
     fb_height: u32,
-    _pad: u32,
+    point_size: f32,
 }
 
 struct PointVboChunk {
@@ -1174,11 +1174,10 @@ impl PointCloudRenderer {
         self.render_pass_count += 1;
         self.culled_chunks_last_frame = 0;
 
-        // Compute rasterizer handles 1x1..5x5 splats cleanly; automatically hand off to the
-        // 3-vertex hardware splat pipeline on deep close-ups (>5 px) so front walls stay solid.
+        // Compute rasterizer stays active at all zoom levels: 1 atomicMin/pt in compute +
+        // screen-space min-depth gather in fs_resolve closes gaps and blocks rear bleedthrough.
         let run_compute = params.use_compute_raster
             && !use_lod
-            && draw_point_size <= 5.5
             && !self.vertex_buffers.is_empty()
             && self.compute_global_bg.is_some()
             && self.resolve_bg.is_some();
@@ -1203,7 +1202,7 @@ impl PointCloudRenderer {
                     point_count: 0,
                     fb_width: fb_w,
                     fb_height: fb_h,
-                    _pad: 0,
+                    point_size: draw_point_size,
                 };
                 queue.write_buffer(&self.chunk_meta_buffer, 0, bytemuck::bytes_of(&fb_meta));
 

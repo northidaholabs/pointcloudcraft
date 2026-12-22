@@ -19,7 +19,7 @@ struct ChunkMeta {
     point_count: u32,
     fb_width: u32,
     fb_height: u32,
-    _pad: u32,
+    point_size: f32,
 };
 
 @group(0) @binding(0)
@@ -95,29 +95,10 @@ fn cs_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return;
     }
-    let px = i32(clamp((ndc.x * 0.5 + 0.5) * f32(fb_info.fb_width), 0.0, f32(fb_info.fb_width - 1u)));
-    let py = i32(clamp((0.5 - ndc.y * 0.5) * f32(fb_info.fb_height), 0.0, f32(fb_info.fb_height - 1u)));
+    let px = u32(clamp((ndc.x * 0.5 + 0.5) * f32(fb_info.fb_width), 0.0, f32(fb_info.fb_width - 1u)));
+    let py = u32(clamp((0.5 - ndc.y * 0.5) * f32(fb_info.fb_height), 0.0, f32(fb_info.fb_height - 1u)));
     let depth_u32 = u32(clamp(ndc.z, 0.0, 1.0) * 4294967040.0);
-    let r = i32(clamp(floor(u.point_size * 0.5), 0.0, 2.0));
-    let r2 = r * r;
-    let max_x = i32(fb_info.fb_width) - 1;
-    let max_y = i32(fb_info.fb_height) - 1;
-    for (var dy = -r; dy <= r; dy = dy + 1) {
-        let ny = py + dy;
-        if (ny < 0 || ny > max_y) {
-            continue;
-        }
-        for (var dx = -r; dx <= r; dx = dx + 1) {
-            if (r > 0 && dx * dx + dy * dy > r2 + 1) {
-                continue;
-            }
-            let nx = px + dx;
-            if (nx < 0 || nx > max_x) {
-                continue;
-            }
-            atomicMin(&fb_depth[u32(ny) * fb_info.fb_width + u32(nx)], depth_u32);
-        }
-    }
+    atomicMin(&fb_depth[py * fb_info.fb_width + px], depth_u32);
 }
 
 @compute @workgroup_size(256)
@@ -148,35 +129,11 @@ fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return;
     }
-    let px = i32(clamp((ndc.x * 0.5 + 0.5) * f32(fb_info.fb_width), 0.0, f32(fb_info.fb_width - 1u)));
-    let py = i32(clamp((0.5 - ndc.y * 0.5) * f32(fb_info.fb_height), 0.0, f32(fb_info.fb_height - 1u)));
+    let px = u32(clamp((ndc.x * 0.5 + 0.5) * f32(fb_info.fb_width), 0.0, f32(fb_info.fb_width - 1u)));
+    let py = u32(clamp((0.5 - ndc.y * 0.5) * f32(fb_info.fb_height), 0.0, f32(fb_info.fb_height - 1u)));
+    let pix = py * fb_info.fb_width + px;
     let depth_u32 = u32(clamp(ndc.z, 0.0, 1.0) * 4294967040.0);
-    let r = i32(clamp(floor(u.point_size * 0.5), 0.0, 2.0));
-    let r2 = r * r;
-    let max_x = i32(fb_info.fb_width) - 1;
-    let max_y = i32(fb_info.fb_height) - 1;
-
-    // Quick visibility check before unpacking color attributes.
-    var any_visible = false;
-    for (var dy = -r; dy <= r; dy = dy + 1) {
-        let ny = py + dy;
-        if (ny < 0 || ny > max_y) {
-            continue;
-        }
-        for (var dx = -r; dx <= r; dx = dx + 1) {
-            if (r > 0 && dx * dx + dy * dy > r2 + 1) {
-                continue;
-            }
-            let nx = px + dx;
-            if (nx < 0 || nx > max_x) {
-                continue;
-            }
-            if (atomicLoad(&fb_depth[u32(ny) * fb_info.fb_width + u32(nx)]) == depth_u32) {
-                any_visible = true;
-            }
-        }
-    }
-    if (!any_visible) {
+    if (atomicLoad(&fb_depth[pix]) != depth_u32) {
         return;
     }
 
@@ -208,26 +165,7 @@ fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
             final_col = vec3<f32>(luma * 0.20 + 0.03, luma * 0.22 + 0.04, luma * 0.26 + 0.05);
         }
     }
-    let packed_col = pack4x8unorm(vec4<f32>(final_col, 1.0));
-    for (var dy = -r; dy <= r; dy = dy + 1) {
-        let ny = py + dy;
-        if (ny < 0 || ny > max_y) {
-            continue;
-        }
-        for (var dx = -r; dx <= r; dx = dx + 1) {
-            if (r > 0 && dx * dx + dy * dy > r2 + 1) {
-                continue;
-            }
-            let nx = px + dx;
-            if (nx < 0 || nx > max_x) {
-                continue;
-            }
-            let pix = u32(ny) * fb_info.fb_width + u32(nx);
-            if (atomicLoad(&fb_depth[pix]) == depth_u32) {
-                fb_color[pix] = packed_col;
-            }
-        }
-    }
+    fb_color[pix] = pack4x8unorm(vec4<f32>(final_col, 1.0));
 }
 
 // Resolve pass: reads compute storage buffers into offscreen color + Depth32Float textures
@@ -265,17 +203,46 @@ fn vs_resolve(@builtin(vertex_index) vid: u32) -> ResolveOut {
 
 @fragment
 fn fs_resolve(in: ResolveOut) -> FragResolve {
-    let px = u32(clamp(in.uv.x * f32(res_meta.fb_width), 0.0, f32(res_meta.fb_width - 1u)));
-    let py = u32(clamp(in.uv.y * f32(res_meta.fb_height), 0.0, f32(res_meta.fb_height - 1u)));
-    let pix = py * res_meta.fb_width + px;
-    let d_u32 = res_depth[pix];
+    let max_x = i32(res_meta.fb_width) - 1;
+    let max_y = i32(res_meta.fb_height) - 1;
+    let px = i32(clamp(in.uv.x * f32(res_meta.fb_width), 0.0, f32(max_x)));
+    let py = i32(clamp(in.uv.y * f32(res_meta.fb_height), 0.0, f32(max_y)));
+    let r = i32(clamp(floor(res_meta.point_size * 0.5), 0.0, 4.0));
+    let r2 = r * r;
+
+    // Screen-space minimum-depth gather: keeps cs_depth/cs_color at 1 atomic per point
+    // while dilating front-surface points to close inter-point gaps and block rear bleedthrough.
+    var best_d = 0xFFFFFFFFu;
+    var best_col = 0u;
+    for (var dy = -r; dy <= r; dy = dy + 1) {
+        let ny = py + dy;
+        if (ny < 0 || ny > max_y) {
+            continue;
+        }
+        for (var dx = -r; dx <= r; dx = dx + 1) {
+            if (r > 0 && dx * dx + dy * dy > r2 + 1) {
+                continue;
+            }
+            let nx = px + dx;
+            if (nx < 0 || nx > max_x) {
+                continue;
+            }
+            let pix = u32(ny) * res_meta.fb_width + u32(nx);
+            let nd = res_depth[pix];
+            if (nd < best_d) {
+                best_d = nd;
+                best_col = res_color[pix];
+            }
+        }
+    }
+
     var out: FragResolve;
-    if (d_u32 == 0xFFFFFFFFu) {
+    if (best_d == 0xFFFFFFFFu) {
         out.color = vec4<f32>(0.018, 0.022, 0.030, 1.0);
         out.depth = 1.0;
     } else {
-        out.color = unpack4x8unorm(res_color[pix]);
-        out.depth = f32(d_u32) / 4294967040.0;
+        out.color = unpack4x8unorm(best_col);
+        out.depth = f32(best_d) / 4294967040.0;
     }
     return out;
 }
