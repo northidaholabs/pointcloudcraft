@@ -54,9 +54,8 @@ impl Default for SliceBox {
     }
 }
 
-/// Maximum points drawn during interactive camera orbit/strafe/zoom for locked 120 FPS
-/// navigation on multi-million-point clouds before automatic full-res refine.
-pub const INTERACTIVE_LOD_BUDGET: usize = 4_000_000;
+/// Maximum points drawn when optional Fast-Orbit LOD is enabled for ultra-large clouds.
+pub const INTERACTIVE_LOD_BUDGET: usize = 16_000_000;
 
 /// Build a uniformly-strided subset of `points` capped at `budget` so interactive orbit/pan
 /// covers the entire spatial extent of an 80M+ point cloud in a single 96 MiB VBO draw.

@@ -519,6 +519,7 @@ struct PccApp {
     highlight_class: Option<u8>,
     point_size: f32,
     auto_point_size: bool,
+    fast_orbit_lod: bool,
     slice: SliceBox,
     show_slicer: bool,
     show_profile: bool,
@@ -632,6 +633,7 @@ impl PccApp {
             highlight_class: None,
             point_size: 2.6,
             auto_point_size: true,
+            fast_orbit_lod: false,
             slice,
             show_slicer: false,
             show_profile: true,
@@ -2352,6 +2354,8 @@ impl eframe::App for PccApp {
                 ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Point px"));
                 ui.checkbox(&mut self.auto_point_size, "Auto")
                     .on_hover_text("Automatically scale point size with camera zoom distance");
+                ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit")
+                    .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
                 if let Some(cls) = self.highlight_class {
                     ui.separator();
                     let cls_name = match cls {
@@ -2783,10 +2787,11 @@ impl eframe::App for PccApp {
                 }
 
                 let now = Instant::now();
-                if camera_moved {
+                if self.fast_orbit_lod && camera_moved {
                     self.last_camera_interaction = Some(now);
                 }
-                let interactive_lod = is_interactive_lod_active(self.last_camera_interaction, now);
+                let interactive_lod =
+                    self.fast_orbit_lod && is_interactive_lod_active(self.last_camera_interaction, now);
                 if !interactive_lod {
                     self.last_camera_interaction = None;
                 }
@@ -2921,6 +2926,7 @@ mod tests {
             highlight_class: None,
             point_size: 2.6,
             auto_point_size: true,
+            fast_orbit_lod: false,
             slice: SliceBox::default(),
             show_slicer: false,
             show_profile: true,
