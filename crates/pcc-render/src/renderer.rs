@@ -127,6 +127,8 @@ pub struct RenderParams {
     pub interactive_lod: bool,
     /// Eye-Dome Lighting strength (`0.0` = off, `0.6` = default crisp depth shading).
     pub edl_strength: f32,
+    /// Enable pure-WGSL compute-shader software rasterizer (1 px atomic depth+color).
+    pub use_compute_raster: bool,
     pub z_min: f32,
     pub z_max: f32,
     pub slice: SliceBox,
@@ -150,6 +152,7 @@ struct RenderCacheKey {
     color_mode: u32,
     highlight_class: u32,
     interactive_lod: bool,
+    use_compute_raster: bool,
     z_min_bits: u32,
     z_max_bits: u32,
     slice_enabled: bool,
@@ -174,6 +177,7 @@ impl RenderCacheKey {
             color_mode: params.color_mode as u32,
             highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
             interactive_lod: params.interactive_lod,
+            use_compute_raster: params.use_compute_raster,
             z_min_bits: params.z_min.to_bits(),
             z_max_bits: params.z_max.to_bits(),
             slice_enabled: params.slice.enabled,
@@ -361,8 +365,18 @@ pub fn build_slice_box_lines(slice: &SliceBox) -> Vec<LineVertexGpu> {
     out
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ChunkMetaGpu {
+    point_count: u32,
+    fb_width: u32,
+    fb_height: u32,
+    _pad: u32,
+}
+
 struct PointVboChunk {
     buffer: wgpu::Buffer,
+    storage_bg: wgpu::BindGroup,
     count: u32,
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
@@ -372,10 +386,22 @@ pub struct PointCloudRenderer {
     point_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    cs_clear_pipeline: wgpu::ComputePipeline,
+    cs_depth_pipeline: wgpu::ComputePipeline,
+    cs_color_pipeline: wgpu::ComputePipeline,
+    resolve_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     blit_uniform_buffer: wgpu::Buffer,
     blit_bind_group_layout: wgpu::BindGroupLayout,
+    compute_global_bgl: wgpu::BindGroupLayout,
+    compute_chunk_bgl: wgpu::BindGroupLayout,
+    resolve_bgl: wgpu::BindGroupLayout,
+    chunk_meta_buffer: wgpu::Buffer,
+    compute_fb_depth: Option<wgpu::Buffer>,
+    compute_fb_color: Option<wgpu::Buffer>,
+    compute_global_bg: Option<wgpu::BindGroup>,
+    resolve_bg: Option<wgpu::BindGroup>,
     blit_sampler: wgpu::Sampler,
     vertex_buffers: Vec<PointVboChunk>,
     lod_vertex_buffer: Option<(wgpu::Buffer, u32)>,
@@ -637,14 +663,204 @@ impl PointCloudRenderer {
             ..Default::default()
         });
 
+        // Tier 3b: Pure-WGSL Compute-Shader Software Rasterizer pipelines
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pcc_compute_raster_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("compute_raster.wgsl").into()),
+        });
+        let chunk_meta_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_chunk_meta"),
+            size: std::mem::size_of::<ChunkMetaGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compute_global_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pcc_cs_global_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let compute_chunk_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pcc_cs_chunk_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let cs_clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_cs_clear_layout"),
+            bind_group_layouts: &[&compute_global_bgl],
+            push_constant_ranges: &[],
+        });
+        let cs_raster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_cs_raster_layout"),
+            bind_group_layouts: &[&compute_global_bgl, &compute_chunk_bgl],
+            push_constant_ranges: &[],
+        });
+        let cs_clear_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pcc_cs_clear"),
+            layout: Some(&cs_clear_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_clear"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cs_depth_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pcc_cs_depth"),
+            layout: Some(&cs_raster_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_depth"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cs_color_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pcc_cs_color"),
+            layout: Some(&cs_raster_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_color"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pcc_resolve_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_resolve_layout"),
+            bind_group_layouts: &[&resolve_bgl],
+            push_constant_ranges: &[],
+        });
+        let resolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pcc_resolve_pipeline"),
+            layout: Some(&resolve_layout),
+            vertex: wgpu::VertexState {
+                module: &compute_shader,
+                entry_point: Some("vs_resolve"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &compute_shader,
+                entry_point: Some("fs_resolve"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Self {
             point_pipeline,
             line_pipeline,
             blit_pipeline,
+            cs_clear_pipeline,
+            cs_depth_pipeline,
+            cs_color_pipeline,
+            resolve_pipeline,
             uniform_buffer,
             uniform_bind_group,
             blit_uniform_buffer,
             blit_bind_group_layout,
+            compute_global_bgl,
+            compute_chunk_bgl,
+            resolve_bgl,
+            chunk_meta_buffer,
+            compute_fb_depth: None,
+            compute_fb_color: None,
+            compute_global_bg: None,
+            resolve_bg: None,
             blit_sampler,
             vertex_buffers: Vec::new(),
             lod_vertex_buffer: None,
@@ -710,10 +926,19 @@ impl PointCloudRenderer {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("pcc_point_vbo_{}", idx)),
                 contents: bytemuck::cast_slice(slice),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            });
+            let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("pcc_point_storage_bg_{}", idx)),
+                layout: &self.compute_chunk_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
             });
             self.vertex_buffers.push(PointVboChunk {
                 buffer,
+                storage_bg,
                 count: slice.len() as u32,
                 aabb_min,
                 aabb_max,
@@ -820,6 +1045,64 @@ impl PointCloudRenderer {
             ],
         });
 
+        let fb_bytes = (w as u64) * (h as u64) * 4;
+        let fb_depth = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_cs_fb_depth"),
+            size: fb_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let fb_color = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_cs_fb_color"),
+            size: fb_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let compute_global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pcc_cs_global_bg"),
+            layout: &self.compute_global_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.chunk_meta_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: fb_depth.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: fb_color.as_entire_binding(),
+                },
+            ],
+        });
+        let resolve_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pcc_resolve_bg"),
+            layout: &self.resolve_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.chunk_meta_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: fb_depth.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: fb_color.as_entire_binding(),
+                },
+            ],
+        });
+
+        self.compute_fb_depth = Some(fb_depth);
+        self.compute_fb_color = Some(fb_color);
+        self.compute_global_bg = Some(compute_global_bg);
+        self.resolve_bg = Some(resolve_bg);
         self.offscreen_color_tex = Some(color_tex);
         self.offscreen_color_view = Some(color_view);
         self.offscreen_depth_view = Some(depth_view);
@@ -889,6 +1172,114 @@ impl PointCloudRenderer {
 
         self.last_render_key = Some(cache_key);
         self.render_pass_count += 1;
+        self.culled_chunks_last_frame = 0;
+
+        let run_compute = params.use_compute_raster
+            && !use_lod
+            && !self.vertex_buffers.is_empty()
+            && self.compute_global_bg.is_some()
+            && self.resolve_bg.is_some();
+
+        if run_compute {
+            let [fb_w, fb_h] = self.offscreen_size;
+            let frustum = ViewFrustum::from_view_proj(params.view_proj);
+            let mut visible_indices = Vec::new();
+            for (idx, chunk) in self.vertex_buffers.iter().enumerate() {
+                if chunk.count == 0 {
+                    continue;
+                }
+                if !frustum.intersects_aabb(chunk.aabb_min, chunk.aabb_max) {
+                    self.culled_chunks_last_frame += 1;
+                    continue;
+                }
+                visible_indices.push(idx);
+            }
+
+            if let Some(global_bg) = &self.compute_global_bg {
+                let fb_meta = ChunkMetaGpu {
+                    point_count: 0,
+                    fb_width: fb_w,
+                    fb_height: fb_h,
+                    _pad: 0,
+                };
+                queue.write_buffer(&self.chunk_meta_buffer, 0, bytemuck::bytes_of(&fb_meta));
+
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pcc_cs_clear_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.cs_clear_pipeline);
+                cpass.set_bind_group(0, global_bg, &[]);
+                cpass.dispatch_workgroups((fb_w * fb_h).div_ceil(256), 1, 1);
+                drop(cpass);
+
+                let mut dpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pcc_cs_depth_pass"),
+                    timestamp_writes: None,
+                });
+                dpass.set_pipeline(&self.cs_depth_pipeline);
+                dpass.set_bind_group(0, global_bg, &[]);
+                for &idx in &visible_indices {
+                    let chunk = &self.vertex_buffers[idx];
+                    dpass.set_bind_group(1, &chunk.storage_bg, &[]);
+                    dpass.dispatch_workgroups(chunk.count.div_ceil(256), 1, 1);
+                }
+                drop(dpass);
+
+                let mut colpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pcc_cs_color_pass"),
+                    timestamp_writes: None,
+                });
+                colpass.set_pipeline(&self.cs_color_pipeline);
+                colpass.set_bind_group(0, global_bg, &[]);
+                for &idx in &visible_indices {
+                    let chunk = &self.vertex_buffers[idx];
+                    colpass.set_bind_group(1, &chunk.storage_bg, &[]);
+                    colpass.dispatch_workgroups(chunk.count.div_ceil(256), 1, 1);
+                }
+            }
+
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pcc_compute_resolve_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.018,
+                            g: 0.022,
+                            b: 0.030,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(res_bg) = &self.resolve_bg {
+                pass.set_pipeline(&self.resolve_pipeline);
+                pass.set_bind_group(0, res_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if let Some(lbo) = &self.line_buffer {
+                if self.line_vertex_count > 0 {
+                    pass.set_pipeline(&self.line_pipeline);
+                    pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    pass.set_vertex_buffer(0, lbo.slice(..));
+                    pass.draw(0..self.line_vertex_count, 0..1);
+                }
+            }
+            return;
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pcc_points_pass"),
@@ -1170,6 +1561,7 @@ mod tests {
             highlight_class: None,
             interactive_lod: false,
             edl_strength: 0.6,
+            use_compute_raster: false,
             z_min: cloud.bounds.min_local[2],
             z_max: cloud.bounds.max_local[2],
             slice,
@@ -1239,6 +1631,23 @@ mod tests {
             orange_pixels > 50,
             "expected >50 bright orange spotlight pole pixels, got {}",
             orange_pixels
+        );
+
+        // Tier 3b: Verify pure-WGSL Compute-Shader Software Rasterizer renders non-blank pixels.
+        let mut cs_params = params;
+        cs_params.use_compute_raster = true;
+        let mut enc_cs = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc_cs, &cs_params);
+        queue.submit(Some(enc_cs.finish()));
+        let (_, _, rgba_cs) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let cs_non_bg = rgba_cs
+            .chunks_exact(4)
+            .filter(|px| px[0] > 55 || px[1] > 55 || px[2] > 60)
+            .count();
+        assert!(
+            cs_non_bg > 1_000,
+            "expected >1000 compute-rasterized pixels, got {}",
+            cs_non_bg
         );
     }
 

@@ -520,6 +520,7 @@ struct PccApp {
     point_size: f32,
     auto_point_size: bool,
     edl_enabled: bool,
+    compute_raster: bool,
     fast_orbit_lod: bool,
     slice: SliceBox,
     show_slicer: bool,
@@ -635,6 +636,7 @@ impl PccApp {
             point_size: 2.6,
             auto_point_size: true,
             edl_enabled: true,
+            compute_raster: false,
             fast_orbit_lod: false,
             slice,
             show_slicer: false,
@@ -2358,6 +2360,8 @@ impl eframe::App for PccApp {
                     .on_hover_text("Automatically scale point size with camera zoom distance");
                 ui.checkbox(&mut self.edl_enabled, "EDL")
                     .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
+                ui.checkbox(&mut self.compute_raster, "Compute")
+                    .on_hover_text("Pure-WGSL compute-shader software rasterizer (1 px atomic depth+color)");
                 ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit")
                     .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
                 if let Some(cls) = self.highlight_class {
@@ -2820,6 +2824,7 @@ impl eframe::App for PccApp {
                     highlight_class: self.highlight_class,
                     interactive_lod,
                     edl_strength: if self.edl_enabled { 0.6 } else { 0.0 },
+                    use_compute_raster: self.compute_raster,
                     z_min: self.cloud.bounds.min_local[2],
                     z_max: self.cloud.bounds.max_local[2],
                     slice: self.slice,
@@ -2932,6 +2937,7 @@ mod tests {
             point_size: 2.6,
             auto_point_size: true,
             edl_enabled: true,
+            compute_raster: false,
             fast_orbit_lod: false,
             slice: SliceBox::default(),
             show_slicer: false,
