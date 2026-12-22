@@ -1,6 +1,8 @@
 use eframe::egui;
 use pcc_core::{
-    CloudPointGpu, DxfDocument, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
+    run_copilot_query, CameraViewArg, CloudPointGpu, ColorModeArg, CopilotConfig, CopilotContext,
+    CopilotPlan, DxfDocument, PccAction, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
+    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
@@ -336,6 +338,14 @@ struct PccApp {
     qa_queue: QaQueue,
     show_palette: bool,
     palette_query: String,
+    show_copilot: bool,
+    copilot_prompt: String,
+    copilot_reply: String,
+    copilot_config: CopilotConfig,
+    copilot_rx: Option<Receiver<pcc_core::Result<CopilotPlan>>>,
+    /// Staged LLM-proposed QA decisions awaiting explicit human click confirmation
+    /// (prevents untrusted LAS/CRS prompt-injection from silently signing off QA receipts).
+    pending_copilot_qa: Vec<(String, QaStatus)>,
     show_guide: bool,
     guide_step: GuideStep,
     exported_once: bool,
@@ -427,6 +437,12 @@ impl PccApp {
             qa_queue,
             show_palette: false,
             palette_query: String::new(),
+            show_copilot: false,
+            copilot_prompt: String::new(),
+            copilot_reply: String::new(),
+            copilot_config: CopilotConfig::from_env(),
+            copilot_rx: None,
+            pending_copilot_qa: Vec::new(),
             show_guide: !has_initial,
             guide_step: GuideStep::Inspect,
             exported_once: false,
@@ -524,6 +540,7 @@ impl PccApp {
                 };
                 self.pending_gpu_upload = Some(Arc::clone(&c.points));
                 self.qa_queue = QaQueue::default();
+                self.pending_copilot_qa.clear();
                 self.exported_once = false;
                 self.status_msg = format!(
                     "Loaded {} ({} pts in {} ms)",
@@ -619,6 +636,172 @@ impl PccApp {
                 sample_profile_points(&cloud, &slice, center_x, depth, sync_3d, max_samples);
             let _ = tx.send((key_worker, sample));
         });
+    }
+
+    fn submit_copilot_prompt(&mut self) {
+        let prompt = self.copilot_prompt.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        if self.copilot_rx.is_some() {
+            self.status_msg = "Copilot is busy — wait for current response".into();
+            return;
+        }
+        let active_lens = match self.color_mode {
+            ColorMode::Rgb => "rgb",
+            ColorMode::Intensity => "intensity",
+            ColorMode::Elevation => "elevation",
+            ColorMode::AsprsClass => "asprs",
+        };
+        let ctx = CopilotContext {
+            cloud_name: self.cloud.name.clone(),
+            point_count: self.cloud.points.len(),
+            crs: self.cloud.crs.clone(),
+            origin_world: self.cloud.origin_world.to_array(),
+            active_lens: active_lens.to_string(),
+            profile_station_x: self.profile_center_x,
+            profile_depth: self.profile_depth,
+            qa_flags: self.qa_queue.flags.clone(),
+        };
+        let cfg = self.copilot_config.clone();
+        let (tx, rx) = mpsc::channel();
+        self.copilot_rx = Some(rx);
+        self.copilot_reply = "Thinking…".into();
+        self.status_msg = format!("Copilot ({}): running…", cfg.model);
+        std::thread::spawn(move || {
+            let _ = tx.send(run_copilot_query(&cfg, &prompt, &ctx));
+        });
+    }
+
+    fn apply_copilot_plan(&mut self, plan: CopilotPlan) {
+        // Clear any prior staged confirmation before evaluating the new plan.
+        self.pending_copilot_qa.clear();
+
+        // Phase 1: Validate ALL QA flag references & ordering BEFORE mutating any state.
+        let mut last_focused_id: Option<String> = None;
+        for action in &plan.actions {
+            match action {
+                PccAction::FocusQaFlag { id } => {
+                    let exists = self
+                        .qa_queue
+                        .flags
+                        .iter()
+                        .any(|f| f.id.eq_ignore_ascii_case(id));
+                    if !exists {
+                        let msg = format!("Copilot aborted: QA flag '{}' not found", id);
+                        self.copilot_reply = msg.clone();
+                        self.status_msg = msg;
+                        return;
+                    }
+                    last_focused_id = Some(id.clone());
+                }
+                PccAction::AcceptQa | PccAction::RejectQa if last_focused_id.is_none() => {
+                    let msg =
+                        "Copilot aborted: QA decision requires an explicit FocusQaFlag first"
+                            .to_string();
+                    self.copilot_reply = msg.clone();
+                    self.status_msg = msg;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Phase 2: Execute validated safe actions; stage QA sign-offs for explicit human click.
+        let mut lines_dirty = false;
+        let mut focused_id: Option<String> = None;
+        for action in plan.actions {
+            match action {
+                PccAction::SetColorMode { mode } => {
+                    self.color_mode = match mode {
+                        ColorModeArg::Rgb => ColorMode::Rgb,
+                        ColorModeArg::Intensity => ColorMode::Intensity,
+                        ColorModeArg::Elevation => ColorMode::Elevation,
+                        ColorModeArg::Asprs => ColorMode::AsprsClass,
+                    };
+                }
+                PccAction::SetCameraView { view } => match view {
+                    CameraViewArg::Top => self.camera.set_top_view(),
+                    CameraViewArg::Iso => self.camera.set_iso_view(),
+                    CameraViewArg::Front => self.camera.set_front_view(),
+                    CameraViewArg::Fit => self
+                        .camera
+                        .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local),
+                },
+                PccAction::FocusQaFlag { id } => {
+                    if let Some(idx) = self
+                        .qa_queue
+                        .flags
+                        .iter()
+                        .position(|f| f.id.eq_ignore_ascii_case(&id))
+                    {
+                        self.show_qa = true;
+                        self.qa_queue.active_index = idx;
+                        focused_id = Some(self.qa_queue.flags[idx].id.clone());
+                        self.focus_active_qa();
+                    }
+                }
+                PccAction::AcceptQa => {
+                    if let Some(id) = focused_id.clone() {
+                        self.pending_copilot_qa.push((id, QaStatus::Accepted));
+                    }
+                }
+                PccAction::RejectQa => {
+                    if let Some(id) = focused_id.clone() {
+                        self.pending_copilot_qa.push((id, QaStatus::Rejected));
+                    }
+                }
+                PccAction::SetProfile {
+                    depth,
+                    sync_3d,
+                    visible,
+                } => {
+                    if let Some(v) = visible {
+                        self.show_profile = v;
+                    }
+                    if let Some(d) = depth {
+                        self.profile_depth = d.clamp(PROFILE_DEPTH_MIN, PROFILE_DEPTH_MAX);
+                    }
+                    if let Some(s) = sync_3d {
+                        self.profile_sync_3d = s;
+                    }
+                    self.sync_slice_to_profile();
+                    lines_dirty = true;
+                }
+                PccAction::StepProfile { delta } => {
+                    self.step_profile(delta);
+                }
+                PccAction::ExportDxf => {
+                    self.export_dxf_dialog();
+                }
+            }
+        }
+        if lines_dirty {
+            self.refresh_lines();
+        }
+        self.copilot_reply = plan.reply.clone();
+        self.status_msg = format!("Copilot: {}", plan.reply);
+    }
+
+    fn poll_background_copilot(&mut self) {
+        let state = self.copilot_rx.as_ref().map(|rx| rx.try_recv());
+        match state {
+            Some(Ok(Ok(plan))) => {
+                self.copilot_rx = None;
+                self.apply_copilot_plan(plan);
+            }
+            Some(Ok(Err(err))) => {
+                self.copilot_rx = None;
+                self.copilot_reply = format!("Error: {}", err);
+                self.status_msg = format!("Copilot error: {}", err);
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.copilot_rx = None;
+                self.copilot_reply = "Copilot worker terminated unexpectedly".into();
+                self.status_msg = self.copilot_reply.clone();
+            }
+            _ => {}
+        }
     }
 
     fn poll_background_profile(&mut self) {
@@ -1462,8 +1645,11 @@ impl PccApp {
                     }
                     if ctrl
                         .add(
-                            egui::Slider::new(&mut self.profile_depth, 0.2..=20.0)
-                                .text("Depth"),
+                            egui::Slider::new(
+                                &mut self.profile_depth,
+                                PROFILE_DEPTH_MIN..=PROFILE_DEPTH_MAX,
+                            )
+                            .text("Depth"),
                         )
                         .changed()
                     {
@@ -1507,6 +1693,7 @@ impl eframe::App for PccApp {
         self.poll_background_load();
         self.poll_background_export();
         self.poll_background_profile();
+        self.poll_background_copilot();
 
         // Drag-and-drop .las/.laz directly onto the window
         let (dropped, hovering_files) =
@@ -1546,8 +1733,9 @@ impl eframe::App for PccApp {
         // Global shortcuts — strictly guarded on `!ctx.wants_keyboard_input()` AND
         // `modifiers.is_none()` so typing or Cmd/Ctrl+A/R can NEVER silently record QA decisions.
         let wants_kb = ctx.wants_keyboard_input();
-        let (toggle_palette, pressed_keys, modifiers) = ctx.input(|i| {
+        let (toggle_palette, toggle_copilot, pressed_keys, modifiers) = ctx.input(|i| {
             let toggle = i.modifiers.command && i.key_pressed(egui::Key::K);
+            let copilot = i.modifiers.command && i.key_pressed(egui::Key::I);
             let keys: Vec<egui::Key> = [
                 egui::Key::Num1,
                 egui::Key::Num2,
@@ -1564,11 +1752,14 @@ impl eframe::App for PccApp {
             .into_iter()
             .filter(|&k| i.key_pressed(k))
             .collect();
-            (toggle, keys, i.modifiers)
+            (toggle, copilot, keys, i.modifiers)
         });
         if toggle_palette {
             self.show_palette = !self.show_palette;
             self.palette_query.clear();
+        }
+        if toggle_copilot {
+            self.show_copilot = !self.show_copilot;
         }
         if !self.show_palette && !wants_kb {
             for k in pressed_keys {
@@ -1592,6 +1783,8 @@ impl eframe::App for PccApp {
                     {
                         self.show_palette = !self.show_palette;
                     }
+                    ui.toggle_value(&mut self.show_copilot, "AI Copilot")
+                        .on_hover_text("Toggle local-first Foundation LLM Copilot (Cmd/Ctrl+I)");
                     ui.toggle_value(&mut self.show_guide, "?")
                         .on_hover_text("Toggle Quick Guide");
                     ui.toggle_value(&mut self.show_qa, "Right")
@@ -1629,6 +1822,76 @@ impl eframe::App for PccApp {
                 ui.separator();
                 ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Point px"));
             });
+            if self.show_copilot {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    let mode_badge = self.copilot_config.badge_label();
+                    ui.label(
+                        egui::RichText::new(mode_badge)
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(110, 220, 165)),
+                    );
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.copilot_prompt)
+                            .desired_width(420.0)
+                            .hint_text("Ask Copilot: \"show ASPRS and fly to QA-002\", \"top view\", \"what CRS is this?\""),
+                    );
+                    let run_clicked = ui
+                        .add_enabled(self.copilot_rx.is_none(), egui::Button::new("Run"))
+                        .clicked();
+                    if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || run_clicked
+                    {
+                        self.submit_copilot_prompt();
+                    }
+                    if !self.copilot_reply.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(&self.copilot_reply)
+                                .small()
+                                .color(egui::Color32::from_rgb(200, 214, 232)),
+                        );
+                    }
+                    if !self.pending_copilot_qa.is_empty() {
+                        let summary = if self.pending_copilot_qa.len() == 1 {
+                            let (id, st) = &self.pending_copilot_qa[0];
+                            let verb = if *st == QaStatus::Accepted { "Accept" } else { "Reject" };
+                            format!("Confirm {} {}", verb, id)
+                        } else {
+                            format!("Confirm {} QA Decisions", self.pending_copilot_qa.len())
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(summary)
+                                    .fill(egui::Color32::from_rgb(38, 108, 66)),
+                            )
+                            .clicked()
+                        {
+                            let staged = std::mem::take(&mut self.pending_copilot_qa);
+                            let mut applied = 0usize;
+                            for (flag_id, status) in staged {
+                                if let Some(idx) = self
+                                    .qa_queue
+                                    .flags
+                                    .iter()
+                                    .position(|f| f.id.eq_ignore_ascii_case(&flag_id))
+                                {
+                                    self.qa_queue.active_index = idx;
+                                    self.qa_queue.set_active_status(status);
+                                    applied += 1;
+                                }
+                            }
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                            self.status_msg = format!("Confirmed {} QA decision(s)", applied);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_copilot_qa.clear();
+                        }
+                    }
+                });
+            }
             ui.add_space(2.0);
         });
 
@@ -1815,27 +2078,60 @@ impl eframe::App for PccApp {
                 });
         }
 
-        // Cmd/Ctrl+K Command Palette
+        // Cmd/Ctrl+K Unified Command Palette & AI Copilot
         if self.show_palette {
-            egui::Window::new("Command Palette (Cmd/Ctrl+K)")
+            egui::Window::new("Command Palette & AI Copilot (Cmd/Ctrl+K)")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 68.0])
                 .show(ctx, |ui| {
-                    let resp = ui.text_edit_singleline(&mut self.palette_query);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.palette_query)
+                            .desired_width(380.0)
+                            .hint_text("Type a command (e.g. slice, export dxf) or ask Copilot…"),
+                    );
                     resp.request_focus();
                     let matches = filtered_palette_commands(&self.palette_query);
                     let mut chosen: Option<String> = None;
-                    for cmd in matches {
-                        if ui.selectable_label(false, cmd).clicked() {
-                            chosen = Some(cmd.to_string());
+                    for cmd in &matches {
+                        if ui.selectable_label(false, *cmd).clicked() {
+                            chosen = Some((*cmd).to_string());
+                        }
+                    }
+                    let trimmed = self.palette_query.trim().to_string();
+                    if !trimmed.is_empty()
+                        && matches.is_empty()
+                        && ui
+                            .selectable_label(true, format!("Ask AI Copilot: \"{}\"", trimmed))
+                            .clicked()
+                    {
+                        if self.copilot_rx.is_some() {
+                            self.status_msg =
+                                "Copilot is busy — wait for current response".into();
+                        } else {
+                            self.copilot_prompt = trimmed.clone();
+                            self.show_copilot = true;
+                            self.submit_copilot_prompt();
+                            self.show_palette = false;
                         }
                     }
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.show_palette = false;
                     }
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        chosen = Some(resolve_palette_enter(&self.palette_query));
+                        if !matches.is_empty() {
+                            chosen = Some(resolve_palette_enter(&self.palette_query));
+                        } else if !trimmed.is_empty() {
+                            if self.copilot_rx.is_some() {
+                                self.status_msg =
+                                    "Copilot is busy — wait for current response".into();
+                            } else {
+                                self.copilot_prompt = trimmed;
+                                self.show_copilot = true;
+                                self.submit_copilot_prompt();
+                                self.show_palette = false;
+                            }
+                        }
                     }
                     if let Some(cmd) = chosen {
                         self.execute_command(&cmd);
@@ -1974,6 +2270,7 @@ impl eframe::App for PccApp {
             || self.pick_file_rx.is_some()
             || self.save_file_rx.is_some()
             || self.profile_inflight.is_some()
+            || self.copilot_rx.is_some()
             || self.screenshot_out.is_some();
         if has_bg_work {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -2037,6 +2334,18 @@ mod tests {
             qa_queue: QaQueue::demo_corridor_flags(),
             show_palette: false,
             palette_query: String::new(),
+            show_copilot: false,
+            copilot_prompt: String::new(),
+            copilot_reply: String::new(),
+            copilot_config: CopilotConfig {
+                backend: pcc_core::CopilotBackend::OpenAiCompat,
+                endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                model: "llama3.2".into(),
+                api_key: None,
+                timeout_secs: 5,
+            },
+            copilot_rx: None,
+            pending_copilot_qa: Vec::new(),
             show_guide: false,
             guide_step: GuideStep::Inspect,
             exported_once: false,
@@ -2355,5 +2664,99 @@ mod tests {
         assert!(start <= -137);
         assert_eq!(start.rem_euclid(3), 0);
         assert_eq!(format_world_z_label(650.0, 5, "m"), "655 m");
+    }
+
+    #[test]
+    fn apply_copilot_plan_executes_validated_actions_deterministically() {
+        let mut app = test_app(false);
+        let plan = CopilotPlan {
+            reply: "Switched to ASPRS and focused QA-002.".into(),
+            actions: vec![
+                PccAction::SetColorMode {
+                    mode: ColorModeArg::Asprs,
+                },
+                PccAction::FocusQaFlag {
+                    id: "QA-002".into(),
+                },
+                PccAction::StepProfile { delta: 5.0 },
+            ],
+        };
+        app.apply_copilot_plan(plan);
+        assert_eq!(app.color_mode, ColorMode::AsprsClass);
+        assert_eq!(app.qa_queue.active_index, 1); // QA-002
+        assert!(app.profile_visited);
+        assert!(app.status_msg.contains("Switched to ASPRS"));
+    }
+
+    #[test]
+    fn apply_plan_aborts_accept_when_focus_id_missing() {
+        let mut app = test_app(false);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        let plan = CopilotPlan {
+            reply: "Accepting QA-999.".into(),
+            actions: vec![
+                PccAction::FocusQaFlag {
+                    id: "QA-999".into(),
+                },
+                PccAction::AcceptQa,
+            ],
+        };
+        app.apply_copilot_plan(plan);
+        // Must abort before AcceptQa so QA-001 is NOT silently accepted.
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        assert!(app.status_msg.contains("not found"));
+    }
+
+    #[test]
+    fn apply_plan_with_accept_before_missing_focus_changes_nothing() {
+        let mut app = test_app(false);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        let plan = CopilotPlan {
+            reply: "Bad order.".into(),
+            actions: vec![
+                PccAction::AcceptQa,
+                PccAction::FocusQaFlag {
+                    id: "QA-999".into(),
+                },
+            ],
+        };
+        app.apply_copilot_plan(plan);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        assert!(app.pending_copilot_qa.is_empty());
+    }
+
+    #[test]
+    fn llm_qa_decision_stages_for_human_confirmation_and_large_step_clamps() {
+        let mut app = test_app(false);
+        let plan = CopilotPlan {
+            reply: "Staged QA-001 acceptance and QA-002 rejection.".into(),
+            actions: vec![
+                PccAction::FocusQaFlag {
+                    id: "QA-001".into(),
+                },
+                PccAction::AcceptQa,
+                PccAction::FocusQaFlag {
+                    id: "QA-002".into(),
+                },
+                PccAction::RejectQa,
+                PccAction::StepProfile { delta: 10_000.0 },
+            ],
+        };
+        app.apply_copilot_plan(plan);
+        // Must NOT auto-accept into qa_queue without human confirmation click!
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        assert_eq!(
+            app.pending_copilot_qa,
+            vec![
+                ("QA-001".into(), QaStatus::Accepted),
+                ("QA-002".into(), QaStatus::Rejected),
+            ]
+        );
+        // Large step clamps cleanly to cloud bounds.
+        assert_eq!(app.profile_center_x, app.cloud.bounds.max_local[0]);
+
+        // Loading a new cloud must clear staged QA confirmations.
+        app.apply_load_result(Ok(PointCloud::demo_corridor()), 5);
+        assert!(app.pending_copilot_qa.is_empty());
     }
 }

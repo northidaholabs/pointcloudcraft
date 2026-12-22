@@ -31,6 +31,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+ureq = { version = "3.0", default-features = false, features = ["json", "rustls"] }
 wgpu = "24.0"
 
 [profile.release]
