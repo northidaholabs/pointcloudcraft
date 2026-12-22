@@ -1,0 +1,913 @@
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec3, Mat4, Vec3};
+use pcc_core::{CloudPointGpu, DxfDocument};
+use std::ops::Range;
+use wgpu::util::DeviceExt;
+
+/// Partition a point cloud into VBO slices that strictly respect `max_buffer_bytes`
+/// (avoiding wgpu's 256 MiB default `max_buffer_size` validation panic on >11M-pt clouds).
+pub fn plan_vbo_chunks(total_points: usize, max_buffer_bytes: u64) -> Result<Vec<Range<usize>>, String> {
+    let stride = std::mem::size_of::<CloudPointGpu>() as u64;
+    let max_pts_per_chunk = (max_buffer_bytes / stride) as usize;
+    if max_pts_per_chunk == 0 {
+        return Err(format!(
+            "GPU max_buffer_size ({} B) is smaller than one vertex ({} B)",
+            max_buffer_bytes, stride
+        ));
+    }
+    // Cap each chunk at 128 MiB (~5.5M pts) for smooth multi-VBO allocation even on large limits.
+    let cap_pts = ((128 * 1024 * 1024) / stride) as usize;
+    let chunk_pts = max_pts_per_chunk.min(cap_pts).max(1);
+
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < total_points {
+        let end = (start + chunk_pts).min(total_points);
+        chunks.push(start..end);
+        start = end;
+    }
+    Ok(chunks)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Rgb = 0,
+    Intensity = 1,
+    Elevation = 2,
+    AsprsClass = 3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SliceBox {
+    pub enabled: bool,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Default for SliceBox {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min: [-50.0, -50.0, -10.0],
+            max: [50.0, 50.0, 50.0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderParams {
+    pub view_proj: Mat4,
+    pub viewport_size: [u32; 2],
+    pub point_size: f32,
+    pub color_mode: ColorMode,
+    pub z_min: f32,
+    pub z_max: f32,
+    pub slice: SliceBox,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct UniformsGpu {
+    view_proj: [[f32; 4]; 4],
+    viewport_size: [f32; 2],
+    point_size: f32,
+    color_mode: u32,
+    z_min: f32,
+    z_max: f32,
+    slice_enabled: u32,
+    _pad0: u32,
+    slice_min: [f32; 4],
+    slice_max: [f32; 4],
+}
+
+/// 3D line vertex for the ground reference grid, CAD vector overlay, and slice wireframe.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LineVertexGpu {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Build a Rerun-style subtle 3D ground reference grid at `z_plane` spanning `min_xy..max_xy`.
+pub fn build_ground_grid(min_local: [f32; 3], max_local: [f32; 3]) -> Vec<LineVertexGpu> {
+    let margin = 10.0f32;
+    let x0 = ((min_local[0] - margin) / 2.0).floor() * 2.0;
+    let x1 = ((max_local[0] + margin) / 2.0).ceil() * 2.0;
+    let y0 = ((min_local[1] - margin) / 2.0).floor() * 2.0;
+    let y1 = ((max_local[1] + margin) / 2.0).ceil() * 2.0;
+    let z = min_local[2] - 0.03;
+
+    let major_col = [0.16, 0.28, 0.24, 0.75];
+    let minor_col = [0.09, 0.14, 0.14, 0.45];
+
+    let mut out = Vec::new();
+    let nx = ((x1 - x0) / 2.0).clamp(1.0, 200.0) as i32;
+    let ny = ((y1 - y0) / 2.0).clamp(1.0, 200.0) as i32;
+    let step_x = (x1 - x0) / nx as f32;
+    let step_y = (y1 - y0) / ny as f32;
+
+    for i in 0..=nx {
+        let x = x0 + i as f32 * step_x;
+        let col = if i % 5 == 0 { major_col } else { minor_col };
+        out.push(LineVertexGpu { pos: [x, y0, z], color: col });
+        out.push(LineVertexGpu { pos: [x, y1, z], color: col });
+    }
+    for j in 0..=ny {
+        let y = y0 + j as f32 * step_y;
+        let col = if j % 5 == 0 { major_col } else { minor_col };
+        out.push(LineVertexGpu { pos: [x0, y, z], color: col });
+        out.push(LineVertexGpu { pos: [x1, y, z], color: col });
+    }
+    out
+}
+
+/// Emit a 3D line segment as either solid or dashed (0.8 unit dash, 0.5 unit gap).
+pub fn push_segment_lines(
+    out: &mut Vec<LineVertexGpu>,
+    a: [f32; 3],
+    b: [f32; 3],
+    color: [f32; 4],
+    dashed: bool,
+) {
+    if !dashed {
+        out.push(LineVertexGpu { pos: a, color });
+        out.push(LineVertexGpu { pos: b, color });
+        return;
+    }
+    let va = Vec3::from_array(a);
+    let vb = Vec3::from_array(b);
+    let diff = vb - va;
+    let total_len = diff.length();
+    if total_len < 1e-4 {
+        return;
+    }
+    let dir = diff / total_len;
+    let dash_len = 0.8f32;
+    let gap_len = 0.5f32;
+    let mut t = 0.0f32;
+    while t < total_len {
+        let end = (t + dash_len).min(total_len);
+        out.push(LineVertexGpu {
+            pos: (va + dir * t).to_array(),
+            color,
+        });
+        out.push(LineVertexGpu {
+            pos: (va + dir * end).to_array(),
+            color,
+        });
+        t += dash_len + gap_len;
+    }
+}
+
+/// Convert a `DxfDocument` in f64 world coordinates into local f32 `LineVertexGpu` segments.
+/// Layers prefixed with `SUGGEST_` are automatically rendered as dashed gap-fill lines.
+pub fn build_dxf_overlay_lines(doc: &DxfDocument, origin_world: DVec3) -> Vec<LineVertexGpu> {
+    let mut out = Vec::new();
+    for pl in &doc.polylines {
+        if pl.vertices.len() < 2 {
+            continue;
+        }
+        let dashed = pl.layer.starts_with("SUGGEST_");
+        let color = if dashed {
+            [0.96, 0.70, 0.16, 1.0]
+        } else if pl.layer == "MARKING" {
+            [0.98, 0.84, 0.24, 1.0]
+        } else if pl.layer == "POLE" {
+            [0.95, 0.52, 0.14, 1.0]
+        } else {
+            [0.22, 0.85, 0.96, 0.95]
+        };
+        let local_pts: Vec<[f32; 3]> = pl
+            .vertices
+            .iter()
+            .map(|v| {
+                [
+                    (v[0] - origin_world.x) as f32,
+                    (v[1] - origin_world.y) as f32,
+                    (v[2] - origin_world.z) as f32 + 0.03,
+                ]
+            })
+            .collect();
+        for seg in local_pts.windows(2) {
+            push_segment_lines(&mut out, seg[0], seg[1], color, dashed);
+        }
+        if pl.closed && local_pts.len() >= 3 {
+            push_segment_lines(
+                &mut out,
+                *local_pts.last().unwrap(),
+                local_pts[0],
+                color,
+                dashed,
+            );
+        }
+    }
+    out
+}
+
+/// Build the 12 wireframe edges of the Pix4Dsurvey-style cyan slice bounding box.
+pub fn build_slice_box_lines(slice: &SliceBox) -> Vec<LineVertexGpu> {
+    if !slice.enabled {
+        return Vec::new();
+    }
+    let [x0, y0, z0] = slice.min;
+    let [x1, y1, z1] = slice.max;
+    let c = [0.22, 0.78, 0.98, 0.92];
+    let corners = [
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let mut out = Vec::with_capacity(24);
+    for (a, b) in edges {
+        out.push(LineVertexGpu { pos: corners[a], color: c });
+        out.push(LineVertexGpu { pos: corners[b], color: c });
+    }
+    out
+}
+
+pub struct PointCloudRenderer {
+    point_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    blit_bind_group_layout: wgpu::BindGroupLayout,
+    blit_sampler: wgpu::Sampler,
+    vertex_buffers: Vec<(wgpu::Buffer, u32)>,
+    line_buffer: Option<wgpu::Buffer>,
+    line_vertex_count: u32,
+    offscreen_size: [u32; 2],
+    color_format: wgpu::TextureFormat,
+    offscreen_color_tex: Option<wgpu::Texture>,
+    offscreen_color_view: Option<wgpu::TextureView>,
+    offscreen_depth_view: Option<wgpu::TextureView>,
+    blit_bind_group: Option<wgpu::BindGroup>,
+}
+
+impl PointCloudRenderer {
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pcc_point_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_uniforms"),
+            size: std::mem::size_of::<UniformsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pcc_uniform_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pcc_uniform_bg"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let point_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_point_layout"),
+            bind_group_layouts: &[&uniform_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CloudPointGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Unorm8x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 20,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+            ],
+        };
+
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let point_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pcc_point_pipeline"),
+            layout: Some(&point_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_points"),
+                buffers: &[instance_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_points"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let line_vbo_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<LineVertexGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pcc_line_pipeline"),
+            layout: Some(&point_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_lines"),
+                buffers: &[line_vbo_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_lines"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let blit_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pcc_blit_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_blit_layout"),
+            bind_group_layouts: &[&blit_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pcc_blit_pipeline"),
+            layout: Some(&blit_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_blit"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_blit"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pcc_blit_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Self {
+            point_pipeline,
+            line_pipeline,
+            blit_pipeline,
+            uniform_buffer,
+            uniform_bind_group,
+            blit_bind_group_layout,
+            blit_sampler,
+            vertex_buffers: Vec::new(),
+            line_buffer: None,
+            line_vertex_count: 0,
+            offscreen_size: [0, 0],
+            color_format,
+            offscreen_color_tex: None,
+            offscreen_color_view: None,
+            offscreen_depth_view: None,
+            blit_bind_group: None,
+        }
+    }
+
+    /// Direct-to-VRAM chunked upload of packed `CloudPointGpu` vertices.
+    /// Automatically splits clouds larger than `device.limits().max_buffer_size` into
+    /// multiple VBOs so ordinary 15M–50M point survey tiles never panic.
+    pub fn upload_points(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
+        self.vertex_buffers.clear();
+        if points.is_empty() {
+            return;
+        }
+        let max_bytes = device.limits().max_buffer_size;
+        let Ok(chunks) = plan_vbo_chunks(points.len(), max_bytes) else {
+            return;
+        };
+        for (idx, range) in chunks.into_iter().enumerate() {
+            let slice = &points[range];
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("pcc_point_vbo_{}", idx)),
+                contents: bytemuck::cast_slice(slice),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            self.vertex_buffers.push((buf, slice.len() as u32));
+        }
+    }
+
+    /// Upload 3D overlay line segments (ground reference grid, CAD vectors, slice wireframe).
+    pub fn upload_lines(&mut self, device: &wgpu::Device, lines: &[LineVertexGpu]) {
+        if lines.is_empty() {
+            self.line_buffer = None;
+            self.line_vertex_count = 0;
+            return;
+        }
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pcc_line_vbo"),
+            contents: bytemuck::cast_slice(lines),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.line_buffer = Some(buf);
+        self.line_vertex_count = lines.len() as u32;
+    }
+
+    fn ensure_offscreen(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        let w = size[0].max(1);
+        let h = size[1].max(1);
+        if self.offscreen_size == [w, h] && self.offscreen_color_view.is_some() {
+            return;
+        }
+        self.offscreen_size = [w, h];
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pcc_offscreen_color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pcc_offscreen_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pcc_blit_bg"),
+            layout: &self.blit_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+            ],
+        });
+
+        self.offscreen_color_tex = Some(color_tex);
+        self.offscreen_color_view = Some(color_view);
+        self.offscreen_depth_view = Some(depth_view);
+        self.blit_bind_group = Some(blit_bg);
+    }
+
+    /// Encode the depth-buffered point-cloud render pass onto `encoder`.
+    pub fn render_offscreen(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &RenderParams,
+    ) {
+        self.ensure_offscreen(device, params.viewport_size);
+
+        let uniforms = UniformsGpu {
+            view_proj: params.view_proj.to_cols_array_2d(),
+            viewport_size: [
+                params.viewport_size[0].max(1) as f32,
+                params.viewport_size[1].max(1) as f32,
+            ],
+            point_size: params.point_size,
+            color_mode: params.color_mode as u32,
+            z_min: params.z_min,
+            z_max: params.z_max,
+            slice_enabled: if params.slice.enabled { 1 } else { 0 },
+            _pad0: 0,
+            slice_min: [params.slice.min[0], params.slice.min[1], params.slice.min[2], 0.0],
+            slice_max: [params.slice.max[0], params.slice.max[1], params.slice.max[2], 0.0],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        let (Some(color_view), Some(depth_view)) =
+            (&self.offscreen_color_view, &self.offscreen_depth_view)
+        else {
+            return;
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pcc_points_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.018,
+                        g: 0.022,
+                        b: 0.030,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+
+        if !self.vertex_buffers.is_empty() {
+            pass.set_pipeline(&self.point_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            for (vbo, count) in &self.vertex_buffers {
+                if *count > 0 {
+                    pass.set_vertex_buffer(0, vbo.slice(..));
+                    pass.draw(0..6, 0..*count);
+                }
+            }
+        }
+
+        if let Some(lbo) = &self.line_buffer {
+            if self.line_vertex_count > 0 {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                pass.set_vertex_buffer(0, lbo.slice(..));
+                pass.draw(0..self.line_vertex_count, 0..1);
+            }
+        }
+    }
+
+    /// Composite the offscreen point-cloud texture into the active egui render pass.
+    pub fn blit(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(bg) = &self.blit_bind_group {
+            render_pass.set_pipeline(&self.blit_pipeline);
+            render_pass.set_bind_group(0, bg, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Read back the rendered offscreen RGBA8 pixels (used for headless GPU visual tests
+    /// and screenshot export).
+    pub fn readback_offscreen_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let tex = self.offscreen_color_tex.as_ref()?;
+        let [w, h] = self.offscreen_size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pcc_readback_staging"),
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pcc_readback_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().ok()?.ok()?;
+
+        let mapped = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for row in 0..h {
+            let start = (row * bytes_per_row) as usize;
+            rgba.extend_from_slice(&mapped[start..start + (w * 4) as usize]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Some((w, h, rgba))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vbo_chunking_handles_25m_points_under_256mib_limit() {
+        let limit = 256 * 1024 * 1024u64;
+        let total = 25_000_000usize;
+        let chunks = plan_vbo_chunks(total, limit).unwrap();
+        assert!(chunks.len() >= 3);
+        let covered: usize = chunks.iter().map(|r| r.len()).sum();
+        assert_eq!(covered, total);
+        let stride = std::mem::size_of::<CloudPointGpu>() as u64;
+        for r in &chunks {
+            assert!((r.len() as u64) * stride <= limit);
+        }
+    }
+
+    #[test]
+    fn vbo_chunking_errors_gracefully_below_single_vertex() {
+        assert!(plan_vbo_chunks(100, 8).is_err());
+    }
+
+    #[test]
+    fn ground_grid_and_slice_wireframe_generate_valid_line_pairs() {
+        let grid = build_ground_grid([-40.0, -13.5, 0.0], [40.0, 13.5, 7.5]);
+        assert!(!grid.is_empty());
+        assert_eq!(grid.len() % 2, 0);
+
+        let slice = SliceBox {
+            enabled: true,
+            min: [-5.0, -10.0, 0.0],
+            max: [5.0, 10.0, 5.0],
+        };
+        let box_lines = build_slice_box_lines(&slice);
+        assert_eq!(box_lines.len(), 24); // 12 edges * 2 vertices
+    }
+
+    #[test]
+    fn dxf_overlay_converts_f64_world_to_local_f32_and_dashes_suggest_layers() {
+        let origin = DVec3::new(2_415_200.0, 1_842_600.0, 650.0);
+        let mut doc = DxfDocument::default();
+        // Use fractional offsets at large State Plane coordinates: f32 subtraction would lose
+        // ~0.25m of precision, whereas f64 subtraction preserves sub-millimeter accuracy.
+        doc.add_polyline(
+            "PAVEMENT_EDGE",
+            vec![
+                [origin.x + 0.123, origin.y - 0.456, origin.z + 0.789],
+                [origin.x + 5.123, origin.y - 0.456, origin.z + 0.789],
+            ],
+            false,
+        )
+        .unwrap();
+        doc.add_polyline(
+            "SUGGEST_MARKING",
+            vec![
+                [origin.x, origin.y, origin.z],
+                [origin.x + 5.0, origin.y, origin.z],
+            ],
+            false,
+        )
+        .unwrap();
+
+        let lines = build_dxf_overlay_lines(&doc, origin);
+        assert_eq!(lines.len() % 2, 0);
+        // First vertex shifted from State Plane f64 to local f32 (+0.03 Z overlay lift).
+        assert!((lines[0].pos[0] - 0.123).abs() < 1e-4);
+        assert!((lines[0].pos[1] - (-0.456)).abs() < 1e-4);
+        assert!((lines[0].pos[2] - (0.789 + 0.03)).abs() < 1e-4);
+        assert!((lines[1].pos[0] - 5.123).abs() < 1e-4);
+        // Remaining vertices are multiple dashed segments for the 5m SUGGEST_MARKING line.
+        assert!(lines.len() > 4);
+    }
+
+    fn block_on_simple<F: std::future::Future>(fut: F) -> F::Output {
+        use std::pin::pin;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = pin!(fut);
+        loop {
+            if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+                return val;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn headless_wgpu_renders_demo_corridor_and_3d_overlay_to_non_blank_pixels() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        })) else {
+            // Skip only if host has zero GPU and zero software Vulkan/llvmpipe adapter.
+            return;
+        };
+        let (device, queue) = block_on_simple(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("pcc_headless_test_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: Default::default(),
+            },
+            None,
+        ))
+        .unwrap();
+
+        let cloud = pcc_core::PointCloud::demo_corridor();
+        let mut cam = crate::OrbitCamera::default();
+        cam.fit_bounds(cloud.bounds.min_local, cloud.bounds.max_local);
+
+        let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        renderer.upload_points(&device, &cloud.points);
+        let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
+        let slice = SliceBox {
+            enabled: true,
+            min: [-10.0, -13.5, 0.0],
+            max: [10.0, 13.5, 7.5],
+        };
+        lines.extend(build_slice_box_lines(&slice));
+        renderer.upload_lines(&device, &lines);
+
+        let params = RenderParams {
+            view_proj: cam.view_proj(320.0 / 240.0),
+            viewport_size: [320, 240],
+            point_size: 2.5,
+            color_mode: ColorMode::AsprsClass,
+            z_min: cloud.bounds.min_local[2],
+            z_max: cloud.bounds.max_local[2],
+            slice,
+        };
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut encoder, &params);
+        queue.submit(Some(encoder.finish()));
+
+        let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        assert_eq!((w, h), (320, 240));
+        // Background clear color is dark slate (~37, 41, 48 in sRGB); verify >1,000 foreground pixels drew.
+        let non_bg = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 55 || px[1] > 55 || px[2] > 60)
+            .count();
+        assert!(
+            non_bg > 1_000,
+            "expected >1000 rendered point/grid pixels, got {}",
+            non_bg
+        );
+    }
+}

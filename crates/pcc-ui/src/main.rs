@@ -1,0 +1,2359 @@
+use eframe::egui;
+use pcc_core::{
+    CloudPointGpu, DxfDocument, PointCloud, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
+};
+use pcc_render::{
+    build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
+    ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, RenderParams, SliceBox,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::Instant;
+
+struct ViewportCallback {
+    params: RenderParams,
+    pending_upload: Option<Arc<Vec<CloudPointGpu>>>,
+    pending_lines: Option<Arc<[LineVertexGpu]>>,
+}
+
+impl egui_wgpu::CallbackTrait for ViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(renderer) = callback_resources.get_mut::<PointCloudRenderer>() {
+            if let Some(points) = &self.pending_upload {
+                renderer.upload_points(device, points);
+            }
+            if let Some(lines) = &self.pending_lines {
+                renderer.upload_lines(device, lines);
+            }
+            renderer.render_offscreen(device, queue, egui_encoder, &self.params);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(renderer) = callback_resources.get::<PointCloudRenderer>() {
+            renderer.blit(render_pass);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuideStep {
+    Inspect,
+    Profile,
+    ReviewQa,
+    Export,
+}
+
+/// Build 3D overlay line segments: ground reference grid + DXF baseline/accepted vectors
+/// + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
+fn build_scene_lines(cloud: &PointCloud, qa: &QaQueue, slice: &SliceBox) -> Arc<[LineVertexGpu]> {
+    let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
+
+    if let Ok(doc) = DxfDocument::from_cloud_and_qa(cloud, qa) {
+        lines.extend(build_dxf_overlay_lines(&doc, cloud.origin_world));
+    }
+
+    // Draw pending & rejected QA polylines directly over the cloud (accepted ones are in `doc`).
+    for flag in &qa.flags {
+        if flag.polyline_local.len() < 2 || flag.status == QaStatus::Accepted {
+            continue;
+        }
+        let dashed = flag.layer.starts_with("SUGGEST_");
+        let col = match flag.status {
+            QaStatus::Pending => [0.96, 0.70, 0.16, 1.0],
+            QaStatus::Rejected => [0.92, 0.34, 0.34, 0.55],
+            QaStatus::Accepted => unreachable!(),
+        };
+        for seg in flag.polyline_local.windows(2) {
+            push_segment_lines(
+                &mut lines,
+                [seg[0][0], seg[0][1], seg[0][2] + 0.04],
+                [seg[1][0], seg[1][1], seg[1][2] + 0.04],
+                col,
+                dashed,
+            );
+        }
+    }
+
+    lines.extend(build_slice_box_lines(slice));
+    Arc::from(lines)
+}
+
+/// Compute the first grid line coordinate `<= min_val` aligned to `step` (safe for negative extents).
+fn grid_start_aligned(min_val: f32, step: i32) -> i32 {
+    let s = step.max(1);
+    (min_val.floor() as i32).div_euclid(s) * s
+}
+
+/// Format a 2D profile elevation tick in true f64 world coordinates (`origin_z + local_z`).
+fn format_world_z_label(origin_z: f64, local_z: i32, units: &str) -> String {
+    format!("{:.0} {}", origin_z + local_z as f64, units)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ProfileCacheKey {
+    cloud_ptr: usize,
+    point_count: usize,
+    slice_enabled: bool,
+    slice_min: [u32; 3],
+    slice_max: [u32; 3],
+    center_x_bits: u32,
+    depth_bits: u32,
+    sync_3d: bool,
+}
+
+impl ProfileCacheKey {
+    fn from_state(
+        cloud: &PointCloud,
+        slice: &SliceBox,
+        center_x: f32,
+        depth: f32,
+        sync_3d: bool,
+    ) -> Self {
+        Self {
+            cloud_ptr: Arc::as_ptr(&cloud.points) as *const () as usize,
+            point_count: cloud.points.len(),
+            slice_enabled: slice.enabled,
+            slice_min: [
+                slice.min[0].to_bits(),
+                slice.min[1].to_bits(),
+                slice.min[2].to_bits(),
+            ],
+            slice_max: [
+                slice.max[0].to_bits(),
+                slice.max[1].to_bits(),
+                slice.max[2].to_bits(),
+            ],
+            center_x_bits: center_x.to_bits(),
+            depth_bits: depth.to_bits(),
+            sync_3d,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ProfilePoint {
+    cross: f32,
+    z: f32,
+    rgba: [u8; 4],
+}
+
+#[derive(Clone)]
+struct ProfileSample {
+    points: Vec<ProfilePoint>,
+    cross_min: f32,
+    cross_max: f32,
+}
+
+/// Filter points inside the active station/slice window FIRST, then uniformly decimate
+/// to `max_samples`, projecting `(cross_track, z)`.
+/// When `slice.enabled && sync_3d`, uses the slice box directly; otherwise slices at
+/// `center_x ± depth/2` (intersected with `slice` if enabled) so Station X / `[`/`]`
+/// always stay live. For axis selection, if a thin slab is cut along Y (`dy < dx * 0.5`),
+/// X is used as cross-track; otherwise Y is cross-track (preventing full-bounds 80×27
+/// boxes from flipping into a long-section).
+fn sample_profile_points(
+    cloud: &PointCloud,
+    slice: &SliceBox,
+    center_x: f32,
+    depth: f32,
+    sync_3d: bool,
+    max_samples: usize,
+) -> ProfileSample {
+    let half = (depth * 0.5).max(0.05);
+    let (x0, x1, y0, y1, z0, z1, use_x_as_cross_track) = if slice.enabled && sync_3d {
+        let dx = (slice.max[0] - slice.min[0]).abs();
+        let dy = (slice.max[1] - slice.min[1]).abs();
+        // Only treat X as cross-track when the user explicitly cut a thin slab in Y.
+        let thin_y_slab = dy < dx * 0.5 && dy <= 10.0;
+        (
+            slice.min[0],
+            slice.max[0],
+            slice.min[1],
+            slice.max[1],
+            slice.min[2],
+            slice.max[2],
+            thin_y_slab,
+        )
+    } else if slice.enabled {
+        // Left clip box is active independently: intersect station window with clip box.
+        (
+            (center_x - half).max(slice.min[0]),
+            (center_x + half).min(slice.max[0]),
+            slice.min[1],
+            slice.max[1],
+            slice.min[2],
+            slice.max[2],
+            false,
+        )
+    } else {
+        (
+            center_x - half,
+            center_x + half,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            false,
+        )
+    };
+
+    let mut in_window: Vec<ProfilePoint> = Vec::new();
+    for p in cloud.points.iter() {
+        let [px, py, pz] = p.pos;
+        if px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz >= z0 && pz <= z1 {
+            let cross = if use_x_as_cross_track { px } else { py };
+            in_window.push(ProfilePoint {
+                cross,
+                z: pz,
+                rgba: p.rgba,
+            });
+        }
+    }
+
+    let cap = max_samples.max(1);
+    let points = if in_window.len() <= cap {
+        in_window
+    } else {
+        let mut out = Vec::with_capacity(cap);
+        let len = in_window.len();
+        for i in 0..cap {
+            let idx = (i * len) / cap;
+            out.push(in_window[idx].clone());
+        }
+        out
+    };
+
+    let (cross_min, cross_max) = if slice.enabled {
+        if use_x_as_cross_track {
+            (x0, x1)
+        } else {
+            (y0, y1)
+        }
+    } else {
+        (cloud.bounds.min_local[1], cloud.bounds.max_local[1])
+    };
+    ProfileSample {
+        points,
+        cross_min,
+        cross_max,
+    }
+}
+
+const PALETTE_COMMANDS: &[&str] = &[
+    "open",
+    "demo",
+    "color:rgb",
+    "color:intensity",
+    "color:elevation",
+    "color:asprs",
+    "profile",
+    "slice",
+    "qa",
+    "guide",
+    "view:top",
+    "view:iso",
+    "view:front",
+    "fit",
+    "export dxf",
+];
+
+/// Return filtered palette commands in the exact order shown in the UI and executed by Enter:
+/// prefix matches first, then substring matches.
+fn filtered_palette_commands(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    let mut out: Vec<&'static str> = PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|cmd| cmd.starts_with(&q))
+        .collect();
+    for &cmd in PALETTE_COMMANDS {
+        if !cmd.starts_with(&q) && cmd.contains(&q) {
+            out.push(cmd);
+        }
+    }
+    out
+}
+
+fn resolve_palette_enter(query: &str) -> String {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return String::new();
+    }
+    filtered_palette_commands(&q)
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or(q)
+}
+
+struct InFlightLoad {
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<pcc_core::Result<PointCloud>>,
+}
+
+struct InFlightProfile {
+    key: ProfileCacheKey,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<(ProfileCacheKey, ProfileSample)>,
+}
+
+struct PccApp {
+    cloud: PointCloud,
+    pending_gpu_upload: Option<Arc<Vec<CloudPointGpu>>>,
+    pending_lines_upload: Option<Arc<[LineVertexGpu]>>,
+    startup_load_pending: bool,
+    camera: OrbitCamera,
+    color_mode: ColorMode,
+    point_size: f32,
+    slice: SliceBox,
+    show_slicer: bool,
+    show_profile: bool,
+    profile_visited: bool,
+    profile_center_x: f32,
+    profile_depth: f32,
+    profile_step: f32,
+    profile_sync_3d: bool,
+    show_qa: bool,
+    qa_queue: QaQueue,
+    show_palette: bool,
+    palette_query: String,
+    show_guide: bool,
+    guide_step: GuideStep,
+    exported_once: bool,
+    status_msg: String,
+    profile_cache: Option<(ProfileCacheKey, ProfileSample)>,
+    profile_inflight: Option<InFlightProfile>,
+    profile_queued_key: Option<(ProfileCacheKey, usize)>,
+    profile_recomputes: usize,
+    screenshot_out: Option<PathBuf>,
+    screenshot_frames: u32,
+    screenshot_requested: bool,
+    pick_file_rx: Option<Receiver<Option<PathBuf>>>,
+    save_file_rx: Option<Receiver<Option<PathBuf>>>,
+    loading: Option<InFlightLoad>,
+    export_rx: Option<Receiver<Result<String, String>>>,
+    last_frame: Instant,
+    fps_ema: f32,
+}
+
+impl PccApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_path: Option<PathBuf>,
+        screenshot_out: Option<PathBuf>,
+    ) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(15, 18, 24);
+        visuals.window_fill = egui::Color32::from_rgb(20, 24, 33);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(38, 114, 214);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 33, 44);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 48, 64);
+        cc.egui_ctx.set_visuals(visuals);
+
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let renderer =
+                PointCloudRenderer::new(&render_state.device, render_state.target_format);
+            render_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(renderer);
+        }
+
+        let cloud = PointCloud::demo_corridor();
+        let mut camera = OrbitCamera::default();
+        camera.fit_bounds(cloud.bounds.min_local, cloud.bounds.max_local);
+
+        let profile_center_x = (cloud.bounds.min_local[0] + cloud.bounds.max_local[0]) * 0.5;
+        let profile_depth = 2.0f32;
+        let slice = SliceBox {
+            enabled: false,
+            min: cloud.bounds.min_local,
+            max: cloud.bounds.max_local,
+        };
+        let has_initial = initial_path.is_some();
+        let qa_queue = if has_initial {
+            QaQueue::default()
+        } else {
+            QaQueue::demo_corridor_flags()
+        };
+        let pending_gpu_upload = if has_initial {
+            None
+        } else {
+            Some(Arc::clone(&cloud.points))
+        };
+        let pending_lines_upload = if has_initial {
+            Some(Arc::from(Vec::new()))
+        } else {
+            Some(build_scene_lines(&cloud, &qa_queue, &slice))
+        };
+
+        let mut app = Self {
+            cloud,
+            pending_gpu_upload,
+            pending_lines_upload,
+            startup_load_pending: has_initial,
+            camera,
+            color_mode: ColorMode::Rgb,
+            point_size: 2.6,
+            slice,
+            show_slicer: false,
+            show_profile: true,
+            profile_visited: false,
+            profile_center_x,
+            profile_depth,
+            profile_step: 5.0,
+            profile_sync_3d: false,
+            show_qa: true,
+            qa_queue,
+            show_palette: false,
+            palette_query: String::new(),
+            show_guide: !has_initial,
+            guide_step: GuideStep::Inspect,
+            exported_once: false,
+            status_msg: "Ready · Drop any .las/.laz onto the viewport · Keys 1-4 Lenses · [ / ] Step Profile".into(),
+            profile_cache: None,
+            profile_inflight: None,
+            profile_queued_key: None,
+            profile_recomputes: 0,
+            screenshot_out,
+            screenshot_frames: 0,
+            screenshot_requested: false,
+            pick_file_rx: None,
+            save_file_rx: None,
+            loading: None,
+            export_rx: None,
+            last_frame: Instant::now(),
+            fps_ema: 60.0,
+        };
+        if let Some(path) = initial_path {
+            app.load_cloud_path(path);
+        }
+        app
+    }
+
+    fn refresh_lines(&mut self) {
+        self.pending_lines_upload =
+            Some(build_scene_lines(&self.cloud, &self.qa_queue, &self.slice));
+    }
+
+    fn sync_slice_to_profile(&mut self) {
+        if self.profile_sync_3d {
+            let half = self.profile_depth * 0.5;
+            self.slice.enabled = true;
+            self.slice.min = [
+                self.profile_center_x - half,
+                self.cloud.bounds.min_local[1],
+                self.cloud.bounds.min_local[2],
+            ];
+            self.slice.max = [
+                self.profile_center_x + half,
+                self.cloud.bounds.max_local[1],
+                self.cloud.bounds.max_local[2],
+            ];
+            self.refresh_lines();
+        }
+    }
+
+    fn step_profile(&mut self, delta: f32) {
+        let min_x = self.cloud.bounds.min_local[0];
+        let max_x = self.cloud.bounds.max_local[0];
+        self.profile_center_x = (self.profile_center_x + delta).clamp(min_x, max_x);
+        self.profile_visited = true;
+        self.sync_slice_to_profile();
+    }
+
+    fn load_cloud_path(&mut self, path: PathBuf) {
+        // Cancel any superseded in-flight decode so two clouds never decode in RAM at once.
+        if let Some(prev) = self.loading.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pointcloud.laz")
+            .to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.status_msg = format!("Loading {} on background worker…", label);
+        self.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel,
+            rx,
+        });
+        std::thread::spawn(move || {
+            let _ = tx.send(PointCloud::from_las_path_cancellable(&path, &cancel_worker));
+        });
+    }
+
+    fn apply_load_result(&mut self, result: pcc_core::Result<PointCloud>, elapsed_ms: u128) {
+        let was_startup = self.startup_load_pending;
+        self.startup_load_pending = false;
+
+        match result {
+            Ok(c) => {
+                self.camera
+                    .fit_bounds(c.bounds.min_local, c.bounds.max_local);
+                self.profile_center_x = (c.bounds.min_local[0] + c.bounds.max_local[0]) * 0.5;
+                self.profile_sync_3d = false;
+                self.show_slicer = false;
+                self.slice = SliceBox {
+                    enabled: false,
+                    min: c.bounds.min_local,
+                    max: c.bounds.max_local,
+                };
+                self.pending_gpu_upload = Some(Arc::clone(&c.points));
+                self.qa_queue = QaQueue::default();
+                self.exported_once = false;
+                self.status_msg = format!(
+                    "Loaded {} ({} pts in {} ms)",
+                    c.name,
+                    c.points.len(),
+                    elapsed_ms
+                );
+                self.cloud = c;
+                self.refresh_lines();
+            }
+            Err(err) => {
+                // Only restore demo GPU upload & QA flags when the initial CLI startup load fails.
+                // A failed drag/drop or File->Open later must NEVER wipe existing QA progress.
+                if was_startup && self.cloud.is_demo {
+                    self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+                    self.qa_queue = QaQueue::demo_corridor_flags();
+                    self.refresh_lines();
+                }
+                self.status_msg = format!("Load error: {}", err);
+            }
+        }
+    }
+
+    fn poll_background_load(&mut self) {
+        let state = self.loading.as_ref().map(|l| l.rx.try_recv());
+        match state {
+            Some(Ok(result)) => {
+                let load = self.loading.take().unwrap();
+                self.apply_load_result(result, load.started.elapsed().as_millis());
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                let load = self.loading.take().unwrap();
+                self.apply_load_result(
+                    Err(pcc_core::PccError::InvalidData(
+                        "Background load worker terminated unexpectedly".into(),
+                    )),
+                    load.started.elapsed().as_millis(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_background_export(&mut self) {
+        let state = self.export_rx.as_ref().map(|rx| rx.try_recv());
+        match state {
+            Some(Ok(res)) => {
+                self.export_rx = None;
+                match res {
+                    Ok(msg) => {
+                        self.exported_once = true;
+                        self.status_msg = msg;
+                    }
+                    Err(err) => {
+                        self.status_msg = err;
+                    }
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.export_rx = None;
+                self.status_msg = "Export worker terminated unexpectedly".into();
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_active_qa(&mut self) {
+        if let Some(f) = self.qa_queue.active() {
+            let pos = f.pos_local;
+            self.camera.focus_on(pos, 14.0);
+            self.profile_center_x = pos[0];
+            self.sync_slice_to_profile();
+        }
+    }
+
+    fn spawn_profile_worker(&mut self, key: ProfileCacheKey, max_samples: usize) {
+        self.profile_recomputes += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let cloud = self.cloud.clone();
+        let slice = self.slice;
+        let center_x = self.profile_center_x;
+        let depth = self.profile_depth;
+        let sync_3d = self.profile_sync_3d;
+        let (tx, rx) = mpsc::channel();
+        let key_worker = key.clone();
+        self.profile_inflight = Some(InFlightProfile { key, cancel, rx });
+        std::thread::spawn(move || {
+            if cancel_worker.load(Ordering::Relaxed) {
+                return;
+            }
+            let sample =
+                sample_profile_points(&cloud, &slice, center_x, depth, sync_3d, max_samples);
+            let _ = tx.send((key_worker, sample));
+        });
+    }
+
+    fn poll_background_profile(&mut self) {
+        let state = self.profile_inflight.as_ref().map(|p| p.rx.try_recv());
+        match state {
+            Some(Ok((key, sample))) => {
+                self.profile_inflight = None;
+                self.profile_cache = Some((key, sample));
+                if let Some((next_key, max_samples)) = self.profile_queued_key.take() {
+                    if self.profile_cache.as_ref().map(|(k, _)| k) != Some(&next_key) {
+                        self.spawn_profile_worker(next_key, max_samples);
+                    }
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                // Previous worker was cancelled and exited without sending; launch queued key now.
+                self.profile_inflight = None;
+                if let Some((next_key, max_samples)) = self.profile_queued_key.take() {
+                    if self.profile_cache.as_ref().map(|(k, _)| k) != Some(&next_key) {
+                        self.spawn_profile_worker(next_key, max_samples);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Return the latest cached `ProfileSample` immediately (never blocking the UI thread).
+    /// Allows at most ONE in-flight worker at a time; newer keys during rapid slider drags
+    /// cancel the stale worker and coalesce into a single queued request.
+    fn get_or_update_profile(&mut self, max_samples: usize) -> ProfileSample {
+        let key = ProfileCacheKey::from_state(
+            &self.cloud,
+            &self.slice,
+            self.profile_center_x,
+            self.profile_depth,
+            self.profile_sync_3d,
+        );
+        if let Some((cached_key, cached_sample)) = &self.profile_cache {
+            if *cached_key == key {
+                return cached_sample.clone();
+            }
+        }
+
+        match &self.profile_inflight {
+            Some(inflight) if inflight.key == key => {
+                // Already computing this exact key.
+            }
+            Some(inflight) => {
+                // Coalesce rapid drag updates: cancel stale worker and remember only the newest key.
+                inflight.cancel.store(true, Ordering::Relaxed);
+                self.profile_queued_key = Some((key, max_samples));
+            }
+            None => {
+                self.spawn_profile_worker(key, max_samples);
+            }
+        }
+
+        if let Some((_, prev)) = &self.profile_cache {
+            prev.clone()
+        } else {
+            ProfileSample {
+                points: Vec::new(),
+                cross_min: self.cloud.bounds.min_local[1],
+                cross_max: self.cloud.bounds.max_local[1],
+            }
+        }
+    }
+
+    /// Pure single-key shortcut handler (only fires when no modifier keys are held,
+    /// so reflexive Cmd/Ctrl+A or Cmd/Ctrl+R can NEVER silently record QA decisions).
+    fn handle_unmodified_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        if !modifiers.is_none() {
+            return;
+        }
+        let mut qa_changed = false;
+        match key {
+            egui::Key::Num1 => self.color_mode = ColorMode::Rgb,
+            egui::Key::Num2 => self.color_mode = ColorMode::Intensity,
+            egui::Key::Num3 => self.color_mode = ColorMode::Elevation,
+            egui::Key::Num4 => self.color_mode = ColorMode::AsprsClass,
+            egui::Key::OpenBracket => self.step_profile(-self.profile_step),
+            egui::Key::CloseBracket => self.step_profile(self.profile_step),
+            egui::Key::F => {
+                self.camera
+                    .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+            }
+            egui::Key::Q => self.show_qa = !self.show_qa,
+            egui::Key::A if self.show_qa => {
+                self.qa_queue.set_active_status(QaStatus::Accepted);
+                qa_changed = true;
+            }
+            egui::Key::R if self.show_qa => {
+                self.qa_queue.set_active_status(QaStatus::Rejected);
+                qa_changed = true;
+            }
+            egui::Key::Space if self.show_qa => {
+                self.qa_queue.next_flag();
+                self.focus_active_qa();
+            }
+            _ => {}
+        }
+        if qa_changed {
+            self.refresh_lines();
+            self.focus_active_qa();
+        }
+    }
+
+    fn open_file_dialog_async(&mut self) {
+        if self.pick_file_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pick_file_rx = Some(rx);
+        self.status_msg = "Opening file picker…".into();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("LiDAR Point Cloud", &["laz", "las"])
+                .pick_file();
+            let _ = tx.send(picked);
+        });
+    }
+
+    fn export_dxf_dialog(&mut self) {
+        if self.loading.is_some() {
+            self.status_msg = "Wait for point cloud load to finish before exporting".into();
+            return;
+        }
+        if self.export_rx.is_some() {
+            self.status_msg = "Wait for current DXF export to finish".into();
+            return;
+        }
+        if self.save_file_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.save_file_rx = Some(rx);
+        self.status_msg = "Choose export .dxf destination…".into();
+        std::thread::spawn(move || {
+            let out_path = rfd::FileDialog::new()
+                .set_file_name("pointcloudcraft_export.dxf")
+                .add_filter("AutoCAD 3D DXF", &["dxf"])
+                .save_file();
+            let _ = tx.send(out_path);
+        });
+    }
+
+    fn start_background_export(&mut self, out_path: PathBuf) {
+        let cloud = self.cloud.clone();
+        let qa = self.qa_queue.clone();
+        let (tx, rx) = mpsc::channel();
+        self.status_msg = format!("Exporting {} on background worker…", out_path.display());
+        self.export_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                let doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)
+                    .map_err(|e| format!("DXF build failed: {}", e))?;
+                doc.write_dxf(&out_path)
+                    .map_err(|e| format!("DXF export failed: {}", e))?;
+                let receipt_path = out_path.with_extension("receipt.json");
+                Receipt::build_and_write(&cloud, &out_path, &qa, &receipt_path).map_err(|e| {
+                    format!("Exported DXF, but failed to write receipt.json: {}", e)
+                })?;
+                Ok(format!(
+                    "Exported {} ({} polylines) + {}",
+                    out_path.display(),
+                    doc.polylines.len(),
+                    receipt_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ))
+            })();
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_file_dialogs(&mut self) {
+        match self.pick_file_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(opt_path)) => {
+                self.pick_file_rx = None;
+                if let Some(path) = opt_path {
+                    self.load_cloud_path(path);
+                } else {
+                    self.status_msg = "Open cancelled".into();
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.pick_file_rx = None;
+                self.status_msg = "File picker closed unexpectedly".into();
+            }
+            _ => {}
+        }
+        match self.save_file_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(opt_path)) => {
+                self.save_file_rx = None;
+                if let Some(path) = opt_path {
+                    self.start_background_export(path);
+                } else {
+                    self.status_msg = "Export cancelled".into();
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.save_file_rx = None;
+                self.status_msg = "Save dialog closed unexpectedly".into();
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_command(&mut self, cmd: &str) {
+        let c = cmd.trim().to_ascii_lowercase();
+        if c == "open" {
+            self.open_file_dialog_async();
+        } else if c == "demo" {
+            let demo = PointCloud::demo_corridor();
+            self.camera
+                .fit_bounds(demo.bounds.min_local, demo.bounds.max_local);
+            self.profile_center_x = 0.0;
+            self.profile_sync_3d = false;
+            self.slice = SliceBox {
+                enabled: self.show_slicer,
+                min: demo.bounds.min_local,
+                max: demo.bounds.max_local,
+            };
+            self.pending_gpu_upload = Some(Arc::clone(&demo.points));
+            self.qa_queue = QaQueue::demo_corridor_flags();
+            self.cloud = demo;
+            self.refresh_lines();
+            self.status_msg = "Loaded built-in demo road corridor".into();
+        } else if c == "color:rgb" {
+            self.color_mode = ColorMode::Rgb;
+        } else if c == "color:intensity" {
+            self.color_mode = ColorMode::Intensity;
+        } else if c == "color:elevation" {
+            self.color_mode = ColorMode::Elevation;
+        } else if c == "color:asprs" {
+            self.color_mode = ColorMode::AsprsClass;
+        } else if c == "slice" {
+            self.show_slicer = !self.show_slicer;
+            self.slice.enabled = self.show_slicer || self.profile_sync_3d;
+            self.refresh_lines();
+        } else if c == "profile" {
+            self.show_profile = !self.show_profile;
+        } else if c == "qa" {
+            self.show_qa = !self.show_qa;
+        } else if c == "guide" {
+            self.show_guide = !self.show_guide;
+        } else if c == "view:top" {
+            self.camera.set_top_view();
+        } else if c == "view:front" {
+            self.camera.set_front_view();
+        } else if c == "view:iso" {
+            self.camera.set_iso_view();
+        } else if c == "reset view" || c == "fit" {
+            self.camera
+                .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+        } else if c == "export dxf" {
+            self.export_dxf_dialog();
+        } else if !c.is_empty() {
+            self.status_msg = format!("Unknown command: '{}'", c);
+        }
+    }
+
+    fn draw_workflow_stepper(&mut self, ui: &mut egui::Ui) {
+        let (pending, accepted, rejected) = self.qa_queue.counts();
+        let qa_done = pending == 0 && (accepted + rejected) > 0;
+
+        let step_pill = |ui: &mut egui::Ui, num: &str, label: &str, active: bool, done: bool| {
+            let (bg, fg) = if done {
+                (
+                    egui::Color32::from_rgb(24, 68, 44),
+                    egui::Color32::from_rgb(130, 235, 170),
+                )
+            } else if active {
+                (
+                    egui::Color32::from_rgb(33, 86, 168),
+                    egui::Color32::from_rgb(235, 245, 255),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(26, 30, 40),
+                    egui::Color32::from_rgb(155, 165, 182),
+                )
+            };
+            let prefix = if done { "[OK]" } else { num };
+            let btn = egui::Button::new(
+                egui::RichText::new(format!("{} {}", prefix, label))
+                    .small()
+                    .color(fg),
+            )
+            .fill(bg)
+            .corner_radius(10.0);
+            ui.add(btn)
+        };
+
+        if step_pill(ui, "1", "Load", false, true)
+            .on_hover_text("Open a local .las/.laz file (or drag & drop onto the 3D viewport)")
+            .clicked()
+        {
+            self.execute_command("open");
+        }
+        ui.label(egui::RichText::new("›").weak());
+
+        if step_pill(
+            ui,
+            "2",
+            "Profile",
+            self.show_profile && self.guide_step == GuideStep::Profile,
+            self.profile_visited || self.profile_sync_3d,
+        )
+        .on_hover_text("Toggle the synced 2D cross-section profile pane (Pix4Dsurvey-style)")
+        .clicked()
+        {
+            self.show_profile = !self.show_profile;
+            self.profile_visited = true;
+            self.guide_step = GuideStep::Profile;
+        }
+        ui.label(egui::RichText::new("›").weak());
+
+        if step_pill(
+            ui,
+            "3",
+            &format!("QA ({}/{})", accepted + rejected, self.qa_queue.flags.len()),
+            self.show_qa && !qa_done,
+            qa_done,
+        )
+        .on_hover_text("Review flagged low-confidence features in 3D (A = Accept, R = Reject, Space = Next)")
+        .clicked()
+        {
+            self.show_qa = true;
+            self.guide_step = GuideStep::ReviewQa;
+            self.focus_active_qa();
+        }
+        ui.label(egui::RichText::new("›").weak());
+
+        if step_pill(
+            ui,
+            "4",
+            "Export 3D DXF",
+            qa_done && !self.exported_once,
+            self.exported_once,
+        )
+        .on_hover_text(format!(
+            "Export layered {} 3D DXF in f64 world coordinates + SHA-256 receipt.json",
+            DXF_FORMAT_LABEL
+        ))
+        .clicked()
+        {
+            self.guide_step = GuideStep::Export;
+            self.export_dxf_dialog();
+        }
+    }
+
+    fn draw_lens_legend(&self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        let show = matches!(self.color_mode, ColorMode::AsprsClass | ColorMode::Elevation);
+        if !show {
+            return;
+        }
+        let pos = egui::pos2(viewport_rect.right() - 16.0, viewport_rect.top() + 14.0);
+        egui::Area::new(egui::Id::new("pcc_lens_legend"))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 19, 27, 224))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 56, 72)))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        if self.color_mode == ColorMode::AsprsClass {
+                            ui.label(egui::RichText::new("ASPRS LENS").small().strong());
+                            let swatches = [
+                                ("Ground (2)", egui::Color32::from_rgb(173, 140, 97)),
+                                ("High Veg (5)", egui::Color32::from_rgb(36, 122, 56)),
+                                ("Building (6)", egui::Color32::from_rgb(224, 87, 71)),
+                                ("Road (11)", egui::Color32::from_rgb(92, 102, 122)),
+                                ("Pole (15)", egui::Color32::from_rgb(242, 133, 36)),
+                            ];
+                            for (name, col) in swatches {
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(10.0, 10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(r, 2.0, col);
+                                    ui.label(egui::RichText::new(name).small());
+                                });
+                            }
+                        } else {
+                            let z0 = self.cloud.origin_world.z + self.cloud.bounds.min_local[2] as f64;
+                            let z1 = self.cloud.origin_world.z + self.cloud.bounds.max_local[2] as f64;
+                            ui.label(egui::RichText::new("ELEVATION LENS").small().strong());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.1} – {:.1} {}",
+                                    z0, z1, self.cloud.crs.units
+                                ))
+                                .small(),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn draw_coach_card(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        if !self.show_guide {
+            return;
+        }
+        let pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+        egui::Area::new(egui::Id::new("pcc_guide_card"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 32, 238))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 128, 232)))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_max_width(300.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("QUICK GUIDE")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(100, 180, 255)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("x")
+                                        .on_hover_text("Hide guide (reopen with ?)")
+                                        .clicked()
+                                    {
+                                        self.show_guide = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        match self.guide_step {
+                            GuideStep::Inspect => {
+                                ui.strong("1. Terrain Lenses (Keys 1–4)");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Press 1–4 for RGB, Intensity, Elevation, or ASPRS. Right-click anywhere in 3D for the cursor Mini-Toolbar.",
+                                    )
+                                    .small()
+                                    .color(egui::Color32::from_rgb(195, 204, 218)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Try ASPRS Lens (4)").clicked() {
+                                        self.color_mode = ColorMode::AsprsClass;
+                                        self.guide_step = GuideStep::Profile;
+                                    }
+                                    if ui.button("Next >").clicked() {
+                                        self.guide_step = GuideStep::Profile;
+                                    }
+                                });
+                            }
+                            GuideStep::Profile => {
+                                ui.strong("2. Synced 2D Cross-Section");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Step down the corridor in the bottom Profile pane ([ / ]) to inspect curbs & road crown on a live meter grid.",
+                                    )
+                                    .small()
+                                    .color(egui::Color32::from_rgb(195, 204, 218)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Sync 3D Cyan Slice").clicked() {
+                                        self.show_profile = true;
+                                        self.profile_sync_3d = true;
+                                        self.sync_slice_to_profile();
+                                        self.guide_step = GuideStep::ReviewQa;
+                                    }
+                                    if ui.button("Next >").clicked() {
+                                        self.guide_step = GuideStep::ReviewQa;
+                                    }
+                                });
+                            }
+                            GuideStep::ReviewQa => {
+                                ui.strong("3. Click Any 3D QA Pin");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Amber pins mark low-confidence AI polylines directly on the cloud. Press A to Accept (promotes to solid layer) or R to Reject.",
+                                    )
+                                    .small()
+                                    .color(egui::Color32::from_rgb(195, 204, 218)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Fly to QA-001").clicked() {
+                                        self.show_qa = true;
+                                        self.qa_queue.active_index = 0;
+                                        self.focus_active_qa();
+                                        self.guide_step = GuideStep::Export;
+                                    }
+                                    if ui.button("Next >").clicked() {
+                                        self.guide_step = GuideStep::Export;
+                                    }
+                                });
+                            }
+                            GuideStep::Export => {
+                                ui.strong("4. Export Clean 3D DXF + Receipt");
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Export layered {} 3D DXF in full f64 survey coordinates alongside a cryptographic receipt.json for Civil 3D, BricsCAD, or TBC.",
+                                        DXF_FORMAT_LABEL
+                                    ))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(195, 204, 218)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Export 3D DXF").clicked() {
+                                        self.export_dxf_dialog();
+                                    }
+                                    if ui.button("Got it").clicked() {
+                                        self.show_guide = false;
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn draw_viewport_hud_pill(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        let center_bottom = egui::pos2(viewport_rect.center().x, viewport_rect.bottom() - 26.0);
+        egui::Area::new(egui::Id::new("pcc_viewport_pill"))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(center_bottom)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 28, 224))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 56, 72)))
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Top").clicked() {
+                                self.camera.set_top_view();
+                            }
+                            if ui.small_button("Iso").clicked() {
+                                self.camera.set_iso_view();
+                            }
+                            if ui.small_button("Front").clicked() {
+                                self.camera.set_front_view();
+                            }
+                            if ui.small_button("Fit (F)").clicked() {
+                                self.camera.fit_bounds(
+                                    self.cloud.bounds.min_local,
+                                    self.cloud.bounds.max_local,
+                                );
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(
+                                    "L-Drag Orbit · R-Click Menu · Scroll Zoom · 1–4 Lenses",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(148, 160, 178)),
+                            );
+                        });
+                    });
+            });
+    }
+
+    fn draw_3d_qa_pins(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        if !self.show_qa {
+            return;
+        }
+        let painter = ui.painter_at(rect);
+        let mut clicked_idx: Option<usize> = None;
+
+        for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
+            let Some([sx, sy]) =
+                self.camera
+                    .project_to_viewport(flag.pos_local, rect.width(), rect.height())
+            else {
+                continue;
+            };
+            let screen_pos = egui::pos2(rect.left() + sx, rect.top() + sy);
+            if !rect.contains(screen_pos) {
+                continue;
+            }
+
+            let is_active = idx == self.qa_queue.active_index;
+            let color = match flag.status {
+                QaStatus::Pending => egui::Color32::from_rgb(245, 175, 42),
+                QaStatus::Accepted => egui::Color32::from_rgb(66, 210, 125),
+                QaStatus::Rejected => egui::Color32::from_rgb(235, 86, 86),
+            };
+
+            if is_active {
+                painter.circle_stroke(
+                    screen_pos,
+                    12.0,
+                    egui::Stroke::new(
+                        2.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                    ),
+                );
+            }
+            painter.circle_filled(screen_pos, if is_active { 6.5 } else { 5.0 }, color);
+            painter.circle_stroke(
+                screen_pos,
+                if is_active { 6.5 } else { 5.0 },
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(12, 15, 20)),
+            );
+
+            let label = format!("{} · {}", flag.id, flag.layer);
+            let galley = painter.layout_no_wrap(
+                label,
+                egui::FontId::proportional(11.5),
+                egui::Color32::from_rgb(240, 245, 252),
+            );
+            let tag_pos = egui::pos2(screen_pos.x + 11.0, screen_pos.y - galley.size().y * 0.5);
+            let tag_rect = egui::Rect::from_min_size(
+                tag_pos - egui::vec2(5.0, 2.0),
+                galley.size() + egui::vec2(10.0, 4.0),
+            );
+            painter.rect_filled(
+                tag_rect,
+                5.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    14,
+                    18,
+                    26,
+                    if is_active { 235 } else { 190 },
+                ),
+            );
+            painter.rect_stroke(
+                tag_rect,
+                5.0,
+                egui::Stroke::new(1.0_f32, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(tag_pos, galley, egui::Color32::WHITE);
+
+            let hit_rect = tag_rect.union(egui::Rect::from_center_size(
+                screen_pos,
+                egui::vec2(24.0, 24.0),
+            ));
+            let resp = ui.interact(
+                hit_rect,
+                egui::Id::new(("qa_pin", idx)),
+                egui::Sense::click(),
+            );
+            if resp.clicked() {
+                clicked_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = clicked_idx {
+            self.qa_queue.active_index = idx;
+            self.focus_active_qa();
+        }
+    }
+
+    fn draw_profile_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_profile {
+            return;
+        }
+        egui::TopBottomPanel::bottom("pcc_profile_panel")
+            .resizable(true)
+            .default_height(215.0)
+            .min_height(140.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("2D Cross-Section Profile");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Station X = {:.1} {} · Depth {:.1} {}",
+                            self.profile_center_x,
+                            self.cloud.crs.units,
+                            self.profile_depth,
+                            self.cloud.crs.units
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(100, 200, 245)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Major grid: 10 {} · Minor grid: 1 {}",
+                                self.cloud.crs.units, self.cloud.crs.units
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    });
+                });
+                ui.separator();
+
+                ui.columns(4, |cols| {
+                    // Left 3 columns (75%): crisp 2D profile canvas with Major/Minor grid
+                    let canvas_rect = egui::Rect::from_min_max(
+                        cols[0].min_rect().min,
+                        egui::pos2(
+                            cols[2].max_rect().right(),
+                            cols[0].available_rect_before_wrap().bottom(),
+                        ),
+                    );
+                    let painter = cols[0].painter_at(canvas_rect);
+                    painter.rect_filled(canvas_rect, 4.0, egui::Color32::from_rgb(11, 14, 20));
+
+                    let sample = self.get_or_update_profile(4_500);
+                    let c_min = sample.cross_min - 1.0;
+                    let c_max = (sample.cross_max + 1.0).max(c_min + 2.0);
+                    let z_min = if self.slice.enabled {
+                        self.slice.min[2] - 0.5
+                    } else {
+                        self.cloud.bounds.min_local[2] - 0.5
+                    };
+                    let z_max = if self.slice.enabled {
+                        (self.slice.max[2] + 0.5).max(z_min + 2.0)
+                    } else {
+                        (self.cloud.bounds.max_local[2] + 0.5).max(z_min + 2.0)
+                    };
+
+                    let to_screen = |c: f32, z: f32| -> egui::Pos2 {
+                        let tx = (c - c_min) / (c_max - c_min).max(0.1);
+                        let ty = 1.0 - (z - z_min) / (z_max - z_min).max(0.1);
+                        egui::pos2(
+                            canvas_rect.left() + tx * canvas_rect.width(),
+                            canvas_rect.top() + ty * canvas_rect.height(),
+                        )
+                    };
+
+                    // Draw Major (every 5th step, or 10 units at step=1) and Minor grid lines,
+                    // clamped to <= 200 lines per axis so huge bounds can never hang the UI.
+                    let c_span = (c_max - c_min).max(1.0);
+                    let c_step = (c_span / 150.0).ceil().max(1.0) as i32;
+                    let c_major = if c_step == 1 { 10 } else { c_step * 5 };
+                    let c_start = grid_start_aligned(c_min, c_step);
+                    let c_end = c_max.ceil() as i32;
+                    let mut ci = c_start;
+                    let mut drawn = 0;
+                    while ci <= c_end && drawn < 200 {
+                        let p0 = to_screen(ci as f32, z_min);
+                        let p1 = to_screen(ci as f32, z_max);
+                        let col = if ci.rem_euclid(c_major) == 0 {
+                            egui::Color32::from_rgb(42, 54, 72)
+                        } else {
+                            egui::Color32::from_rgb(20, 25, 34)
+                        };
+                        painter.line_segment([p0, p1], egui::Stroke::new(1.0_f32, col));
+                        if ci.rem_euclid(c_major) == 0
+                            && p0.x > canvas_rect.left() + 42.0
+                            && p0.x < canvas_rect.right() - 18.0
+                        {
+                            painter.text(
+                                egui::pos2(p0.x + 2.0, canvas_rect.bottom() - 12.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("{}", ci),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_rgb(120, 134, 155),
+                            );
+                        }
+                        ci = ci.saturating_add(c_step);
+                        drawn += 1;
+                    }
+                    let z_span = (z_max - z_min).max(1.0);
+                    let z_step = (z_span / 150.0).ceil().max(1.0) as i32;
+                    let z_major = if z_step == 1 { 5 } else { z_step * 5 };
+                    let z_start = grid_start_aligned(z_min, z_step);
+                    let z_end = z_max.ceil() as i32;
+                    let mut zi = z_start;
+                    drawn = 0;
+                    while zi <= z_end && drawn < 200 {
+                        let p0 = to_screen(c_min, zi as f32);
+                        let p1 = to_screen(c_max, zi as f32);
+                        let col = if zi.rem_euclid(z_major) == 0 {
+                            egui::Color32::from_rgb(42, 54, 72)
+                        } else {
+                            egui::Color32::from_rgb(20, 25, 34)
+                        };
+                        painter.line_segment([p0, p1], egui::Stroke::new(1.0_f32, col));
+                        if zi.rem_euclid(z_major) == 0
+                            && p0.y > canvas_rect.top() + 8.0
+                            && p0.y < canvas_rect.bottom() - 14.0
+                        {
+                            painter.text(
+                                egui::pos2(canvas_rect.left() + 4.0, p0.y - 6.0),
+                                egui::Align2::LEFT_TOP,
+                                format_world_z_label(
+                                    self.cloud.origin_world.z,
+                                    zi,
+                                    &self.cloud.crs.units,
+                                ),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_rgb(120, 134, 155),
+                            );
+                        }
+                        zi = zi.saturating_add(z_step);
+                        drawn += 1;
+                    }
+
+                    // Plot sampled cross-section points
+                    for pt in sample.points {
+                        let sp = to_screen(pt.cross, pt.z);
+                        if canvas_rect.contains(sp) {
+                            painter.circle_filled(
+                                sp,
+                                1.6,
+                                egui::Color32::from_rgb(pt.rgba[0], pt.rgba[1], pt.rgba[2]),
+                            );
+                        }
+                    }
+
+                    // Border frame
+                    painter.rect_stroke(
+                        canvas_rect,
+                        4.0,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 54, 72)),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Right column (25%): Pix4Dsurvey-style Profile Controls
+                    let ctrl = &mut cols[3];
+                    let min_x = self.cloud.bounds.min_local[0];
+                    let max_x = self.cloud.bounds.max_local[0];
+                    if ctrl
+                        .add(
+                            egui::Slider::new(&mut self.profile_center_x, min_x..=max_x)
+                                .text("Station X"),
+                        )
+                        .changed()
+                    {
+                        self.sync_slice_to_profile();
+                    }
+                    if ctrl
+                        .add(
+                            egui::Slider::new(&mut self.profile_depth, 0.2..=20.0)
+                                .text("Depth"),
+                        )
+                        .changed()
+                    {
+                        self.sync_slice_to_profile();
+                    }
+                    ctrl.add(
+                        egui::Slider::new(&mut self.profile_step, 0.5..=25.0).text("Step"),
+                    );
+                    if ctrl
+                        .checkbox(&mut self.profile_sync_3d, "Sync 3D Cyan Slice")
+                        .changed()
+                    {
+                        if self.profile_sync_3d {
+                            self.sync_slice_to_profile();
+                        } else {
+                            self.slice.enabled = self.show_slicer;
+                            self.refresh_lines();
+                        }
+                    }
+                    ctrl.add_space(4.0);
+                    ctrl.horizontal(|ui| {
+                        if ui.button("< Previous ([)").clicked() {
+                            self.step_profile(-self.profile_step);
+                        }
+                        if ui.button("Next (]) >").clicked() {
+                            self.step_profile(self.profile_step);
+                        }
+                    });
+                });
+            });
+    }
+}
+
+impl eframe::App for PccApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dt = self.last_frame.elapsed().as_secs_f32().max(1e-4);
+        self.last_frame = Instant::now();
+        self.fps_ema = self.fps_ema * 0.9 + (1.0 / dt) * 0.1;
+
+        self.poll_file_dialogs();
+        self.poll_background_load();
+        self.poll_background_export();
+        self.poll_background_profile();
+
+        // Drag-and-drop .las/.laz directly onto the window
+        let (dropped, hovering_files) =
+            ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
+        if let Some(file) = dropped.first() {
+            if let Some(path) = &file.path {
+                self.load_cloud_path(path.clone());
+            }
+        }
+
+        // Handle automated `--screenshot <out.png>` capture for visual UX critic loops.
+        if let Some(out_path) = self.screenshot_out.clone() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                    _ => None,
+                })
+            });
+            if let Some(img) = captured {
+                let w = img.size[0] as u32;
+                let h = img.size[1] as u32;
+                let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w, h, raw) {
+                    let _ = buf.save(&out_path);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.screenshot_frames += 1;
+            if !self.screenshot_requested && self.screenshot_frames >= 6 && self.profile_cache.is_some()
+            {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+        }
+
+        // Global shortcuts — strictly guarded on `!ctx.wants_keyboard_input()` AND
+        // `modifiers.is_none()` so typing or Cmd/Ctrl+A/R can NEVER silently record QA decisions.
+        let wants_kb = ctx.wants_keyboard_input();
+        let (toggle_palette, pressed_keys, modifiers) = ctx.input(|i| {
+            let toggle = i.modifiers.command && i.key_pressed(egui::Key::K);
+            let keys: Vec<egui::Key> = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::OpenBracket,
+                egui::Key::CloseBracket,
+                egui::Key::F,
+                egui::Key::Q,
+                egui::Key::A,
+                egui::Key::R,
+                egui::Key::Space,
+            ]
+            .into_iter()
+            .filter(|&k| i.key_pressed(k))
+            .collect();
+            (toggle, keys, i.modifiers)
+        });
+        if toggle_palette {
+            self.show_palette = !self.show_palette;
+            self.palette_query.clear();
+        }
+        if !self.show_palette && !wants_kb {
+            for k in pressed_keys {
+                self.handle_unmodified_key(k, modifiers);
+            }
+        }
+
+        // Modern Top HUD Bar: Brand + Workflow Stepper + Rerun-style Panel Toggles
+        egui::TopBottomPanel::top("pcc_top_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.strong("PointCloudCraft");
+                ui.separator();
+                self.draw_workflow_stepper(ui);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Cmd+K")
+                        .on_hover_text("Command Palette (Cmd/Ctrl+K)")
+                        .clicked()
+                    {
+                        self.show_palette = !self.show_palette;
+                    }
+                    ui.toggle_value(&mut self.show_guide, "?")
+                        .on_hover_text("Toggle Quick Guide");
+                    ui.toggle_value(&mut self.show_qa, "Right")
+                        .on_hover_text("Toggle QA Review Panel (Q)");
+                    ui.toggle_value(&mut self.show_profile, "Bottom")
+                        .on_hover_text("Toggle 2D Cross-Section Profile Pane");
+                    if ui
+                        .toggle_value(&mut self.show_slicer, "Left")
+                        .on_hover_text("Toggle 3D Clip-Box Slicer Panel")
+                        .changed()
+                    {
+                        self.slice.enabled = self.show_slicer || self.profile_sync_3d;
+                        self.refresh_lines();
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}",
+                            self.cloud.crs.label, self.cloud.crs.units
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(130, 200, 255)),
+                    )
+                    .on_hover_text("Detected CRS & Linear Units (f64 world space)");
+                });
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Lens:").small().weak());
+                ui.selectable_value(&mut self.color_mode, ColorMode::Rgb, "1 RGB");
+                ui.selectable_value(&mut self.color_mode, ColorMode::Intensity, "2 Intensity");
+                ui.selectable_value(&mut self.color_mode, ColorMode::Elevation, "3 Elevation");
+                ui.selectable_value(&mut self.color_mode, ColorMode::AsprsClass, "4 ASPRS");
+
+                ui.separator();
+                ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Point px"));
+            });
+            ui.add_space(2.0);
+        });
+
+        // Bottom Status Bar
+        egui::TopBottomPanel::bottom("pcc_status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&self.status_msg).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{:.0} FPS", self.fps_ema)).small());
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("{} pts", self.cloud.points.len())).small(),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "f64 Origin: ({:.1}, {:.1}, {:.1})",
+                            self.cloud.origin_world.x,
+                            self.cloud.origin_world.y,
+                            self.cloud.origin_world.z
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+            });
+        });
+
+        // Pix4Dsurvey-style Bottom Synced 2D Cross-Section Profile Pane
+        self.draw_profile_panel(ctx);
+
+        // Live GPU Cross-Section Slicer Panel
+        if self.show_slicer {
+            egui::SidePanel::left("pcc_slicer")
+                .default_width(245.0)
+                .show(ctx, |ui| {
+                    ui.heading("3D Clip-Box Slicer");
+                    let mut changed = false;
+                    changed |= ui.checkbox(&mut self.slice.enabled, "Enable Clip Box").changed();
+                    let min_b = self.cloud.bounds.min_local;
+                    let max_b = self.cloud.bounds.max_local;
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.slice.min[0], min_b[0]..=max_b[0]).text("X min"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.slice.max[0], min_b[0]..=max_b[0]).text("X max"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.slice.min[1], min_b[1]..=max_b[1]).text("Y min"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.slice.max[1], min_b[1]..=max_b[1]).text("Y max"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.slice.min[2], min_b[2]..=max_b[2]).text("Z min"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.slice.max[2], min_b[2]..=max_b[2]).text("Z max"))
+                        .changed();
+                    if ui.button("Reset Bounds").clicked() {
+                        self.slice.min = min_b;
+                        self.slice.max = max_b;
+                        changed = true;
+                    }
+                    if changed {
+                        self.refresh_lines();
+                    }
+                });
+        }
+
+        // Interactive Glass-Box QA Review Queue
+        if self.show_qa {
+            egui::SidePanel::right("pcc_qa_panel")
+                .default_width(285.0)
+                .show(ctx, |ui| {
+                    let (pending, accepted, rejected) = self.qa_queue.counts();
+                    let total = self.qa_queue.flags.len().max(1);
+                    let progress = (accepted + rejected) as f32 / total as f32;
+
+                    ui.heading("Glass-Box QA Queue");
+                    ui.add(egui::ProgressBar::new(progress).text(format!(
+                        "{}/{} reviewed · {} pending",
+                        accepted + rejected,
+                        self.qa_queue.flags.len(),
+                        pending
+                    )));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Click a 3D pin or press [A] Accept · [R] Reject · [Space] Next")
+                            .small()
+                            .weak(),
+                    );
+                    ui.separator();
+
+                    let mut clicked_idx = None;
+                    for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
+                        let selected = idx == self.qa_queue.active_index;
+                        let (badge, color) = match flag.status {
+                            QaStatus::Pending => ("PENDING", egui::Color32::from_rgb(245, 175, 42)),
+                            QaStatus::Accepted => ("ACCEPTED", egui::Color32::from_rgb(66, 210, 125)),
+                            QaStatus::Rejected => ("REJECTED", egui::Color32::from_rgb(235, 86, 86)),
+                        };
+                        let frame_bg = if selected {
+                            egui::Color32::from_rgb(30, 42, 62)
+                        } else {
+                            egui::Color32::from_rgb(20, 24, 33)
+                        };
+                        let resp = egui::Frame::NONE
+                            .fill(frame_bg)
+                            .stroke(egui::Stroke::new(
+                                if selected { 1.5_f32 } else { 1.0_f32 },
+                                if selected {
+                                    color
+                                } else {
+                                    egui::Color32::from_rgb(38, 44, 58)
+                                },
+                            ))
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(badge).small().strong().color(color),
+                                    );
+                                    ui.strong(&flag.layer);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0}%",
+                                                    flag.confidence * 100.0
+                                                ))
+                                                .small()
+                                                .weak(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(&flag.reason)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(190, 200, 214)),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() {
+                            clicked_idx = Some(idx);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(idx) = clicked_idx {
+                        self.qa_queue.active_index = idx;
+                        self.focus_active_qa();
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("+ Accept (A)")
+                                    .fill(egui::Color32::from_rgb(28, 92, 58)),
+                            )
+                            .clicked()
+                        {
+                            self.qa_queue.set_active_status(QaStatus::Accepted);
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("x Reject (R)")
+                                    .fill(egui::Color32::from_rgb(112, 38, 42)),
+                            )
+                            .clicked()
+                        {
+                            self.qa_queue.set_active_status(QaStatus::Rejected);
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                        }
+                    });
+                });
+        }
+
+        // Cmd/Ctrl+K Command Palette
+        if self.show_palette {
+            egui::Window::new("Command Palette (Cmd/Ctrl+K)")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 68.0])
+                .show(ctx, |ui| {
+                    let resp = ui.text_edit_singleline(&mut self.palette_query);
+                    resp.request_focus();
+                    let matches = filtered_palette_commands(&self.palette_query);
+                    let mut chosen: Option<String> = None;
+                    for cmd in matches {
+                        if ui.selectable_label(false, cmd).clicked() {
+                            chosen = Some(cmd.to_string());
+                        }
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.show_palette = false;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        chosen = Some(resolve_palette_enter(&self.palette_query));
+                    }
+                    if let Some(cmd) = chosen {
+                        self.execute_command(&cmd);
+                        self.show_palette = false;
+                    }
+                });
+        }
+
+        // Central Native wgpu 3D Viewport + 3D Vector Overlay + Right-Click Mini-Toolbar
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let d = response.drag_delta();
+                    if ui.input(|i| i.modifiers.shift) {
+                        self.camera.pan(d.x, d.y);
+                    } else {
+                        self.camera.orbit(d.x, d.y);
+                    }
+                } else if response.dragged_by(egui::PointerButton::Middle) {
+                    let d = response.drag_delta();
+                    self.camera.pan(d.x, d.y);
+                }
+
+                // Virtual Surveyor-style Right-Click Contextual Mini-Toolbar at the cursor
+                response.context_menu(|ui| {
+                    ui.label(egui::RichText::new("Quick Actions").small().strong());
+                    ui.separator();
+                    if ui.button("Top View").clicked() {
+                        self.camera.set_top_view();
+                        ui.close_menu();
+                    }
+                    if ui.button("Iso View").clicked() {
+                        self.camera.set_iso_view();
+                        ui.close_menu();
+                    }
+                    if ui.button("Fit Cloud (F)").clicked() {
+                        self.camera
+                            .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Slice at View Center").clicked() {
+                        self.show_profile = true;
+                        self.profile_center_x = self.camera.target.x;
+                        self.profile_sync_3d = true;
+                        self.sync_slice_to_profile();
+                        ui.close_menu();
+                    }
+                    if ui.button("Toggle 2D Profile").clicked() {
+                        self.show_profile = !self.show_profile;
+                        ui.close_menu();
+                    }
+                    if self.show_qa {
+                        if ui.button("+ Accept Active QA (A)").clicked() {
+                            self.qa_queue.set_active_status(QaStatus::Accepted);
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                            ui.close_menu();
+                        }
+                        if ui.button("x Reject Active QA (R)").clicked() {
+                            self.qa_queue.set_active_status(QaStatus::Rejected);
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                            ui.close_menu();
+                        }
+                    }
+                });
+
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.01 {
+                        self.camera.zoom(scroll);
+                    }
+                }
+
+                let ppp = ctx.pixels_per_point();
+                let w = ((rect.width() * ppp).round() as u32).max(1);
+                let h = ((rect.height() * ppp).round() as u32).max(1);
+                let aspect = w as f32 / h as f32;
+
+                let params = RenderParams {
+                    view_proj: self.camera.view_proj(aspect),
+                    viewport_size: [w, h],
+                    point_size: self.point_size * ppp,
+                    color_mode: self.color_mode,
+                    z_min: self.cloud.bounds.min_local[2],
+                    z_max: self.cloud.bounds.max_local[2],
+                    slice: self.slice,
+                };
+
+                let callback = ViewportCallback {
+                    params,
+                    pending_upload: self.pending_gpu_upload.take(),
+                    pending_lines: self.pending_lines_upload.take(),
+                };
+                ui.painter()
+                    .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
+
+                self.draw_3d_qa_pins(ui, rect);
+
+                if hovering_files {
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(
+                        rect,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 32, 60, 175),
+                    );
+                    painter.rect_stroke(
+                        rect.shrink(12.0),
+                        12.0,
+                        egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(90, 175, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop .las or .laz point cloud to load instantly",
+                        egui::FontId::proportional(20.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+
+                self.draw_coach_card(ctx, rect);
+                self.draw_lens_legend(ctx, rect);
+                self.draw_viewport_hud_pill(ctx, rect);
+            });
+
+        // Idle-friendly repainting: only keep polling when background workers or screenshot
+        // capture are active; otherwise sleep at 0% GPU until the next user event.
+        let has_bg_work = self.loading.is_some()
+            || self.export_rx.is_some()
+            || self.pick_file_rx.is_some()
+            || self.save_file_rx.is_some()
+            || self.profile_inflight.is_some()
+            || self.screenshot_out.is_some();
+        if has_bg_work {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let mut initial_path: Option<PathBuf> = None;
+    let mut screenshot_out: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--screenshot" {
+            if let Some(p) = args.next() {
+                screenshot_out = Some(PathBuf::from(p));
+            }
+        } else if initial_path.is_none() {
+            initial_path = Some(PathBuf::from(arg));
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("PointCloudCraft (PCC) — North Idaho Labs")
+            .with_inner_size([1400.0, 880.0])
+            .with_drag_and_drop(true),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PointCloudCraft",
+        options,
+        Box::new(move |cc| Ok(Box::new(PccApp::new(cc, initial_path, screenshot_out)))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(startup_pending: bool) -> PccApp {
+        let cloud = PointCloud::demo_corridor();
+        PccApp {
+            cloud,
+            pending_gpu_upload: None,
+            pending_lines_upload: None,
+            startup_load_pending: startup_pending,
+            camera: OrbitCamera::default(),
+            color_mode: ColorMode::Rgb,
+            point_size: 2.6,
+            slice: SliceBox::default(),
+            show_slicer: false,
+            show_profile: true,
+            profile_visited: false,
+            profile_center_x: 0.0,
+            profile_depth: 2.0,
+            profile_step: 5.0,
+            profile_sync_3d: false,
+            show_qa: true,
+            qa_queue: QaQueue::demo_corridor_flags(),
+            show_palette: false,
+            palette_query: String::new(),
+            show_guide: false,
+            guide_step: GuideStep::Inspect,
+            exported_once: false,
+            status_msg: String::new(),
+            profile_cache: None,
+            profile_inflight: None,
+            profile_queued_key: None,
+            profile_recomputes: 0,
+            screenshot_out: None,
+            screenshot_frames: 0,
+            screenshot_requested: false,
+            pick_file_rx: None,
+            save_file_rx: None,
+            loading: None,
+            export_rx: None,
+            last_frame: Instant::now(),
+            fps_ema: 60.0,
+        }
+    }
+
+    #[test]
+    fn failed_startup_load_restores_consistent_demo_state() {
+        let mut app = test_app(true);
+        app.qa_queue = QaQueue::default();
+        app.apply_load_result(
+            Err(pcc_core::PccError::InvalidData("missing file".into())),
+            5,
+        );
+        assert!(app.pending_gpu_upload.is_some());
+        assert_eq!(app.qa_queue.flags.len(), 3);
+        assert!(!app.startup_load_pending);
+    }
+
+    #[test]
+    fn failed_drop_after_startup_preserves_existing_qa_progress() {
+        let mut app = test_app(false);
+        app.qa_queue.set_active_status(QaStatus::Accepted);
+        assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+
+        app.apply_load_result(
+            Err(pcc_core::PccError::InvalidData("corrupt drop".into())),
+            3,
+        );
+        assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+        assert!(app.pending_gpu_upload.is_none());
+    }
+
+    #[test]
+    fn profile_sampling_filters_first_then_decimates_accurately() {
+        let cloud = PointCloud::demo_corridor();
+        let slice = SliceBox::default();
+        let brute_in_window = cloud
+            .points
+            .iter()
+            .filter(|p| p.pos[0] >= -1.0 && p.pos[0] <= 1.0)
+            .count();
+        let max_samples = 4_500;
+        let sample = sample_profile_points(&cloud, &slice, 0.0, 2.0, false, max_samples);
+        assert_eq!(sample.points.len(), brute_in_window.min(max_samples));
+        assert!(sample.points.len() > 1_000);
+    }
+
+    #[test]
+    fn profile_sampling_uses_active_slice_box_for_exact_cross_track_and_z() {
+        let mut cloud = PointCloud::demo_corridor();
+        cloud.points = Arc::new(vec![
+            CloudPointGpu {
+                pos: [2.0, 3.0, 4.5],
+                intensity: 1.0,
+                rgba: [255, 0, 0, 255],
+                classification: 2,
+            },
+            CloudPointGpu {
+                pos: [8.0, 3.5, 5.25],
+                intensity: 1.0,
+                rgba: [0, 255, 0, 255],
+                classification: 2,
+            },
+            // Outside slice box (Y = 20.0)
+            CloudPointGpu {
+                pos: [5.0, 20.0, 9.0],
+                intensity: 1.0,
+                rgba: [0, 0, 255, 255],
+                classification: 2,
+            },
+        ]);
+        // Thin slab in Y (dy = 2 <= 10, dy < dx * 0.5): cross-track axis is X.
+        let slice = SliceBox {
+            enabled: true,
+            min: [0.0, 2.0, 0.0],
+            max: [10.0, 4.0, 10.0],
+        };
+        let sample = sample_profile_points(&cloud, &slice, 0.0, 2.0, true, 100);
+        assert_eq!(sample.points.len(), 2);
+        assert_eq!((sample.cross_min, sample.cross_max), (0.0, 10.0));
+        assert!((sample.points[0].cross - 2.0).abs() < 1e-5 && (sample.points[0].z - 4.5).abs() < 1e-5);
+        assert!((sample.points[1].cross - 8.0).abs() < 1e-5 && (sample.points[1].z - 5.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn full_bounds_slice_uses_y_as_cross_track_and_cache_reuses_sample() {
+        let mut app = test_app(false);
+        app.slice = SliceBox {
+            enabled: true,
+            min: app.cloud.bounds.min_local,
+            max: app.cloud.bounds.max_local,
+        };
+        app.profile_sync_3d = true;
+
+        // First call schedules background worker; wait briefly for worker to populate cache.
+        let _ = app.get_or_update_profile(4_500);
+        for _ in 0..50 {
+            app.poll_background_profile();
+            if app.profile_cache.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let s1 = app.get_or_update_profile(4_500);
+        assert_eq!(app.profile_recomputes, 1);
+        assert!((s1.cross_min - (-13.5)).abs() < 0.01);
+        assert!((s1.cross_max - 13.5).abs() < 0.01);
+
+        // Second call with identical state must reuse cached sample without rescanning.
+        let _s2 = app.get_or_update_profile(4_500);
+        assert_eq!(app.profile_recomputes, 1);
+
+        // When Left clip box is enabled without Sync 3D, stepping profile must schedule a new sample.
+        app.profile_sync_3d = false;
+        let _ = app.get_or_update_profile(4_500);
+        for _ in 0..200 {
+            app.poll_background_profile();
+            if app.profile_inflight.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let before = app.profile_recomputes;
+        app.step_profile(5.0);
+        let _ = app.get_or_update_profile(4_500);
+        assert_eq!(app.profile_recomputes, before + 1);
+    }
+
+    #[test]
+    fn palette_enter_matches_first_displayed_command() {
+        for q in ["s", "exp", "color:elev"] {
+            let shown = filtered_palette_commands(q);
+            assert!(!shown.is_empty());
+            assert_eq!(resolve_palette_enter(q), shown[0]);
+        }
+        assert_eq!(resolve_palette_enter("s"), "slice");
+        assert_eq!(resolve_palette_enter("exp"), "export dxf");
+        assert_eq!(resolve_palette_enter("nonexistent"), "nonexistent");
+    }
+
+    #[test]
+    fn ok_load_resets_sync_and_slicer_toggles_consistently() {
+        let mut app = test_app(false);
+        app.profile_sync_3d = true;
+        app.show_slicer = true;
+        app.slice.enabled = true;
+
+        app.apply_load_result(Ok(PointCloud::demo_corridor()), 12);
+        assert!(!app.slice.enabled);
+        assert!(!app.profile_sync_3d);
+        assert!(!app.show_slicer);
+    }
+
+    #[test]
+    fn uncached_profile_step_is_non_blocking_on_large_cloud() {
+        let mut app = test_app(false);
+        // 1M-point synthetic cloud
+        let big = vec![
+            CloudPointGpu {
+                pos: [0.0, 1.0, 2.0],
+                intensity: 0.5,
+                rgba: [100, 100, 100, 255],
+                classification: 2,
+            };
+            1_000_000
+        ];
+        app.cloud.points = Arc::new(big);
+
+        let t0 = Instant::now();
+        app.step_profile(5.0);
+        let _ = app.get_or_update_profile(4_500);
+        assert!(
+            t0.elapsed().as_millis() < 20,
+            "uncached profile step blocked UI thread for {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn export_is_gated_while_background_load_is_in_flight() {
+        let mut app = test_app(true);
+        let (_tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        app.export_dxf_dialog();
+        assert!(app.save_file_rx.is_none());
+        assert!(app.status_msg.contains("Wait for point cloud load"));
+    }
+
+    #[test]
+    fn palette_slice_command_preserves_profile_sync_3d() {
+        let mut app = test_app(false);
+        app.profile_sync_3d = true;
+        app.sync_slice_to_profile();
+        assert!(app.slice.enabled);
+
+        app.execute_command("slice");
+        assert!(app.slice.enabled);
+        app.execute_command("slice");
+        assert!(app.slice.enabled);
+    }
+
+    #[test]
+    fn cached_profile_reuses_sample_over_60_frames_without_recomputing() {
+        let mut app = test_app(false);
+        let _ = app.get_or_update_profile(4_500);
+        // Wait structurally until the background worker populates the cache.
+        for _ in 0..200 {
+            app.poll_background_profile();
+            if app.profile_cache.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.profile_cache.is_some());
+        let count_after_warm = app.profile_recomputes;
+        for _ in 0..60 {
+            let _ = app.get_or_update_profile(4_500);
+        }
+        assert_eq!(app.profile_recomputes, count_after_warm);
+    }
+
+    #[test]
+    fn rapid_profile_drags_coalesce_to_single_inflight_worker() {
+        let mut app = test_app(false);
+        for i in 0..10 {
+            app.profile_center_x = -20.0 + i as f32 * 4.0;
+            let _ = app.get_or_update_profile(4_500);
+        }
+        // Only 1 worker spawned initially; remaining 9 coalesced into `profile_queued_key`.
+        assert!(app.profile_inflight.is_some());
+        assert_eq!(app.profile_recomputes, 1);
+
+        // Drain until both initial and coalesced newest key settle into the cache.
+        for _ in 0..200 {
+            app.poll_background_profile();
+            if app.profile_inflight.is_none() && app.profile_queued_key.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let expected_key = ProfileCacheKey::from_state(
+            &app.cloud,
+            &app.slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+        );
+        assert_eq!(
+            app.profile_cache.as_ref().map(|(k, _)| k),
+            Some(&expected_key)
+        );
+    }
+
+    #[test]
+    fn modifier_shortcuts_never_trigger_qa_decisions() {
+        let mut app = test_app(false);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+
+        // Reflexive Cmd+R or Ctrl+A must NOT reject or accept QA flags.
+        app.handle_unmodified_key(egui::Key::R, egui::Modifiers::COMMAND);
+        app.handle_unmodified_key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+
+        // Plain unmodified A accepts QA-001.
+        app.handle_unmodified_key(egui::Key::A, egui::Modifiers::NONE);
+        assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+    }
+
+    #[test]
+    fn load_worker_disconnect_clears_loading_and_reports_error() {
+        let mut app = test_app(false);
+        let (tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        drop(tx);
+        app.poll_background_load();
+        assert!(app.loading.is_none());
+        assert!(app.status_msg.contains("Load error"));
+    }
+
+    #[test]
+    fn export_is_gated_while_export_in_flight() {
+        let mut app = test_app(false);
+        let (_tx, rx) = mpsc::channel();
+        app.export_rx = Some(rx);
+        app.export_dxf_dialog();
+        assert!(app.save_file_rx.is_none());
+        assert!(app.status_msg.contains("current DXF export"));
+    }
+
+    #[test]
+    fn grid_start_and_world_z_labels_handle_negative_extents_and_origin() {
+        let start = grid_start_aligned(-137.0, 3);
+        assert!(start <= -137);
+        assert_eq!(start.rem_euclid(3), 0);
+        assert_eq!(format_world_z_label(650.0, 5, "m"), "655 m");
+    }
+}

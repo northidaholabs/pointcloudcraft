@@ -1,0 +1,293 @@
+use crate::{CrsInfo, PointCloud, Result, DXF_FORMAT_LABEL};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QaStatus {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaFlag {
+    pub id: String,
+    pub layer: String,
+    pub reason: String,
+    pub confidence: f32,
+    /// Local coordinates relative to `PointCloud::origin_world`.
+    pub pos_local: [f32; 3],
+    /// Actual 3D vector geometry associated with this QA flag (in local coordinates),
+    /// rendered in the 3D viewport and promoted to the solid layer when accepted.
+    pub polyline_local: Vec<[f32; 3]>,
+    pub status: QaStatus,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QaQueue {
+    pub flags: Vec<QaFlag>,
+    pub active_index: usize,
+}
+
+impl QaQueue {
+    pub fn demo_corridor_flags() -> Self {
+        Self {
+            flags: vec![
+                QaFlag {
+                    id: "QA-001".into(),
+                    layer: "SUGGEST_MARKING".into(),
+                    reason: "Occluded dashed centerline (gap 3.2m)".into(),
+                    confidence: 0.68,
+                    pos_local: [-12.0, 0.0, 0.14],
+                    polyline_local: vec![[-13.6, 0.0, 0.14], [-10.4, 0.0, 0.14]],
+                    status: QaStatus::Pending,
+                },
+                QaFlag {
+                    id: "QA-002".into(),
+                    layer: "POLE".into(),
+                    reason: "Pole base partially shadowed by curb".into(),
+                    confidence: 0.74,
+                    pos_local: [10.0, 6.8, 1.5],
+                    polyline_local: vec![[10.0, 6.8, 0.16], [10.0, 6.8, 7.2]],
+                    status: QaStatus::Pending,
+                },
+                QaFlag {
+                    id: "QA-003".into(),
+                    layer: "SUGGEST_PAVEMENT_EDGE".into(),
+                    reason: "Low-intensity weathered edge near foliage".into(),
+                    confidence: 0.61,
+                    pos_local: [22.0, 4.8, 0.12],
+                    polyline_local: vec![[18.0, 4.8, 0.12], [26.0, 4.8, 0.12]],
+                    status: QaStatus::Pending,
+                },
+            ],
+            active_index: 0,
+        }
+    }
+
+    pub fn active(&self) -> Option<&QaFlag> {
+        self.flags.get(self.active_index)
+    }
+
+    pub fn set_active_status(&mut self, status: QaStatus) {
+        if let Some(flag) = self.flags.get_mut(self.active_index) {
+            flag.status = status;
+        }
+        self.next_pending();
+    }
+
+    pub fn next_flag(&mut self) {
+        if !self.flags.is_empty() {
+            self.active_index = (self.active_index + 1) % self.flags.len();
+        }
+    }
+
+    pub fn next_pending(&mut self) {
+        if self.flags.is_empty() {
+            return;
+        }
+        let n = self.flags.len();
+        for offset in 1..=n {
+            let idx = (self.active_index + offset) % n;
+            if self.flags[idx].status == QaStatus::Pending {
+                self.active_index = idx;
+                return;
+            }
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut pending = 0;
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for f in &self.flags {
+            match f.status {
+                QaStatus::Pending => pending += 1,
+                QaStatus::Accepted => accepted += 1,
+                QaStatus::Rejected => rejected += 1,
+            }
+        }
+        (pending, accepted, rejected)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaDecision {
+    pub id: String,
+    pub layer: String,
+    pub confidence: f32,
+    pub status: QaStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportParameters {
+    pub dxf_format: String,
+    pub is_demo: bool,
+    pub promote_suggest_layers: bool,
+}
+
+/// Cryptographic provenance receipt written alongside every exported CAD deliverable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub tool: String,
+    pub version: String,
+    pub model_version: String,
+    pub source_file: String,
+    pub input_sha256: Option<String>,
+    pub crs: CrsInfo,
+    pub origin_world: [f64; 3],
+    pub parameters: ExportParameters,
+    pub output_dxf: String,
+    pub output_sha256: String,
+    pub qa_pending: usize,
+    pub qa_accepted: usize,
+    pub qa_rejected: usize,
+    pub qa_decisions: Vec<QaDecision>,
+}
+
+/// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    sha256_file_cancellable(path, &never)
+}
+
+/// Cancellable streaming SHA-256 so aborted loads exit immediately without reading multi-GB files.
+pub fn sha256_file_cancellable(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::PccError::InvalidData("Hash cancelled".into()));
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+impl Receipt {
+    pub fn build_and_write(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+    ) -> Result<Self> {
+        let input_sha256 = cloud.input_sha256.clone();
+        let output_sha256 = sha256_file(output_dxf)?;
+        let (qa_pending, qa_accepted, qa_rejected) = qa.counts();
+        let qa_decisions = qa
+            .flags
+            .iter()
+            .map(|f| QaDecision {
+                id: f.id.clone(),
+                layer: f.layer.clone(),
+                confidence: f.confidence,
+                status: f.status,
+            })
+            .collect();
+
+        let receipt = Self {
+            tool: "PointCloudCraft".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            model_version: if cloud.is_demo {
+                "demo-synthetic".into()
+            } else {
+                "manual-local".into()
+            },
+            source_file: cloud
+                .source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| cloud.name.clone()),
+            input_sha256,
+            crs: cloud.crs.clone(),
+            origin_world: cloud.origin_world.to_array(),
+            parameters: ExportParameters {
+                dxf_format: DXF_FORMAT_LABEL.into(),
+                is_demo: cloud.is_demo,
+                promote_suggest_layers: true,
+            },
+            output_dxf: output_dxf.display().to_string(),
+            output_sha256,
+            qa_pending,
+            qa_accepted,
+            qa_rejected,
+            qa_decisions,
+        };
+        let json = serde_json::to_string_pretty(&receipt)?;
+        std::fs::write(receipt_path, json)?;
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qa_queue_transitions_and_receipt_hashes_input_and_output() {
+        let mut q = QaQueue::demo_corridor_flags();
+        assert_eq!(q.counts(), (3, 0, 0));
+        q.set_active_status(QaStatus::Accepted);
+        assert_eq!(q.counts(), (2, 1, 0));
+        q.set_active_status(QaStatus::Rejected);
+        assert_eq!(q.counts(), (1, 1, 1));
+
+        let src = std::env::temp_dir().join("pcc_qa_input.laz");
+        let dxf = std::env::temp_dir().join("pcc_qa_test.dxf");
+        let rec = std::env::temp_dir().join("pcc_qa_test.receipt.json");
+        std::fs::write(&src, b"synthetic-las-bytes").unwrap();
+        std::fs::write(&dxf, "0\nEOF\n").unwrap();
+
+        let mut cloud = PointCloud::demo_corridor();
+        cloud.source_path = Some(src.clone());
+        let load_time_hash = sha256_file(&src).unwrap();
+        cloud.input_sha256 = Some(load_time_hash.clone());
+        cloud.is_demo = false;
+
+        // Overwrite the source file after load: receipt MUST still attest to the load-time hash.
+        std::fs::write(&src, b"modified-after-load").unwrap();
+
+        let receipt = Receipt::build_and_write(&cloud, &dxf, &q, &rec).unwrap();
+        assert_eq!(receipt.input_sha256, Some(load_time_hash));
+        assert_eq!(receipt.parameters.dxf_format, DXF_FORMAT_LABEL);
+        assert!(!receipt.parameters.is_demo);
+        assert!(receipt.parameters.promote_suggest_layers);
+        assert_eq!(receipt.output_sha256.len(), 64);
+        assert_eq!(receipt.qa_pending, 1);
+        assert_eq!(receipt.qa_accepted, 1);
+        assert_eq!(receipt.qa_rejected, 1);
+        assert_eq!(receipt.qa_decisions.len(), 3);
+
+        let _ = std::fs::remove_file(src);
+        let _ = std::fs::remove_file(dxf);
+        let _ = std::fs::remove_file(rec);
+    }
+
+    #[test]
+    fn streaming_sha256_matches_known_digest_over_large_buffer() {
+        let large = std::env::temp_dir().join("pcc_sha_stream_test.bin");
+        // 192 KiB of 'a' (3x the 64 KiB read buffer)
+        let payload = vec![b'a'; 192 * 1024];
+        std::fs::write(&large, &payload).unwrap();
+
+        let mut expected_hasher = Sha256::new();
+        expected_hasher.update(&payload);
+        let expected = hex::encode(expected_hasher.finalize());
+
+        let got = sha256_file(&large).unwrap();
+        assert_eq!(got, expected);
+        let _ = std::fs::remove_file(large);
+    }
+}

@@ -1,0 +1,164 @@
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    viewport_size: vec2<f32>,
+    point_size: f32,
+    color_mode: u32,
+    z_min: f32,
+    z_max: f32,
+    slice_enabled: u32,
+    _pad0: u32,
+    slice_min: vec4<f32>,
+    slice_max: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct PointInstance {
+    @location(0) pos: vec3<f32>,
+    @location(1) intensity: f32,
+    @location(2) rgba: vec4<f32>,
+    @location(3) classification: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec3<f32>,
+    @location(1) quad_uv: vec2<f32>,
+};
+
+fn asprs_color(cls: u32) -> vec3<f32> {
+    switch cls {
+        case 2u:  { return vec3<f32>(0.68, 0.55, 0.38); } // Ground
+        case 3u:  { return vec3<f32>(0.42, 0.72, 0.36); } // Low Veg
+        case 4u:  { return vec3<f32>(0.25, 0.62, 0.28); } // Med Veg
+        case 5u:  { return vec3<f32>(0.14, 0.48, 0.22); } // High Veg
+        case 6u:  { return vec3<f32>(0.88, 0.34, 0.28); } // Building
+        case 9u:  { return vec3<f32>(0.20, 0.55, 0.90); } // Water
+        case 11u: { return vec3<f32>(0.36, 0.40, 0.48); } // Road Surface
+        case 14u: { return vec3<f32>(0.96, 0.78, 0.20); } // Wire / Conductor
+        case 15u: { return vec3<f32>(0.95, 0.52, 0.14); } // Pole / Tower
+        default:  { return vec3<f32>(0.72, 0.76, 0.82); } // Unclassified
+    }
+}
+
+fn elevation_ramp(t: f32) -> vec3<f32> {
+    let x = clamp(t, 0.0, 1.0);
+    // Crisp turbo-inspired perceptual ramp
+    let r = clamp(1.5 - abs(4.0 * x - 3.0), 0.0, 1.0);
+    let g = clamp(1.5 - abs(4.0 * x - 2.0), 0.0, 1.0);
+    let b = clamp(1.5 - abs(4.0 * x - 1.0), 0.0, 1.0);
+    return vec3<f32>(r, g, b);
+}
+
+@vertex
+fn vs_points(
+    @builtin(vertex_index) vid: u32,
+    inst: PointInstance,
+) -> VsOut {
+    var out: VsOut;
+
+    // GPU-side real-time cross-section box clipping
+    if (u.slice_enabled != 0u) {
+        if (inst.pos.x < u.slice_min.x || inst.pos.x > u.slice_max.x ||
+            inst.pos.y < u.slice_min.y || inst.pos.y > u.slice_max.y ||
+            inst.pos.z < u.slice_min.z || inst.pos.z > u.slice_max.z) {
+            out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+            out.color = vec3<f32>(0.0);
+            out.quad_uv = vec2<f32>(0.0);
+            return out;
+        }
+    }
+
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let corner = corners[vid];
+    let clip = u.view_proj * vec4<f32>(inst.pos, 1.0);
+    let pixel_offset = corner * (u.point_size / max(u.viewport_size, vec2<f32>(1.0)));
+    out.clip_pos = vec4<f32>(clip.xy + pixel_offset * clip.w, clip.z, clip.w);
+    out.quad_uv = corner;
+
+    if (u.color_mode == 0u) {
+        out.color = inst.rgba.rgb;
+    } else if (u.color_mode == 1u) {
+        let v = clamp(inst.intensity, 0.05, 1.0);
+        out.color = vec3<f32>(v, v, v);
+    } else if (u.color_mode == 2u) {
+        let denom = max(u.z_max - u.z_min, 0.001);
+        out.color = elevation_ramp((inst.pos.z - u.z_min) / denom);
+    } else {
+        out.color = asprs_color(inst.classification);
+    }
+    return out;
+}
+
+@fragment
+fn fs_points(in: VsOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.quad_uv, in.quad_uv);
+    if (r2 > 1.0) {
+        discard;
+    }
+    // Subtle spherical shading on splat for crisp visual separation
+    let shade = 1.0 - 0.18 * r2;
+    return vec4<f32>(in.color * shade, 1.0);
+}
+
+// 3D Line overlay pass (ground reference grid, CAD polylines, cyan slice box).
+struct LineVertex {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct LineOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_lines(v: LineVertex) -> LineOut {
+    var out: LineOut;
+    out.clip_pos = u.view_proj * vec4<f32>(v.pos, 1.0);
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_lines(in: LineOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+
+// Fullscreen blit pass to composite the depth-buffered offscreen target into egui.
+@group(0) @binding(0)
+var blit_tex: texture_2d<f32>;
+@group(0) @binding(1)
+var blit_sampler: sampler;
+
+struct BlitOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_blit(@builtin(vertex_index) vid: u32) -> BlitOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>( 3.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let p = positions[vid];
+    var out: BlitOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
+    return textureSample(blit_tex, blit_sampler, in.uv);
+}
