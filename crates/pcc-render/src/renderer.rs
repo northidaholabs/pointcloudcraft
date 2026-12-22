@@ -1,11 +1,55 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use pcc_core::{CloudPointGpu, DxfDocument};
 use std::ops::Range;
 use wgpu::util::DeviceExt;
 
-/// Partition a point cloud into VBO slices that strictly respect `max_buffer_bytes`
-/// (avoiding wgpu's 256 MiB default `max_buffer_size` validation panic on >11M-pt clouds).
+/// 6-plane view frustum extracted from a column-major WebGPU (`z in [0, 1]`) view-projection matrix.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewFrustum {
+    planes: [Vec4; 6],
+}
+
+impl ViewFrustum {
+    /// Gribb-Hartmann frustum plane extraction for `wgpu` (`0 <= z <= w`).
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let raw = [
+            r3 + r0, // Left
+            r3 - r0, // Right
+            r3 + r1, // Bottom
+            r3 - r1, // Top
+            r2,      // Near (wgpu z >= 0)
+            r3 - r2, // Far  (wgpu z <= w)
+        ];
+        let mut planes = [Vec4::ZERO; 6];
+        for (i, p) in raw.into_iter().enumerate() {
+            let n_len = Vec3::new(p.x, p.y, p.z).length();
+            planes[i] = if n_len > 1e-6 { p / n_len } else { p };
+        }
+        Self { planes }
+    }
+
+    /// Returns `true` if the axis-aligned bounding box `[min, max]` intersects or lies inside the frustum.
+    pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        for p in &self.planes {
+            let px = if p.x >= 0.0 { max[0] } else { min[0] };
+            let py = if p.y >= 0.0 { max[1] } else { min[1] };
+            let pz = if p.z >= 0.0 { max[2] } else { min[2] };
+            if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Partition a point cloud into spatial-friendly VBO slices that strictly respect `max_buffer_bytes`
+/// (avoiding wgpu's 256 MiB default `max_buffer_size` validation panic on >12M-pt clouds).
+/// Caps chunks at 10 MiB (~524k pts) so per-chunk AABB frustum culling skips off-screen blocks cleanly.
 pub fn plan_vbo_chunks(total_points: usize, max_buffer_bytes: u64) -> Result<Vec<Range<usize>>, String> {
     let stride = std::mem::size_of::<CloudPointGpu>() as u64;
     let max_pts_per_chunk = (max_buffer_bytes / stride) as usize;
@@ -15,8 +59,7 @@ pub fn plan_vbo_chunks(total_points: usize, max_buffer_bytes: u64) -> Result<Vec
             max_buffer_bytes, stride
         ));
     }
-    // Cap each chunk at 128 MiB (~5.5M pts) for smooth multi-VBO allocation even on large limits.
-    let cap_pts = ((128 * 1024 * 1024) / stride) as usize;
+    let cap_pts = ((10 * 1024 * 1024) / stride) as usize;
     let chunk_pts = max_pts_per_chunk.min(cap_pts).max(1);
 
     let mut chunks = Vec::new();
@@ -318,6 +361,13 @@ pub fn build_slice_box_lines(slice: &SliceBox) -> Vec<LineVertexGpu> {
     out
 }
 
+struct PointVboChunk {
+    buffer: wgpu::Buffer,
+    count: u32,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+}
+
 pub struct PointCloudRenderer {
     point_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
@@ -327,7 +377,7 @@ pub struct PointCloudRenderer {
     blit_uniform_buffer: wgpu::Buffer,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
-    vertex_buffers: Vec<(wgpu::Buffer, u32)>,
+    vertex_buffers: Vec<PointVboChunk>,
     lod_vertex_buffer: Option<(wgpu::Buffer, u32)>,
     lod_budget: usize,
     line_buffer: Option<wgpu::Buffer>,
@@ -335,6 +385,7 @@ pub struct PointCloudRenderer {
     scene_revision: u64,
     last_render_key: Option<RenderCacheKey>,
     render_pass_count: u64,
+    culled_chunks_last_frame: usize,
     offscreen_size: [u32; 2],
     color_format: wgpu::TextureFormat,
     offscreen_color_tex: Option<wgpu::Texture>,
@@ -603,6 +654,7 @@ impl PointCloudRenderer {
             scene_revision: 0,
             last_render_key: None,
             render_pass_count: 0,
+            culled_chunks_last_frame: 0,
             offscreen_size: [0, 0],
             color_format,
             offscreen_color_tex: None,
@@ -615,6 +667,11 @@ impl PointCloudRenderer {
     /// Total number of offscreen GPU render passes executed (used to verify render caching).
     pub fn render_pass_count(&self) -> u64 {
         self.render_pass_count
+    }
+
+    /// Number of VBO chunks skipped by 6-plane frustum culling in the most recent render pass.
+    pub fn culled_chunks_last_frame(&self) -> usize {
+        self.culled_chunks_last_frame
     }
 
     /// Override the interactive LOD point budget (takes effect on the next `upload_points`).
@@ -640,12 +697,27 @@ impl PointCloudRenderer {
         };
         for (idx, range) in chunks.into_iter().enumerate() {
             let slice = &points[range];
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let mut aabb_min = [f32::INFINITY; 3];
+            let mut aabb_max = [f32::NEG_INFINITY; 3];
+            for p in slice {
+                aabb_min[0] = aabb_min[0].min(p.pos[0]);
+                aabb_min[1] = aabb_min[1].min(p.pos[1]);
+                aabb_min[2] = aabb_min[2].min(p.pos[2]);
+                aabb_max[0] = aabb_max[0].max(p.pos[0]);
+                aabb_max[1] = aabb_max[1].max(p.pos[1]);
+                aabb_max[2] = aabb_max[2].max(p.pos[2]);
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("pcc_point_vbo_{}", idx)),
                 contents: bytemuck::cast_slice(slice),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            self.vertex_buffers.push((buf, slice.len() as u32));
+            self.vertex_buffers.push(PointVboChunk {
+                buffer,
+                count: slice.len() as u32,
+                aabb_min,
+                aabb_max,
+            });
         }
 
         // Pre-build a single uniformly-strided interactive LOD VBO if cloud exceeds budget
@@ -845,6 +917,7 @@ impl PointCloudRenderer {
             occlusion_query_set: None,
         });
 
+        self.culled_chunks_last_frame = 0;
         if use_lod {
             if let Some((vbo, count)) = &self.lod_vertex_buffer {
                 if *count > 0 {
@@ -855,13 +928,19 @@ impl PointCloudRenderer {
                 }
             }
         } else if !self.vertex_buffers.is_empty() {
+            let frustum = ViewFrustum::from_view_proj(params.view_proj);
             pass.set_pipeline(&self.point_pipeline);
             pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            for (vbo, count) in &self.vertex_buffers {
-                if *count > 0 {
-                    pass.set_vertex_buffer(0, vbo.slice(..));
-                    pass.draw(0..3, 0..*count);
+            for chunk in &self.vertex_buffers {
+                if chunk.count == 0 {
+                    continue;
                 }
+                if !frustum.intersects_aabb(chunk.aabb_min, chunk.aabb_max) {
+                    self.culled_chunks_last_frame += 1;
+                    continue;
+                }
+                pass.set_vertex_buffer(0, chunk.buffer.slice(..));
+                pass.draw(0..3, 0..chunk.count);
             }
         }
 
@@ -1175,5 +1254,15 @@ mod tests {
         assert_eq!(lod.len(), 100);
         assert_eq!(lod[0].pos[0], 0.0);
         assert!(lod[99].pos[0] >= 990.0);
+    }
+
+    #[test]
+    fn view_frustum_accepts_visible_aabb_and_culls_behind_camera() {
+        let mut cam = crate::OrbitCamera::default();
+        cam.focus_on([0.0, 0.0, 0.0], 40.0);
+        let frustum = ViewFrustum::from_view_proj(cam.view_proj(16.0 / 9.0));
+        assert!(frustum.intersects_aabb([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]));
+        // Box far off to the side/behind camera must be culled.
+        assert!(!frustum.intersects_aabb([500.0, 500.0, 500.0], [510.0, 510.0, 510.0]));
     }
 }
