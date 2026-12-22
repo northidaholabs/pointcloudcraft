@@ -606,19 +606,62 @@ struct InFlightLoad {
 
 const MAX_UNDO_HISTORY: usize = 64;
 
-const ASPRS_CLASS_OPTIONS: &[(u8, &str)] = &[
-    (1, "Unclassified (1)"),
-    (2, "Ground (2)"),
-    (3, "Low Veg (3)"),
-    (4, "Med Veg (4)"),
-    (5, "High Veg (5)"),
-    (6, "Building (6)"),
-    (7, "Noise (7)"),
-    (9, "Water (9)"),
-    (11, "Road (11)"),
-    (14, "Wire (14)"),
-    (15, "Pole / Tower (15)"),
-];
+fn compute_class_counts(points: &[CloudPointGpu]) -> [usize; 32] {
+    let mut counts = [0usize; 32];
+    for p in points {
+        counts[p.classification().min(31) as usize] += 1;
+    }
+    counts
+}
+
+fn asprs_class_name(code: u8) -> &'static str {
+    match code {
+        0 => "Never Classified",
+        1 => "Unclassified",
+        2 => "Ground",
+        3 => "Low Veg",
+        4 => "Med Veg",
+        5 => "High Veg",
+        6 => "Building",
+        7 => "Low Point / Noise",
+        9 => "Water",
+        10 => "Rail",
+        11 => "Road",
+        13 => "Wire Guard",
+        14 => "Wire Conductor",
+        15 => "Pole / Tower",
+        17 => "Bridge Deck",
+        18 => "High Noise",
+        _ => "Class",
+    }
+}
+
+fn format_compact_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{}", n)
+    }
+}
+
+fn cloud_is_unclassified_only(counts: &[usize; 32]) -> bool {
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return false;
+    }
+    counts[2..].iter().all(|&c| c == 0)
+}
+
+fn visible_points_for_mask(counts: &[usize; 32], mask: u32) -> usize {
+    counts
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| (mask & (1u32 << (*c as u32))) != 0)
+        .map(|(_, &n)| n)
+        .sum()
+}
 
 const DRAFT_LAYERS: &[&str] = &[
     "CURB",
@@ -661,6 +704,7 @@ struct PccApp {
     color_mode: ColorMode,
     highlight_class: Option<u8>,
     class_mask: u32,
+    class_counts: [usize; 32],
     show_grid: bool,
     measure_mode: bool,
     measure_points: Vec<PointMeasurement>,
@@ -812,6 +856,11 @@ impl PccApp {
             None => (None, None),
         };
 
+        let class_counts = if has_initial {
+            [0usize; 32]
+        } else {
+            compute_class_counts(&cloud.points)
+        };
         let mut app = Self {
             cloud,
             pending_gpu_upload,
@@ -824,6 +873,7 @@ impl PccApp {
             color_mode: ColorMode::Rgb,
             highlight_class: None,
             class_mask: u32::MAX,
+            class_counts,
             show_grid: true,
             measure_mode: false,
             measure_points: Vec::new(),
@@ -1172,6 +1222,7 @@ impl PccApp {
                 self.color_mode = default_color_mode_for_cloud(&c);
                 self.highlight_class = None;
                 self.class_mask = u32::MAX;
+                self.class_counts = compute_class_counts(&c.points);
                 self.measure_points.clear();
                 self.draft_active.clear();
                 self.drafted_polylines.clear();
@@ -1246,6 +1297,7 @@ impl PccApp {
                     self.camera.fit_bounds(bounds.min_local, bounds.max_local);
                     self.highlight_class = None;
                     self.class_mask = u32::MAX;
+                    self.class_counts = [0usize; 32];
                     self.measure_points.clear();
                     self.draft_active.clear();
                     self.drafted_polylines.clear();
@@ -1306,6 +1358,9 @@ impl PccApp {
                         } else {
                             self.cloud.has_rgb |= has_rgb;
                             self.cloud.has_classifications |= has_classifications;
+                        }
+                        for p in &points {
+                            self.class_counts[p.classification().min(31) as usize] += 1;
                         }
                         load.streamed_points.extend_from_slice(&points);
                         self.pending_gpu_chunks.push(points);
@@ -2804,6 +2859,8 @@ impl PccApp {
             };
             self.pending_gpu_upload = Some(Arc::clone(&demo.points));
             self.qa_queue = QaQueue::demo_corridor_flags();
+            self.class_mask = u32::MAX;
+            self.class_counts = compute_class_counts(&demo.points);
             self.cloud = demo;
             self.refresh_lines();
             self.status_msg = "Loaded built-in demo road corridor".into();
@@ -3795,25 +3852,65 @@ impl eframe::App for PccApp {
                         self.refresh_lines();
                     }
                 });
-                let hidden_cnt = (!self.class_mask).count_ones();
-                let classes_label = if hidden_cnt == 0 {
-                    "Classes".to_string()
+                let hidden_populated = self
+                    .class_counts
+                    .iter()
+                    .enumerate()
+                    .filter(|(c, &n)| n > 0 && (self.class_mask & (1u32 << (*c as u32))) == 0)
+                    .count();
+                let unclassified_only = cloud_is_unclassified_only(&self.class_counts);
+                let classes_label = if hidden_populated > 0 {
+                    format!("Classes ({} hidden)", hidden_populated)
+                } else if unclassified_only {
+                    "Classes (Unclassified)".to_string()
                 } else {
-                    format!("Classes ({} off)", hidden_cnt)
+                    "Classes".to_string()
                 };
                 ui.menu_button(classes_label, |ui| {
+                    if unclassified_only {
+                        let total: usize = self.class_counts.iter().sum();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "All {} pts in this scan are Unclassified (no ground/tree/building labels yet).",
+                                format_compact_count(total)
+                            ))
+                            .small()
+                            .color(egui::Color32::from_rgb(245, 206, 110)),
+                        );
+                        if ui
+                            .button("Classify with Narrow AI…")
+                            .on_hover_text("Open Roadway Extraction AI / Canopy & Tree AI")
+                            .clicked()
+                        {
+                            self.show_narrow_ai = true;
+                            self.refresh_narrow_ai_health();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
                     ui.horizontal(|ui| {
-                        if ui.small_button("All").clicked() {
+                        if ui.small_button("Show All").clicked() {
                             self.class_mask = u32::MAX;
                         }
-                        if ui.small_button("Ground Only").clicked() {
+                        if self.class_counts[2] > 0 && ui.small_button("Ground Only").clicked() {
                             self.class_mask = 1u32 << 2;
                         }
                     });
                     ui.separator();
-                    for &(cls_code, label) in ASPRS_CLASS_OPTIONS {
-                        let bit = 1u32 << (cls_code as u32);
+                    let mut any_shown = false;
+                    for (code, &count) in self.class_counts.iter().enumerate() {
+                        if count == 0 {
+                            continue;
+                        }
+                        any_shown = true;
+                        let bit = 1u32 << (code as u32);
                         let mut vis = (self.class_mask & bit) != 0;
+                        let label = format!(
+                            "{} ({}) · {}",
+                            asprs_class_name(code as u8),
+                            code,
+                            format_compact_count(count)
+                        );
                         if ui.checkbox(&mut vis, label).changed() {
                             if vis {
                                 self.class_mask |= bit;
@@ -3821,6 +3918,9 @@ impl eframe::App for PccApp {
                                 self.class_mask &= !bit;
                             }
                         }
+                    }
+                    if !any_shown {
+                        ui.label(egui::RichText::new("Loading points…").small().weak());
                     }
                 });
                 ui.separator();
@@ -4639,6 +4739,39 @@ impl eframe::App for PccApp {
                 self.draw_lens_legend(ctx, rect);
                 self.draw_ai_activity_overlay(ctx, rect);
                 self.draw_measure_hud(ctx, rect);
+                if self.loading.is_none()
+                    && !self.cloud.points.is_empty()
+                    && visible_points_for_mask(&self.class_counts, self.class_mask) == 0
+                {
+                    egui::Area::new(egui::Id::new("pcc_all_hidden_banner"))
+                        .pivot(egui::Align2::CENTER_CENTER)
+                        .fixed_pos(rect.center())
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 32, 240))
+                                .stroke(egui::Stroke::new(
+                                    1.2_f32,
+                                    egui::Color32::from_rgb(245, 185, 66),
+                                ))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "All points are hidden by the Classes filter",
+                                            )
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(255, 220, 140)),
+                                        );
+                                        if ui.button("Show All Classes").clicked() {
+                                            self.class_mask = u32::MAX;
+                                        }
+                                    });
+                                });
+                        });
+                }
                 self.draw_viewport_hud_pill(ctx, rect);
             });
 
@@ -4707,6 +4840,7 @@ mod tests {
 
     fn test_app(startup_pending: bool) -> PccApp {
         let cloud = PointCloud::demo_corridor();
+        let class_counts = compute_class_counts(&cloud.points);
         PccApp {
             cloud,
             pending_gpu_upload: None,
@@ -4719,6 +4853,7 @@ mod tests {
             color_mode: ColorMode::Rgb,
             highlight_class: None,
             class_mask: u32::MAX,
+            class_counts,
             show_grid: true,
             measure_mode: false,
             measure_points: Vec::new(),
@@ -5677,6 +5812,22 @@ mod tests {
         assert!(!app.undo());
         assert!(app.qa_queue.flags.is_empty());
         let _ = std::fs::remove_file(&qa_path);
+    }
+
+    #[test]
+    fn class_counts_detect_unclassified_scans_and_zero_visible_state() {
+        let mut counts = [0usize; 32];
+        counts[1] = 80_470_659;
+        assert!(cloud_is_unclassified_only(&counts));
+        assert_eq!(format_compact_count(80_470_659), "80.5M");
+        assert_eq!(format_compact_count(42_100), "42.1k");
+        assert_eq!(format_compact_count(512), "512");
+        assert_eq!(visible_points_for_mask(&counts, u32::MAX), 80_470_659);
+        assert_eq!(visible_points_for_mask(&counts, 1u32 << 2), 0);
+
+        counts[2] = 1_000;
+        assert!(!cloud_is_unclassified_only(&counts));
+        assert_eq!(visible_points_for_mask(&counts, 1u32 << 2), 1_000);
     }
 
     #[test]
