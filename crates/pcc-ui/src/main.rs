@@ -1819,7 +1819,7 @@ impl PccApp {
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(
-                                    "L-Drag Orbit · R-Click Menu · Scroll Zoom · 1–4 Lenses",
+                                    "L-Drag Orbit · R-Drag Strafe · R-Click Menu · Scroll Zoom · 1–4 Lenses",
                                 )
                                 .small()
                                 .color(egui::Color32::from_rgb(148, 160, 178)),
@@ -2678,7 +2678,9 @@ impl eframe::App for PccApp {
                     } else {
                         self.camera.orbit(d.x, d.y);
                     }
-                } else if response.dragged_by(egui::PointerButton::Middle) {
+                } else if response.dragged_by(egui::PointerButton::Middle)
+                    || response.dragged_by(egui::PointerButton::Secondary)
+                {
                     let d = response.drag_delta();
                     self.camera.pan(d.x, d.y);
                 }
