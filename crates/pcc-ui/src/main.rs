@@ -235,8 +235,10 @@ fn effective_point_size(
     let extent = (dx * dx + dy * dy + dz * dz).sqrt().max(5.0);
     let ref_dist = extent * 0.75;
     let dist = cam_distance.max(0.5);
-    let factor = (ref_dist / dist).powf(0.45).clamp(0.45, 2.6);
-    (base_px * factor).clamp(1.0, 10.0)
+    // Grow splats strongly as the camera zooms in so front-surface points close inter-point
+    // gaps instead of letting rear walls bleed through (apparent alpha/see-through artifact).
+    let factor = (ref_dist / dist).powf(0.75).clamp(0.45, 6.0);
+    (base_px * factor).clamp(1.0, 22.0)
 }
 
 /// Pick the zero-friction default lens for a newly loaded cloud so colorized scans
@@ -3398,7 +3400,7 @@ mod tests {
         let mid = effective_point_size(2.6, true, 63.0, min, max);
         let near = effective_point_size(2.6, true, 12.0, min, max);
         assert!(far < mid && mid < near);
-        assert!(far >= 1.0 && near <= 10.0);
+        assert!(far >= 1.0 && near <= 22.0);
 
         // Disabled auto mode returns the exact manual slider value.
         assert_eq!(effective_point_size(3.5, false, 12.0, min, max), 3.5);

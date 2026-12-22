@@ -101,7 +101,10 @@ impl OrbitCamera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Z);
-        let proj = Mat4::perspective_rh(self.fov_y_rad, aspect.max(0.1), 0.1, 50_000.0);
+        // Adaptive near/far keeps Depth32Float precision crisp across close-up and overview zooms.
+        let near = (self.distance * 0.005).clamp(0.05, 5.0);
+        let far = (self.distance * 40.0).max(5_000.0);
+        let proj = Mat4::perspective_rh(self.fov_y_rad, aspect.max(0.1), near, far);
         proj * view
     }
 }
