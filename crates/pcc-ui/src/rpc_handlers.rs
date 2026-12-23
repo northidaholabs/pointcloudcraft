@@ -1,0 +1,936 @@
+use crate::ai_bridge::ExternalAgentActivity;
+use crate::control_server::RPC_SCREENSHOT_TIMEOUT;
+use crate::PccApp;
+use eframe::egui;
+use pcc_core::{
+    audit_scan, preflight_narrow_ai, validate_screenshot_path, BatchItemState, DxfDocument,
+    NarrowAiTarget, NarrowAiWorkflow, QaQueue,
+};
+use pcc_render::ColorMode;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+impl PccApp {
+    /// Returns `Some(response)` immediately for synchronous commands, or `None` when
+    /// an async screenshot capture will reply on the next frame.
+    pub(crate) fn handle_control_rpc(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+
+        match method {
+            "pcc.ping" => ok(json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "control_port": self.control_port,
+            })),
+            "pcc.state" => {
+                self.expire_stale_external_activity(Instant::now());
+                let (pending, accepted, rejected) = self.qa_queue.counts();
+                let lens = match self.color_mode {
+                    ColorMode::Rgb => "rgb",
+                    ColorMode::Intensity => "intensity",
+                    ColorMode::Elevation => "elevation",
+                    ColorMode::AsprsClass => "asprs",
+                };
+                ok(json!({
+                    "cloud_name": self.cloud.name,
+                    "is_demo": self.cloud.is_demo,
+                    "point_count": self.cloud.points.len(),
+                    "crs": self.cloud.crs,
+                    "origin_world": self.cloud.origin_world.to_array(),
+                    "active_lens": lens,
+                    "highlight_class": self.highlight_class,
+                    "class_mask": self.class_mask,
+                    "show_grid": self.show_grid,
+                    "measure_points": self.measure_points,
+                    "drafted_polylines_count": self.drafted_polylines.len(),
+                    "undo_depth": self.undo_stack.len(),
+                    "external_agent_active": self.external_agent_activity.is_some(),
+                    "external_agent_stop_requested": self.external_agent_stop_requested,
+                    "profile_station_x": self.profile_center_x,
+                    "profile_depth": self.profile_depth,
+                    "profile_sync_3d": self.profile_sync_3d,
+                    "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
+                    "qa_flags": self.qa_queue.flags,
+                }))
+            }
+            "pcc.audit" => {
+                let audit = audit_scan(&self.cloud);
+                ok(serde_json::to_value(audit).unwrap_or(Value::Null))
+            }
+            "pcc.open" => {
+                if params.get("demo").and_then(|v| v.as_bool()) == Some(true) {
+                    self.execute_command("demo");
+                    return ok(json!({ "opened": "demo" }));
+                }
+                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+                    return err(
+                        -32602,
+                        "Invalid params: expected string 'path' or demo:true",
+                    );
+                };
+                self.load_cloud_path(PathBuf::from(path_str));
+                self.agent_toast = Some((format!("Opened {}", path_str), Instant::now()));
+                ok(json!({ "loading": path_str }))
+            }
+            "pcc.view" => self.handle_rpc_view(id, params),
+            "pcc.run_ai" => {
+                let Some(wf_str) = params.get("workflow").and_then(|v| v.as_str()) else {
+                    return err(
+                        -32602,
+                        "Invalid params: expected string 'workflow' (corridor|canopy)",
+                    );
+                };
+                let Some(workflow) = NarrowAiWorkflow::from_str_loose(wf_str) else {
+                    return err(-32602, "Invalid workflow (expected corridor|canopy)");
+                };
+                let target = match params.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match NarrowAiTarget::from_str_loose(s) {
+                        Some(t) => Some(t),
+                        None => return err(-32602, "Invalid target (expected auto|local|cloud)"),
+                    },
+                    Some(_) => return err(-32602, "Invalid target: expected string"),
+                };
+                let force = params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if self.cloud.source_path.is_none() {
+                    return err(-32000, "No local .las/.laz file is currently loaded");
+                }
+                let preflight = preflight_narrow_ai(&self.cloud, workflow);
+                if let Some(reason) = preflight.blocking_reason {
+                    if !force {
+                        return err(
+                            -32000,
+                            &format!(
+                                "Pre-flight mismatch: {}. Pass force:true to override.",
+                                reason
+                            ),
+                        );
+                    }
+                }
+                self.trigger_narrow_ai(workflow, target);
+                ok(json!({
+                    "started": true,
+                    "workflow": workflow.job_type(),
+                    "display_name": workflow.display_name(),
+                    "warnings": preflight.warnings,
+                }))
+            }
+            "pcc.batch_submit" => {
+                let Some(files_arr) = params.get("files").and_then(|v| v.as_array()) else {
+                    return err(-32602, "Invalid params: expected string array 'files'");
+                };
+                let mut files = Vec::new();
+                for f in files_arr {
+                    let Some(s) = f.as_str() else {
+                        return err(
+                            -32602,
+                            "Invalid params: every item in 'files' must be a string",
+                        );
+                    };
+                    files.push(PathBuf::from(s));
+                }
+                let Some(wf_arr) = params.get("workflows").and_then(|v| v.as_array()) else {
+                    return err(-32602, "Invalid params: expected string array 'workflows'");
+                };
+                let mut workflows = Vec::new();
+                for w in wf_arr {
+                    let Some(s) = w.as_str().and_then(NarrowAiWorkflow::from_str_loose) else {
+                        return err(
+                            -32602,
+                            "Invalid workflow in 'workflows' (expected corridor|canopy)",
+                        );
+                    };
+                    if !workflows.contains(&s) {
+                        workflows.push(s);
+                    }
+                }
+                let target = match params.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match NarrowAiTarget::from_str_loose(s) {
+                        Some(t) => Some(t),
+                        None => return err(-32602, "Invalid target (expected auto|local|cloud)"),
+                    },
+                    Some(_) => return err(-32602, "Invalid target: expected string"),
+                };
+                match self.start_batch_queue(files, workflows, target) {
+                    Ok(total) => {
+                        self.show_narrow_ai = true;
+                        self.narrow_ai_batch_tab = true;
+                        self.agent_toast =
+                            Some((format!("Started batch ({} jobs)", total), Instant::now()));
+                        ok(json!({ "started": true, "total_jobs": total }))
+                    }
+                    Err(msg) => err(-32000, &msg),
+                }
+            }
+            "pcc.batch_status" => {
+                let completed = self
+                    .batch_items
+                    .iter()
+                    .filter(|i| i.state == BatchItemState::Completed)
+                    .count();
+                let failed = self
+                    .batch_items
+                    .iter()
+                    .filter(|i| i.state == BatchItemState::Failed)
+                    .count();
+                ok(json!({
+                    "running": self.batch_rx.is_some(),
+                    "total": self.batch_items.len(),
+                    "completed": completed,
+                    "failed": failed,
+                    "items": self.batch_items,
+                }))
+            }
+            "pcc.load_overlay" => {
+                let dxf_path = params.get("dxf_path").and_then(|v| v.as_str());
+                let qa_path = params.get("qa_json_path").and_then(|v| v.as_str());
+                if dxf_path.is_none() && qa_path.is_none() {
+                    return err(
+                        -32602,
+                        "Invalid params: provide 'dxf_path' and/or 'qa_json_path'",
+                    );
+                }
+                let mut poly_count = 0usize;
+                let mut point_count = 0usize;
+                if let Some(p) = dxf_path {
+                    match DxfDocument::from_dxf_path(p) {
+                        Ok(doc) => {
+                            poly_count = doc.polylines.len();
+                            point_count = doc.points.len();
+                            self.overlay_dxf = Some(doc);
+                            self.overlay_hidden_layers.clear();
+                        }
+                        Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
+                    }
+                }
+                let mut qa_count = self.qa_queue.flags.len();
+                if let Some(p) = qa_path {
+                    match QaQueue::from_corridor_qa_json(p, self.cloud.origin_world) {
+                        Ok(q) => {
+                            qa_count = q.flags.len();
+                            self.qa_queue = q;
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            self.show_qa = true;
+                        }
+                        Err(e) => return err(-32000, &format!("Failed to load QA JSON: {}", e)),
+                    }
+                }
+                self.refresh_lines();
+                let msg = format!(
+                    "Loaded CAD overlay ({} lines, {} points, {} QA pins)",
+                    poly_count, point_count, qa_count
+                );
+                self.status_msg = msg.clone();
+                self.agent_toast = Some((msg, Instant::now()));
+                ok(json!({
+                    "loaded": true,
+                    "polylines": poly_count,
+                    "points": point_count,
+                    "qa_flags": qa_count,
+                }))
+            }
+            "pcc.activity" => {
+                let active = params
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let now = Instant::now();
+                if active {
+                    let label = params
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("AI Agent working…")
+                        .to_string();
+                    let ttl_secs = params
+                        .get("ttl_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(600)
+                        .clamp(10, 3600);
+                    let ttl = Duration::from_secs(ttl_secs);
+                    let cloud_name = self.cloud.name.clone();
+                    let started = match &self.external_agent_activity {
+                        Some(prev) if prev.label == label && prev.cloud_name == cloud_name => {
+                            prev.started
+                        }
+                        _ => now,
+                    };
+                    self.external_agent_stop_requested = false;
+                    self.external_agent_activity = Some(ExternalAgentActivity {
+                        label,
+                        cloud_name: cloud_name.clone(),
+                        started,
+                        last_heartbeat: now,
+                        ttl,
+                    });
+                    ok(json!({
+                        "active": true,
+                        "cloud_name": cloud_name,
+                        "ttl_secs": ttl_secs,
+                        "stop_requested": false,
+                    }))
+                } else {
+                    self.external_agent_activity = None;
+                    ok(json!({
+                        "active": false,
+                        "stop_requested": self.external_agent_stop_requested,
+                    }))
+                }
+            }
+            "pcc.measure" => self.handle_rpc_measure(id, params),
+            "pcc.draft" => self.handle_rpc_draft(id, params),
+            "pcc.save_workspace" => {
+                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'path'");
+                };
+                if path_str.trim().is_empty() {
+                    return err(-32602, "Invalid params: 'path' cannot be empty");
+                }
+                match self.save_workspace_to_path(std::path::Path::new(path_str)) {
+                    Ok(()) => {
+                        self.status_msg = format!("Saved workspace to {}", path_str);
+                        self.agent_toast = Some(("Saved workspace".into(), Instant::now()));
+                        ok(json!({ "saved": true, "path": path_str }))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
+            "pcc.load_workspace" => {
+                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+                    return err(-32602, "Invalid params: expected string 'path'");
+                };
+                if path_str.trim().is_empty() {
+                    return err(-32602, "Invalid params: 'path' cannot be empty");
+                }
+                match self.load_workspace_from_path(std::path::Path::new(path_str)) {
+                    Ok(ws) => {
+                        self.status_msg = format!("Loaded workspace from {}", path_str);
+                        self.agent_toast = Some(("Loaded workspace".into(), Instant::now()));
+                        ok(json!({
+                            "loaded": true,
+                            "path": path_str,
+                            "drafted_polylines": ws.drafted_polylines.len(),
+                            "qa_flags": ws.qa_queue.flags.len(),
+                        }))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
+            "pcc.review" => self.handle_rpc_review(id, params),
+            _ => err(-32601, "Method not found"),
+        }
+    }
+
+    pub(crate) fn expire_stale_rpc_screenshot(&mut self, timeout: Duration) {
+        let expired = self
+            .rpc_screenshot_reply
+            .as_ref()
+            .is_some_and(|(_, _, started, _)| started.elapsed() >= timeout);
+        if expired {
+            if let Some((id, _, _, reply_tx)) = self.rpc_screenshot_reply.take() {
+                let _ = reply_tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "Screenshot capture timed out" }
+                }));
+            }
+        }
+    }
+
+    pub(crate) fn poll_control_requests(&mut self, ctx: &egui::Context) {
+        self.expire_stale_rpc_screenshot(RPC_SCREENSHOT_TIMEOUT);
+        let mut envelopes = Vec::new();
+        if let Some(rx) = &self.control_rx {
+            while let Ok(env) = rx.try_recv() {
+                envelopes.push(env);
+            }
+        }
+        for env in envelopes {
+            if env.method == "pcc.screenshot" {
+                if self.rpc_screenshot_reply.is_some() {
+                    let _ = env.reply_tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": env.id,
+                        "error": { "code": -32000, "message": "Screenshot already in progress" }
+                    }));
+                    continue;
+                }
+                let out_res = env
+                    .params
+                    .get("out")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Invalid params: expected string 'out'".to_string())
+                    .and_then(|s| validate_screenshot_path(s).map_err(|e| e.to_string()));
+                match out_res {
+                    Ok(valid_path) => {
+                        self.rpc_screenshot_reply =
+                            Some((env.id, valid_path, env.enqueued_at, env.reply_tx));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::UserData::default(),
+                        ));
+                    }
+                    Err(msg) => {
+                        let _ = env.reply_tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": env.id,
+                            "error": { "code": -32602, "message": msg }
+                        }));
+                    }
+                }
+                continue;
+            }
+            if let Some(resp) = self.handle_control_rpc(env.id, &env.method, &env.params) {
+                let _ = env.reply_tx.send(resp);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_bridge::format_external_activity_label;
+    use crate::loaders::InFlightLoad;
+    use crate::test_app;
+    use crate::viewport::build_scene_lines;
+    use crate::workspace::{QaStatusFilter, WorkspaceState};
+    use pcc_core::{CloudPointGpu, LoadStreamEvent};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn control_rpc_handles_state_audit_and_view_deterministically() {
+        let mut app = test_app(false);
+        let state = app
+            .handle_control_rpc(json!(1), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(state["result"]["point_count"], 135_000);
+
+        let audit = app
+            .handle_control_rpc(json!(2), "pcc.audit", &json!({}))
+            .unwrap();
+        assert_eq!(audit["result"]["meets_uav_15_spec"], true);
+
+        let view = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.view",
+                &json!({"lens": "asprs", "camera": "top", "focus_qa": "QA-002"}),
+            )
+            .unwrap();
+        assert_eq!(view["result"]["updated"], true);
+        assert_eq!(app.color_mode, ColorMode::AsprsClass);
+        assert_eq!(app.qa_queue.active_index, 1);
+
+        let bad_qa = app
+            .handle_control_rpc(json!(4), "pcc.view", &json!({"focus_qa": "QA-999"}))
+            .unwrap();
+        assert_eq!(bad_qa["error"]["code"], -32602);
+
+        // Atomic validation: invalid camera must NOT mutate lens.
+        app.color_mode = ColorMode::Rgb;
+        let bad_combo = app
+            .handle_control_rpc(
+                json!(5),
+                "pcc.view",
+                &json!({"lens": "intensity", "camera": "bogus"}),
+            )
+            .unwrap();
+        assert_eq!(bad_combo["error"]["code"], -32602);
+        assert_eq!(app.color_mode, ColorMode::Rgb);
+
+        // Class spotlight via friendly name, numeric code, clear, and atomic invalid rejection.
+        let spot = app
+            .handle_control_rpc(json!(6), "pcc.view", &json!({"highlight_class": "poles"}))
+            .unwrap();
+        assert_eq!(spot["result"]["updated"], true);
+        assert_eq!(app.highlight_class, Some(15));
+
+        let bad_spot = app
+            .handle_control_rpc(
+                json!(7),
+                "pcc.view",
+                &json!({"lens": "elevation", "highlight_class": "bogus"}),
+            )
+            .unwrap();
+        assert_eq!(bad_spot["error"]["code"], -32602);
+        assert_eq!(app.color_mode, ColorMode::Rgb);
+        assert_eq!(app.highlight_class, Some(15));
+
+        let clear = app
+            .handle_control_rpc(json!(8), "pcc.view", &json!({"highlight_class": null}))
+            .unwrap();
+        assert_eq!(clear["result"]["updated"], true);
+        assert_eq!(app.highlight_class, None);
+        assert!(app.agent_toast.is_some());
+
+        // External AI activity indicator (`pcc.activity`) binds cloud_name, refreshes heartbeat,
+        // and sets observable `external_agent_stop_requested` when Stop is clicked.
+        let act_on = app
+            .handle_control_rpc(
+                json!(9),
+                "pcc.activity",
+                &json!({"active": true, "label": "Canopy & Tree AI · RTX 4090", "ttl_secs": 30}),
+            )
+            .unwrap();
+        assert_eq!(act_on["result"]["active"], true);
+        assert_eq!(act_on["result"]["ttl_secs"], 30);
+        assert!(app.external_agent_activity.is_some());
+        assert!(!app.external_agent_stop_requested);
+        app.cancel_active_ai();
+        assert!(app.external_agent_activity.is_none());
+        assert!(app.external_agent_stop_requested);
+
+        // Pre-flight guard blocks Roadway Extraction AI on a small 20m plot unless force:true.
+        app.cloud.source_path = Some(PathBuf::from("/tmp/small_plot.laz"));
+        app.cloud.bounds.min_local = [-10.0, -10.0, 0.0];
+        app.cloud.bounds.max_local = [10.0, 10.0, 25.0];
+        let blocked = app
+            .handle_control_rpc(json!(90), "pcc.run_ai", &json!({"workflow": "corridor"}))
+            .unwrap();
+        assert_eq!(blocked["error"]["code"], -32000);
+        assert!(blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Pre-flight mismatch"));
+        app.cloud.source_path = None;
+
+        // Batch RPC validation: reject invalid workflows/targets, accept valid batch, reject overlap.
+        let bad_wf = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.batch_submit",
+                &json!({"files": ["/tmp/a.laz"], "workflows": ["bogus"]}),
+            )
+            .unwrap();
+        assert_eq!(bad_wf["error"]["code"], -32602);
+
+        let bad_tgt = app
+            .handle_control_rpc(
+                json!(11),
+                "pcc.batch_submit",
+                &json!({"files": ["/tmp/a.laz"], "workflows": ["corridor"], "target": "mars"}),
+            )
+            .unwrap();
+        assert_eq!(bad_tgt["error"]["code"], -32602);
+
+        let status0 = app
+            .handle_control_rpc(json!(12), "pcc.batch_status", &json!({}))
+            .unwrap();
+        assert_eq!(status0["result"]["running"], false);
+        assert_eq!(status0["result"]["total"], 0);
+
+        // Simulate an already-running batch and verify overlapping submit returns -32000.
+        let (_btx, brx) = mpsc::channel();
+        app.batch_rx = Some(brx);
+        let overlap = app
+            .handle_control_rpc(
+                json!(13),
+                "pcc.batch_submit",
+                &json!({"files": ["/tmp/a.laz"], "workflows": ["canopy"]}),
+            )
+            .unwrap();
+        assert_eq!(overlap["error"]["code"], -32000);
+        app.batch_rx = None;
+
+        // Per-layer CAD overlay filtering skips hidden layers deterministically.
+        let mut ov = DxfDocument::default();
+        let o = app.cloud.origin_world;
+        ov.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]], false)
+            .unwrap();
+        ov.add_polyline(
+            "MARKING",
+            vec![[o.x, o.y + 1.0, o.z], [o.x + 5.0, o.y + 1.0, o.z]],
+            false,
+        )
+        .unwrap();
+        let all_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            Some(&ov),
+            &BTreeSet::new(),
+            true,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            &[],
+        );
+        let mut hidden = BTreeSet::new();
+        hidden.insert("CURB".to_string());
+        let filtered_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            Some(&ov),
+            &hidden,
+            true,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            &[],
+        );
+        assert!(filtered_lines.len() < all_lines.len());
+    }
+
+    #[test]
+    fn p0_rpcs_cover_class_mask_grid_measure_draft_undo_and_workspace_roundtrip() {
+        let mut app = test_app(false);
+
+        // 1. Multi-class bitmask & ground grid toggle via pcc.view (with atomic invalid rejection).
+        let view_ok = app
+            .handle_control_rpc(
+                json!(101),
+                "pcc.view",
+                &json!({"hidden_classes": [5, 6], "show_grid": false}),
+            )
+            .unwrap();
+        assert_eq!(view_ok["result"]["updated"], true);
+        assert_eq!(app.class_mask & (1u32 << 5), 0);
+        assert_eq!(app.class_mask & (1u32 << 6), 0);
+        assert_ne!(app.class_mask & (1u32 << 2), 0);
+        assert!(!app.show_grid);
+
+        // Out-of-range class code (>31) must reject atomically without mutating show_grid.
+        let view_bad = app
+            .handle_control_rpc(
+                json!(102),
+                "pcc.view",
+                &json!({"show_grid": true, "hidden_classes": [99]}),
+            )
+            .unwrap();
+        assert_eq!(view_bad["error"]["code"], -32602);
+        assert!(!app.show_grid);
+
+        // 2. Exact f64 measurement via pcc.measure (distance + polygon area).
+        let m_dist = app
+            .handle_control_rpc(
+                json!(103),
+                "pcc.measure",
+                &json!({"p1": [100.0, 200.0, 10.0], "p2": [103.0, 204.0, 11.0]}),
+            )
+            .unwrap();
+        assert!((m_dist["result"]["horiz_dist"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert!((m_dist["result"]["grade_pct"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+
+        let m_poly = app
+            .handle_control_rpc(
+                json!(104),
+                "pcc.measure",
+                &json!({"points": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 4.0, 0.0], [0.0, 4.0, 0.0]]}),
+            )
+            .unwrap();
+        assert!((m_poly["result"]["polygon_area_2d"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+
+        // 3. Manual 3D polyline drafting + Undo/Redo via pcc.draft.
+        let o = app.cloud.origin_world;
+        let d_ok = app
+            .handle_control_rpc(
+                json!(105),
+                "pcc.draft",
+                &json!({
+                    "layer": "CURB",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 12.0, o.y, o.z + 0.2]]
+                }),
+            )
+            .unwrap();
+        assert_eq!(d_ok["result"]["added"], true);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        // Invalid R12 layer name (spaces) must fail with -32602.
+        let d_bad = app
+            .handle_control_rpc(
+                json!(106),
+                "pcc.draft",
+                &json!({
+                    "layer": "BAD LAYER",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 1.0, o.y, o.z]]
+                }),
+            )
+            .unwrap();
+        assert_eq!(d_bad["error"]["code"], -32602);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        let u_res = app
+            .handle_control_rpc(json!(107), "pcc.draft", &json!({"undo": true}))
+            .unwrap();
+        assert_eq!(u_res["result"]["undone"], true);
+        assert_eq!(app.drafted_polylines.len(), 0);
+
+        let r_res = app
+            .handle_control_rpc(json!(108), "pcc.draft", &json!({"redo": true}))
+            .unwrap();
+        assert_eq!(r_res["result"]["redone"], true);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        // 4. Workspace save/load round-trip (.pcc.json).
+        let ws_path =
+            std::env::temp_dir().join(format!("pcc_ws_test_{}.pcc.json", std::process::id()));
+        let ws_str = ws_path.to_string_lossy().to_string();
+        let save_res = app
+            .handle_control_rpc(json!(109), "pcc.save_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(save_res["result"]["saved"], true);
+
+        // Reset app state, then restore from .pcc.json and verify full fidelity.
+        let mut app2 = test_app(false);
+        assert!(app2.show_grid);
+        assert_eq!(app2.drafted_polylines.len(), 0);
+        let load_res = app2
+            .handle_control_rpc(json!(110), "pcc.load_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(load_res["result"]["loaded"], true);
+        assert!(!app2.show_grid);
+        assert_eq!(app2.class_mask, app.class_mask);
+        assert_eq!(app2.drafted_polylines.len(), 1);
+        assert_eq!(app2.drafted_polylines[0].layer, "CURB");
+
+        // Reject non-.pcc.json workspace path.
+        let bad_ext = app
+            .handle_control_rpc(
+                json!(111),
+                "pcc.save_workspace",
+                &json!({"path": "/tmp/not_a_workspace.txt"}),
+            )
+            .unwrap();
+        assert_eq!(bad_ext["error"]["code"], -32000);
+
+        // Reject mismatched source_path: both Some(a) vs Some(b) AND Some(a) vs None (demo cloud).
+        let mut ws_mismatch =
+            serde_json::from_str::<WorkspaceState>(&std::fs::read_to_string(&ws_path).unwrap())
+                .unwrap();
+        ws_mismatch.source_path = Some(PathBuf::from("/tmp/cloud_b.laz"));
+        std::fs::write(&ws_path, serde_json::to_string(&ws_mismatch).unwrap()).unwrap();
+        // Loaded into demo cloud (source_path = None) must be rejected.
+        app2.cloud.source_path = None;
+        let mm_demo = app2
+            .handle_control_rpc(json!(112), "pcc.load_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(mm_demo["error"]["code"], -32000);
+        assert!(mm_demo["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source_path"));
+
+        // Loaded into different file cloud must also be rejected.
+        app2.cloud.source_path = Some(PathBuf::from("/tmp/cloud_a.laz"));
+        let mm_res = app2
+            .handle_control_rpc(json!(113), "pcc.load_workspace", &json!({"path": ws_str}))
+            .unwrap();
+        assert_eq!(mm_res["error"]["code"], -32000);
+        assert!(mm_res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source_path"));
+
+        // Direct finite check on struct-level NaN and Inf must reject with "finite".
+        let mut ws_inf = ws_mismatch;
+        ws_inf.source_path = Some(PathBuf::from("/tmp/cloud_a.laz"));
+        ws_inf.camera_yaw = f32::INFINITY;
+        let err_inf = app2.apply_workspace_state(ws_inf.clone()).unwrap_err();
+        assert!(
+            err_inf.contains("finite"),
+            "expected 'finite' error, got: {}",
+            err_inf
+        );
+        ws_inf.camera_yaw = f32::NAN;
+        let err_nan = app2.apply_workspace_state(ws_inf).unwrap_err();
+        assert!(
+            err_nan.contains("finite"),
+            "expected 'finite' error, got: {}",
+            err_nan
+        );
+
+        // Symlinked .pcc.json must be refused on load as well as save.
+        #[cfg(unix)]
+        {
+            let sym_path =
+                std::env::temp_dir().join(format!("pcc_ws_sym_{}.pcc.json", std::process::id()));
+            let _ = std::fs::remove_file(&sym_path);
+            std::os::unix::fs::symlink(&ws_path, &sym_path).unwrap();
+            let sym_res = app2
+                .handle_control_rpc(
+                    json!(114),
+                    "pcc.load_workspace",
+                    &json!({"path": sym_path.to_string_lossy()}),
+                )
+                .unwrap();
+            assert_eq!(sym_res["error"]["code"], -32000);
+            assert!(sym_res["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("symlink"));
+            let _ = std::fs::remove_file(&sym_path);
+        }
+
+        let _ = std::fs::remove_file(&ws_path);
+    }
+
+    #[test]
+    fn mcp_guardrails_cover_heartbeat_ttl_cloud_switch_force_and_streaming_class_counts() {
+        let mut app = test_app(false);
+
+        // 1. Heartbeat preserves original `started` while updating `last_heartbeat`, and cloud switch tags label.
+        let _ = app
+            .handle_control_rpc(
+                json!(301),
+                "pcc.activity",
+                &json!({"active": true, "label": "Roadway AI", "ttl_secs": 20}),
+            )
+            .unwrap();
+        let started_1 = app.external_agent_activity.as_ref().unwrap().started;
+        let orig_cloud = app.cloud.name.clone();
+        assert_eq!(
+            format_external_activity_label(
+                app.external_agent_activity.as_ref().unwrap(),
+                &orig_cloud
+            ),
+            "Roadway AI"
+        );
+        assert_eq!(
+            format_external_activity_label(
+                app.external_agent_activity.as_ref().unwrap(),
+                "other_scan.laz"
+            ),
+            format!("Roadway AI (for {})", orig_cloud)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = app
+            .handle_control_rpc(
+                json!(302),
+                "pcc.activity",
+                &json!({"active": true, "label": "Roadway AI", "ttl_secs": 20}),
+            )
+            .unwrap();
+        assert_eq!(
+            app.external_agent_activity.as_ref().unwrap().started,
+            started_1
+        );
+
+        // 2. TTL auto-expiration clears orphaned external activity cleanly.
+        let future = Instant::now() + Duration::from_secs(25);
+        app.expire_stale_external_activity(future);
+        assert!(app.external_agent_activity.is_none());
+
+        // 3. `pcc.state` surfaces `external_agent_active` and `external_agent_stop_requested`.
+        let _ = app
+            .handle_control_rpc(
+                json!(303),
+                "pcc.activity",
+                &json!({"active": true, "label": "SAT v2"}),
+            )
+            .unwrap();
+        let st1 = app
+            .handle_control_rpc(json!(304), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st1["result"]["external_agent_active"], true);
+        assert_eq!(st1["result"]["external_agent_stop_requested"], false);
+        app.cancel_active_ai();
+        let st2 = app
+            .handle_control_rpc(json!(305), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st2["result"]["external_agent_active"], false);
+        assert_eq!(st2["result"]["external_agent_stop_requested"], true);
+
+        // 4. `force: true` overrides pre-flight domain mismatch on `pcc.run_ai`.
+        app.cloud.source_path = Some(PathBuf::from("/tmp/pcc_force_override_test.laz"));
+        app.cloud.bounds.min_local = [-5.0, -5.0, 0.0];
+        app.cloud.bounds.max_local = [5.0, 5.0, 20.0];
+        let blocked = app
+            .handle_control_rpc(json!(306), "pcc.run_ai", &json!({"workflow": "corridor"}))
+            .unwrap();
+        assert_eq!(blocked["error"]["code"], -32000);
+        let forced = app
+            .handle_control_rpc(
+                json!(307),
+                "pcc.run_ai",
+                &json!({"workflow": "corridor", "force": true, "target": "local"}),
+            )
+            .unwrap();
+        assert_eq!(forced["result"]["started"], true);
+        app.narrow_ai_rx = None;
+        app.narrow_ai_started = None;
+
+        // 5. Streaming Header + Chunk accumulates `class_counts` accurately.
+        let (tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            expected_points: 3,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        tx.send(LoadStreamEvent::Header {
+            source_path: PathBuf::from("/tmp/stream_cls.laz"),
+            name: "stream_cls.laz".into(),
+            expected_points: 3,
+            origin_world: glam::DVec3::ZERO,
+            bounds: app.cloud.bounds.clone(),
+            crs: app.cloud.crs.clone(),
+            copc_node_count: None,
+        })
+        .unwrap();
+        tx.send(LoadStreamEvent::Chunk {
+            points: vec![
+                CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+                CloudPointGpu::new([1.0, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+                CloudPointGpu::new([2.0, 0.0, 5.0], 0.5, [0, 200, 0, 255], 5),
+            ],
+            has_rgb: true,
+            has_classifications: true,
+        })
+        .unwrap();
+        app.poll_background_load();
+        assert_eq!(app.class_counts[2], 2);
+        assert_eq!(app.class_counts[5], 1);
+        assert_eq!(app.class_counts[1], 0);
+        app.loading = None;
+    }
+
+    #[test]
+    fn expired_rpc_screenshot_clears_slot() {
+        let mut app = test_app(false);
+        let (tx, rx) = mpsc::channel();
+        app.rpc_screenshot_reply = Some((
+            json!(9),
+            PathBuf::from("/tmp/pcc_expire_test.png"),
+            Instant::now() - Duration::from_secs(12),
+            tx,
+        ));
+        app.expire_stale_rpc_screenshot(Duration::from_secs(10));
+        assert!(app.rpc_screenshot_reply.is_none());
+        let resp = rx.try_recv().unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
+    }
+}

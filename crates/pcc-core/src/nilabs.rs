@@ -432,9 +432,13 @@ pub fn submit_narrow_ai_job(
         req = req.header("Authorization", format!("Bearer {}", tok));
     }
 
-    let mut resp = req
-        .send_json(payload)
-        .map_err(|e| PccError::InvalidData(format!("{} job request failed: {}", workflow.display_name(), e)))?;
+    let mut resp = req.send_json(payload).map_err(|e| {
+        PccError::InvalidData(format!(
+            "{} job request failed: {}",
+            workflow.display_name(),
+            e
+        ))
+    })?;
     let body: Value = resp
         .body_mut()
         .read_json()
@@ -463,7 +467,11 @@ pub fn submit_narrow_ai_job(
             workflow.display_name(),
             job_id,
             status,
-            if is_local { "Local Workstation GPU" } else { "North Idaho Labs Cloud GPU" }
+            if is_local {
+                "Local Workstation GPU"
+            } else {
+                "North Idaho Labs Cloud GPU"
+            }
         ),
     })
 }
@@ -492,7 +500,10 @@ mod tests {
             NarrowAiWorkflow::from_str_loose("trees"),
             Some(NarrowAiWorkflow::Canopy)
         );
-        assert_eq!(NarrowAiWorkflow::Corridor.display_name(), "Roadway Extraction AI");
+        assert_eq!(
+            NarrowAiWorkflow::Corridor.display_name(),
+            "Roadway Extraction AI"
+        );
         assert_eq!(NarrowAiWorkflow::Canopy.display_name(), "Canopy & Tree AI");
     }
 
@@ -636,7 +647,12 @@ mod tests {
         let mut forest = PointCloud::demo_corridor();
         forest.has_classifications = true;
         forest.points = std::sync::Arc::new(vec![
-            crate::CloudPointGpu::new([0.0, 0.0, 10.0], 0.5, [0, 200, 0, 255], 5);
+            crate::CloudPointGpu::new(
+                [0.0, 0.0, 10.0],
+                0.5,
+                [0, 200, 0, 255],
+                5
+            );
             100
         ]);
         let pf_forest = preflight_narrow_ai(&forest, NarrowAiWorkflow::Corridor);
@@ -647,7 +663,12 @@ mod tests {
         let mut road_only = PointCloud::demo_corridor();
         road_only.has_classifications = true;
         road_only.points = std::sync::Arc::new(vec![
-            crate::CloudPointGpu::new([0.0, 0.0, 5.0], 0.5, [100, 100, 100, 255], 11);
+            crate::CloudPointGpu::new(
+                [0.0, 0.0, 5.0],
+                0.5,
+                [100, 100, 100, 255],
+                11
+            );
             100
         ]);
         let pf_road = preflight_narrow_ai(&road_only, NarrowAiWorkflow::Canopy);

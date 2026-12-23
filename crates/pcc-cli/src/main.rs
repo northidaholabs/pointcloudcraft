@@ -100,14 +100,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let mut parsed_wfs = Vec::new();
             for w in &workflows {
-                let wf = NarrowAiWorkflow::from_str_loose(w)
-                    .ok_or_else(|| format!("Unknown workflow '{}' (expected corridor|canopy)", w))?;
+                let wf = NarrowAiWorkflow::from_str_loose(w).ok_or_else(|| {
+                    format!("Unknown workflow '{}' (expected corridor|canopy)", w)
+                })?;
                 if !parsed_wfs.contains(&wf) {
                     parsed_wfs.push(wf);
                 }
             }
-            let tgt = NarrowAiTarget::from_str_loose(&target)
-                .ok_or_else(|| format!("Unknown target '{}' (expected auto|local|cloud)", target))?;
+            let tgt = NarrowAiTarget::from_str_loose(&target).ok_or_else(|| {
+                format!("Unknown target '{}' (expected auto|local|cloud)", target)
+            })?;
             let mut cfg = NarrowAiConfig::from_env();
             cfg.target = tgt;
             let items = build_batch_items(&files, &parsed_wfs);
@@ -443,59 +445,77 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         Some(p) => PointCloud::from_las_path(&p),
                         None => Ok(PointCloud::demo_corridor()),
                     };
-                    let out = cloud_res
-                        .map_err(|e| e.to_string())
-                        .and_then(|c| {
-                            if name == "pcc_audit_scan" {
-                                serde_json::to_value(audit_scan(&c)).map_err(|e| e.to_string())
-                            } else {
-                                serde_json::to_value(c.summary()).map_err(|e| e.to_string())
-                            }
-                        });
+                    let out = cloud_res.map_err(|e| e.to_string()).and_then(|c| {
+                        if name == "pcc_audit_scan" {
+                            serde_json::to_value(audit_scan(&c)).map_err(|e| e.to_string())
+                        } else {
+                            serde_json::to_value(c.summary()).map_err(|e| e.to_string())
+                        }
+                    });
                     mcp_tool_result(id, out)
                 }
-                "pcc_live_state" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.state", json!({})).map_err(|e| e.to_string()))
-                }
-                "pcc_live_audit" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.audit", json!({})).map_err(|e| e.to_string()))
-                }
-                "pcc_live_open" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_live_view" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_live_screenshot" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.screenshot", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_run_narrow_ai" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_batch_submit" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.batch_submit", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_batch_status" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.batch_status", json!({})).map_err(|e| e.to_string()))
-                }
-                "pcc_load_overlay" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.load_overlay", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_measure" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.measure", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_draft_polyline" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_save_workspace" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.save_workspace", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_load_workspace" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.load_workspace", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_review_feature" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()))
-                }
+                "pcc_live_state" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.state", json!({})).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_audit" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.audit", json!({})).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_open" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_view" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_screenshot" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.screenshot", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_run_narrow_ai" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_batch_submit" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.batch_submit", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_batch_status" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.batch_status", json!({}))
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_load_overlay" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.load_overlay", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_measure" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.measure", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_draft_polyline" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_save_workspace" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.save_workspace", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_load_workspace" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.load_workspace", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_review_feature" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()),
+                ),
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -532,8 +552,12 @@ mod tests {
 
     #[test]
     fn mcp_notifications_produce_no_reply_and_bad_json_returns_32700() {
-        assert!(handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#).is_none());
-        assert!(handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(
+            handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#).is_none()
+        );
+        assert!(
+            handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none()
+        );
 
         let err = handle_mcp_line("{not valid json").unwrap();
         assert_eq!(err["error"]["code"], -32700);
@@ -563,7 +587,8 @@ mod tests {
         .unwrap();
         assert_eq!(bad_path["error"]["code"], -32602);
 
-        let no_params = handle_mcp_line(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call"}"#).unwrap();
+        let no_params =
+            handle_mcp_line(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call"}"#).unwrap();
         assert_eq!(no_params["error"]["code"], -32602);
 
         let bad_args = handle_mcp_line(

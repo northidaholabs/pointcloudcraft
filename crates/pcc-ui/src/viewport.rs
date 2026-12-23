@@ -1,0 +1,413 @@
+use crate::workspace::QaStatusFilter;
+use eframe::egui;
+use pcc_core::{
+    feature_id_for_point, feature_id_for_polyline, CloudPointGpu, DxfDocument, DxfPoint3d,
+    DxfPolyline3d, FeatureReviewStatus, PointCloud, PointMeasurement, QaQueue, QaStatus,
+};
+use pcc_render::{
+    build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
+    ColorMode, LineVertexGpu, PointCloudRenderer, RenderParams, SliceBox,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(crate) struct ViewportCallback {
+    pub(crate) params: RenderParams,
+    pub(crate) pending_upload: Option<Arc<Vec<CloudPointGpu>>>,
+    pub(crate) clear_gpu_points: bool,
+    pub(crate) pending_chunks: Vec<Vec<CloudPointGpu>>,
+    pub(crate) pending_lod_rebuild: Option<Arc<Vec<CloudPointGpu>>>,
+    pub(crate) pending_lines: Option<Arc<[LineVertexGpu]>>,
+}
+
+impl egui_wgpu::CallbackTrait for ViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(renderer) = callback_resources.get_mut::<PointCloudRenderer>() {
+            if self.clear_gpu_points {
+                renderer.clear_points();
+            }
+            if let Some(points) = &self.pending_upload {
+                renderer.upload_points(device, points);
+            }
+            for chunk in &self.pending_chunks {
+                renderer.append_point_chunk(device, chunk);
+            }
+            if let Some(lod_src) = &self.pending_lod_rebuild {
+                renderer.rebuild_lod_vbo(device, lod_src);
+            }
+            if let Some(lines) = &self.pending_lines {
+                renderer.upload_lines(device, lines);
+            }
+            renderer.render_offscreen(device, queue, egui_encoder, &self.params);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(renderer) = callback_resources.get::<PointCloudRenderer>() {
+            renderer.blit(render_pass);
+        }
+    }
+}
+
+pub(crate) const INTERACTIVE_REFINE_DELAY: Duration = Duration::from_millis(160);
+
+pub(crate) fn is_interactive_lod_active(last_interaction: Option<Instant>, now: Instant) -> bool {
+    last_interaction.is_some_and(|t| now.saturating_duration_since(t) < INTERACTIVE_REFINE_DELAY)
+}
+
+/// Compute effective logical point size in pixels.
+/// When `auto_enabled` is true, projects the cloud's estimated world-space point spacing
+/// (`sqrt(footprint_area / point_count)`) at `cam_distance` so dense 200 m+ corridors stay
+/// crisp at close-up pole inspection while sparse scans smoothly close gaps on zoom-in.
+pub(crate) fn effective_point_size(
+    base_px: f32,
+    auto_enabled: bool,
+    cam_distance: f32,
+    cloud_min: [f32; 3],
+    cloud_max: [f32; 3],
+    point_count: usize,
+) -> f32 {
+    if !auto_enabled {
+        return base_px;
+    }
+    let dx = (cloud_max[0] - cloud_min[0]).abs().max(1.0);
+    let dy = (cloud_max[1] - cloud_min[1]).abs().max(1.0);
+    let area = (dx * dy).max(1.0);
+    let n = (point_count as f32).max(1.0);
+    let spacing_m = (area / n).sqrt().clamp(0.02, 1.5);
+    let dist = cam_distance.max(0.5);
+    let proj_px = (spacing_m / dist) * 965.0;
+    let user_scale = (base_px / 2.6).clamp(0.35, 3.2);
+    (proj_px * user_scale).clamp(1.4, 14.0)
+}
+
+/// Pick the zero-friction default lens for a newly loaded cloud so colorized scans
+/// immediately show true RGB, classified LiDAR without RGB shows ASPRS classes, and
+/// raw unclassified LiDAR shows a readable elevation ramp instead of flat gray.
+pub(crate) fn default_color_mode_for_cloud(cloud: &PointCloud) -> ColorMode {
+    if cloud.has_rgb {
+        ColorMode::Rgb
+    } else if cloud.has_classifications {
+        ColorMode::AsprsClass
+    } else {
+        ColorMode::Elevation
+    }
+}
+
+/// Build 3D overlay line segments: optional ground reference grid + imported DXF overlay +
+/// manually drafted 3D polylines + active draft/measurement rubber-band lines +
+/// DXF baseline/accepted vectors + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_scene_lines(
+    cloud: &PointCloud,
+    qa: &QaQueue,
+    slice: &SliceBox,
+    overlay_dxf: Option<&DxfDocument>,
+    hidden_layers: &BTreeSet<String>,
+    show_grid: bool,
+    drafted_polylines: &[DxfPolyline3d],
+    added_points: &[DxfPoint3d],
+    feature_reviews: &BTreeMap<String, FeatureReviewStatus>,
+    status_filter: QaStatusFilter,
+    draft_active: &[[f64; 3]],
+    measure_points: &[PointMeasurement],
+) -> Arc<[LineVertexGpu]> {
+    let mut lines = if show_grid {
+        build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local)
+    } else {
+        Vec::new()
+    };
+
+    let show_rejected = status_filter == QaStatusFilter::Rejected;
+    let keep_id = |id: &str, default_status: FeatureReviewStatus| -> bool {
+        let st = feature_reviews.get(id).copied().unwrap_or(default_status);
+        st != FeatureReviewStatus::Rejected || show_rejected
+    };
+
+    if let Some(ov) = overlay_dxf {
+        let filtered = DxfDocument {
+            polylines: ov
+                .polylines
+                .iter()
+                .filter(|pl| {
+                    !hidden_layers.contains(&pl.layer)
+                        && keep_id(
+                            &feature_id_for_polyline(&pl.layer, &pl.vertices),
+                            FeatureReviewStatus::Unreviewed,
+                        )
+                })
+                .cloned()
+                .collect(),
+            points: ov
+                .points
+                .iter()
+                .filter(|pt| {
+                    !hidden_layers.contains(&pt.layer)
+                        && keep_id(
+                            &feature_id_for_point(&pt.layer, pt.pos),
+                            FeatureReviewStatus::Unreviewed,
+                        )
+                })
+                .cloned()
+                .collect(),
+        };
+        lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
+    }
+
+    if !drafted_polylines.is_empty() || !added_points.is_empty() {
+        let draft_doc = DxfDocument {
+            polylines: drafted_polylines
+                .iter()
+                .filter(|pl| {
+                    !hidden_layers.contains(&pl.layer)
+                        && keep_id(
+                            &feature_id_for_polyline(&pl.layer, &pl.vertices),
+                            FeatureReviewStatus::Verified,
+                        )
+                })
+                .cloned()
+                .collect(),
+            points: added_points
+                .iter()
+                .filter(|pt| {
+                    !hidden_layers.contains(&pt.layer)
+                        && keep_id(
+                            &feature_id_for_point(&pt.layer, pt.pos),
+                            FeatureReviewStatus::Verified,
+                        )
+                })
+                .cloned()
+                .collect(),
+        };
+        lines.extend(build_dxf_overlay_lines(&draft_doc, cloud.origin_world));
+    }
+
+    if draft_active.len() >= 2 {
+        let o = cloud.origin_world;
+        for seg in draft_active.windows(2) {
+            let a = [
+                (seg[0][0] - o.x) as f32,
+                (seg[0][1] - o.y) as f32,
+                (seg[0][2] - o.z) as f32 + 0.05,
+            ];
+            let b = [
+                (seg[1][0] - o.x) as f32,
+                (seg[1][1] - o.y) as f32,
+                (seg[1][2] - o.z) as f32 + 0.05,
+            ];
+            push_segment_lines(&mut lines, a, b, [0.18, 0.92, 0.98, 1.0], false);
+        }
+    }
+
+    if measure_points.len() >= 2 {
+        for seg in measure_points.windows(2) {
+            let a = [
+                seg[0].local_xyz[0],
+                seg[0].local_xyz[1],
+                seg[0].local_xyz[2] + 0.05,
+            ];
+            let b = [
+                seg[1].local_xyz[0],
+                seg[1].local_xyz[1],
+                seg[1].local_xyz[2] + 0.05,
+            ];
+            push_segment_lines(&mut lines, a, b, [1.0, 0.88, 0.18, 1.0], false);
+        }
+    }
+
+    if let Ok(doc) = DxfDocument::from_cloud_and_qa(cloud, qa) {
+        if hidden_layers.is_empty() {
+            lines.extend(build_dxf_overlay_lines(&doc, cloud.origin_world));
+        } else {
+            let filtered = DxfDocument {
+                polylines: doc
+                    .polylines
+                    .into_iter()
+                    .filter(|pl| !hidden_layers.contains(&pl.layer))
+                    .collect(),
+                points: doc
+                    .points
+                    .into_iter()
+                    .filter(|pt| !hidden_layers.contains(&pt.layer))
+                    .collect(),
+            };
+            lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
+        }
+    }
+
+    // Draw pending & rejected QA polylines directly over the cloud (accepted ones are in `doc`).
+    for flag in &qa.flags {
+        if flag.polyline_local.len() < 2
+            || flag.status == QaStatus::Accepted
+            || hidden_layers.contains(&flag.layer)
+        {
+            continue;
+        }
+        let dashed = flag.layer.starts_with("SUGGEST_");
+        let col = match flag.status {
+            QaStatus::Pending => [0.96, 0.70, 0.16, 1.0],
+            QaStatus::Rejected => [0.92, 0.34, 0.34, 0.55],
+            QaStatus::Accepted => unreachable!(),
+        };
+        for seg in flag.polyline_local.windows(2) {
+            push_segment_lines(
+                &mut lines,
+                [seg[0][0], seg[0][1], seg[0][2] + 0.04],
+                [seg[1][0], seg[1][1], seg[1][2] + 0.04],
+                col,
+                dashed,
+            );
+        }
+    }
+
+    lines.extend(build_slice_box_lines(slice));
+    Arc::from(lines)
+}
+
+pub(crate) fn compute_class_counts(points: &[CloudPointGpu]) -> [usize; 32] {
+    let mut counts = [0usize; 32];
+    for p in points {
+        counts[p.classification().min(31) as usize] += 1;
+    }
+    counts
+}
+
+pub(crate) fn asprs_class_name(code: u8) -> &'static str {
+    match code {
+        0 => "Never Classified",
+        1 => "Unclassified",
+        2 => "Ground",
+        3 => "Low Veg",
+        4 => "Med Veg",
+        5 => "High Veg",
+        6 => "Building",
+        7 => "Low Point / Noise",
+        9 => "Water",
+        10 => "Rail",
+        11 => "Road",
+        13 => "Wire Guard",
+        14 => "Wire Conductor",
+        15 => "Pole / Tower",
+        17 => "Bridge Deck",
+        18 => "High Noise",
+        _ => "Class",
+    }
+}
+
+pub(crate) fn format_compact_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{}", n)
+    }
+}
+
+pub(crate) fn cloud_is_unclassified_only(counts: &[usize; 32]) -> bool {
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return false;
+    }
+    counts[2..].iter().all(|&c| c == 0)
+}
+
+pub(crate) fn visible_points_for_mask(counts: &[usize; 32], mask: u32) -> usize {
+    counts
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| (mask & (1u32 << (*c as u32))) != 0)
+        .map(|(_, &n)| n)
+        .sum()
+}
+
+pub(crate) const DRAFT_LAYERS: &[&str] =
+    &["CURB", "EDGE_OF_PAVEMENT", "CENTERLINE", "FENCE", "UTILITY"];
+
+pub(crate) const DROP_POINT_LAYERS: &[&str] = &["POLE", "SIGN", "UTILITY"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_point_size_scales_with_zoom_and_respects_toggle() {
+        let min = [-40.0, -13.5, 0.0];
+        let max = [40.0, 13.5, 7.5];
+        let far = effective_point_size(2.6, true, 120.0, min, max, 135_000);
+        let mid = effective_point_size(2.6, true, 40.0, min, max, 135_000);
+        let near = effective_point_size(2.6, true, 12.0, min, max, 135_000);
+        assert!(far < mid && mid < near);
+        assert!(far >= 1.4 && near <= 14.0);
+
+        // Dense 200m Boreas mobile-LiDAR corridor (19.65M pts) at 12 m pole inspection must stay
+        // crisp (< 5.0 px), NOT blow up into 15+ px polka-dot blobs!
+        let boreas_close = effective_point_size(
+            2.6,
+            true,
+            12.0,
+            [-155.0, -36.5, -0.5],
+            [48.4, 169.6, 16.1],
+            19_653_820,
+        );
+        assert!(
+            (2.0..=5.0).contains(&boreas_close),
+            "dense 200m corridor at 12 m should stay crisp, got {}",
+            boreas_close
+        );
+
+        // Disabled auto mode returns the exact manual slider value.
+        assert_eq!(
+            effective_point_size(3.5, false, 12.0, min, max, 135_000),
+            3.5
+        );
+        assert_eq!(
+            effective_point_size(3.5, false, 200.0, min, max, 135_000),
+            3.5
+        );
+    }
+
+    #[test]
+    fn interactive_lod_activates_during_drag_and_refines_after_delay() {
+        let t0 = Instant::now();
+        assert!(!is_interactive_lod_active(None, t0));
+        assert!(is_interactive_lod_active(
+            Some(t0),
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!is_interactive_lod_active(
+            Some(t0),
+            t0 + INTERACTIVE_REFINE_DELAY + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn class_counts_detect_unclassified_scans_and_zero_visible_state() {
+        let mut counts = [0usize; 32];
+        counts[1] = 80_470_659;
+        assert!(cloud_is_unclassified_only(&counts));
+        assert_eq!(format_compact_count(80_470_659), "80.5M");
+        assert_eq!(format_compact_count(42_100), "42.1k");
+        assert_eq!(format_compact_count(512), "512");
+        assert_eq!(visible_points_for_mask(&counts, u32::MAX), 80_470_659);
+        assert_eq!(visible_points_for_mask(&counts, 1u32 << 2), 0);
+
+        counts[2] = 1_000;
+        assert!(!cloud_is_unclassified_only(&counts));
+        assert_eq!(visible_points_for_mask(&counts, 1u32 << 2), 1_000);
+    }
+}

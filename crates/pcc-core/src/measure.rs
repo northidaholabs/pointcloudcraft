@@ -180,24 +180,18 @@ mod tests {
     #[test]
     fn ray_picker_selects_front_point_and_respects_class_mask_and_slice_box() {
         let pts = vec![
-            CloudPointGpu::new([0.0, 5.0, 0.0], 0.5, [255, 0, 0, 255], 5),  // Veg (front)
+            CloudPointGpu::new([0.0, 5.0, 0.0], 0.5, [255, 0, 0, 255], 5), // Veg (front)
             CloudPointGpu::new([0.0, 10.0, 0.0], 0.5, [0, 255, 0, 255], 2), // Ground (behind)
             CloudPointGpu::new([50.0, 5.0, 0.0], 0.5, [0, 0, 255, 255], 2), // Off-ray
         ];
         // All classes visible -> picks front Veg point (idx 0).
-        let (idx, _) = pick_nearest_point_to_ray(
-            &pts,
-            [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            0.02,
-            u32::MAX,
-            None,
-        )
-        .unwrap();
+        let (idx, _) =
+            pick_nearest_point_to_ray(&pts, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.02, u32::MAX, None)
+                .unwrap();
         assert_eq!(idx, 0);
 
         // Hide Class 5 (Veg) -> picks Ground point behind it (idx 1).
-        let mask_no_veg = u32::MAX & !(1u32 << 5);
+        let mask_no_veg = !(1u32 << 5);
         let (idx2, _) = pick_nearest_point_to_ray(
             &pts,
             [0.0, 0.0, 0.0],
@@ -233,15 +227,9 @@ mod tests {
             CloudPointGpu::new([0.2, 109.0, 0.0], 0.5, [0, 0, 255, 255], 2),
             CloudPointGpu::new([0.0, 114.0, 0.0], 0.5, [255, 255, 0, 255], 2),
         ];
-        let (idx, _) = pick_nearest_point_to_ray(
-            &pts,
-            [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            0.02,
-            u32::MAX,
-            None,
-        )
-        .unwrap();
+        let (idx, _) =
+            pick_nearest_point_to_ray(&pts, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.02, u32::MAX, None)
+                .unwrap();
         assert_eq!(idx, 0);
     }
 }

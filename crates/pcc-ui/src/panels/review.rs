@@ -1,0 +1,420 @@
+use crate::workspace::{qa_flag_is_visible, QaStatusFilter, ReviewFeatureItem, ReviewTab};
+use crate::PccApp;
+use eframe::egui;
+use pcc_core::{FeatureOrigin, FeatureReviewStatus, QaQueue, QaStatus};
+use std::collections::BTreeMap;
+
+impl PccApp {
+    pub(crate) fn draw_review_panel(&mut self, ctx: &egui::Context) {
+        if self.show_qa {
+            egui::SidePanel::right("pcc_qa_panel")
+                .default_width(285.0)
+                .show(ctx, |ui| {
+                    let (pending, accepted, rejected) = self.qa_queue.counts();
+                    let total = self.qa_queue.flags.len().max(1);
+                    let progress = (accepted + rejected) as f32 / total as f32;
+
+                    ui.horizontal(|ui| {
+                        ui.heading("Punchcard Review");
+                    });
+                    let all_feat_count = self.all_review_features().len();
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.review_tab,
+                            ReviewTab::QaFlags,
+                            format!("QA Flags ({})", self.qa_queue.flags.len()),
+                        );
+                        ui.selectable_value(
+                            &mut self.review_tab,
+                            ReviewTab::AllFeatures,
+                            format!("All Features ({})", all_feat_count),
+                        );
+                    });
+                    // Build unified layer counts from CAD overlay (polylines + points) + added + QA flags so
+                    // layer checkboxes filter 3D lines, 3D pole/sign beacons, AND QA pins/cards together.
+                    let mut layer_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+                    if let Some(ov) = &self.overlay_dxf {
+                        for pl in &ov.polylines {
+                            layer_counts.entry(pl.layer.clone()).or_default().0 += 1;
+                        }
+                        for pt in &ov.points {
+                            layer_counts.entry(pt.layer.clone()).or_default().1 += 1;
+                        }
+                    }
+                    for pt in &self.added_points {
+                        layer_counts.entry(pt.layer.clone()).or_default().1 += 1;
+                    }
+                    for pl in &self.drafted_polylines {
+                        layer_counts.entry(pl.layer.clone()).or_default().0 += 1;
+                    }
+                    for f in &self.qa_queue.flags {
+                        layer_counts.entry(f.layer.clone()).or_default().2 += 1;
+                    }
+                    if !layer_counts.is_empty() {
+                        let total_pl: usize = layer_counts.values().map(|(p, _, _)| *p).sum();
+                        let total_pts: usize = layer_counts.values().map(|(_, pt, _)| *pt).sum();
+                        let mut clear_dxf = false;
+                        let mut clear_qa = false;
+                        let mut layers_changed = false;
+                        egui::CollapsingHeader::new(format!(
+                            "CAD & QA Layer Filters ({} layers · {} lines · {} pts)",
+                            layer_counts.len(),
+                            total_pl,
+                            total_pts
+                        ))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("All").clicked() {
+                                    self.overlay_hidden_layers.clear();
+                                    layers_changed = true;
+                                }
+                                if ui.small_button("None").clicked() {
+                                    self.overlay_hidden_layers =
+                                        layer_counts.keys().cloned().collect();
+                                    layers_changed = true;
+                                }
+                                if self.overlay_dxf.is_some()
+                                    && ui.small_button("Clear DXF").clicked()
+                                {
+                                    clear_dxf = true;
+                                }
+                                if !self.qa_queue.flags.is_empty()
+                                    && ui.small_button("Clear QA").clicked()
+                                {
+                                    clear_qa = true;
+                                }
+                            });
+                            for (layer, (pl_cnt, pt_cnt, qa_cnt)) in &layer_counts {
+                                let mut visible = !self.overlay_hidden_layers.contains(layer);
+                                let mut parts = Vec::new();
+                                if *pl_cnt > 0 {
+                                    parts.push(format!("{} lines", pl_cnt));
+                                }
+                                if *pt_cnt > 0 {
+                                    parts.push(format!("{} pts", pt_cnt));
+                                }
+                                if *qa_cnt > 0 {
+                                    parts.push(format!("{} QA", qa_cnt));
+                                }
+                                let label = format!("{} ({})", layer, parts.join(" · "));
+                                if ui.checkbox(&mut visible, label).changed() {
+                                    if visible {
+                                        self.overlay_hidden_layers.remove(layer);
+                                    } else {
+                                        self.overlay_hidden_layers.insert(layer.clone());
+                                    }
+                                    layers_changed = true;
+                                }
+                            }
+                        });
+                        if clear_dxf {
+                            self.overlay_dxf = None;
+                            self.overlay_hidden_layers.clear();
+                            self.status_msg = "Cleared CAD DXF overlay".into();
+                            self.refresh_lines();
+                        }
+                        if clear_qa {
+                            self.qa_queue = QaQueue::default();
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            self.status_msg = "Cleared Glass-Box QA queue".into();
+                            self.refresh_lines();
+                        }
+                        if !clear_dxf && !clear_qa && layers_changed {
+                            self.refresh_lines();
+                        }
+                        ui.separator();
+                    }
+                    let mut filter_changed = false;
+                    ui.horizontal(|ui| {
+                        filter_changed |= ui
+                            .selectable_value(&mut self.qa_status_filter, QaStatusFilter::All, "All")
+                            .changed();
+                        filter_changed |= ui
+                            .selectable_value(
+                                &mut self.qa_status_filter,
+                                QaStatusFilter::Pending,
+                                "Unrev",
+                            )
+                            .changed();
+                        filter_changed |= ui
+                            .selectable_value(
+                                &mut self.qa_status_filter,
+                                QaStatusFilter::Accepted,
+                                "Ok",
+                            )
+                            .changed();
+                        filter_changed |= ui
+                            .selectable_value(
+                                &mut self.qa_status_filter,
+                                QaStatusFilter::Rejected,
+                                "Rej",
+                            )
+                            .changed();
+                    });
+                    if filter_changed {
+                        self.refresh_lines();
+                    }
+
+                    if self.review_tab == ReviewTab::QaFlags {
+                    ui.add(egui::ProgressBar::new(progress).text(format!(
+                        "{}/{} QA reviewed · {} pending",
+                        accepted + rejected,
+                        self.qa_queue.flags.len(),
+                        pending
+                    )));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("[A] Accept · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point")
+                            .small()
+                            .weak(),
+                    );
+                    ui.separator();
+
+                    let mut clicked_idx = None;
+                    let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                    let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
+                    egui::ScrollArea::vertical()
+                        .id_salt("pcc_qa_scroll")
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                    for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
+                        if !qa_flag_is_visible(
+                            flag,
+                            &self.overlay_hidden_layers,
+                            self.qa_status_filter,
+                        ) {
+                            continue;
+                        }
+                        let selected = idx == self.qa_queue.active_index;
+                        let (badge, color) = match flag.status {
+                            QaStatus::Pending => ("PENDING", egui::Color32::from_rgb(245, 175, 42)),
+                            QaStatus::Accepted => ("ACCEPTED", egui::Color32::from_rgb(66, 210, 125)),
+                            QaStatus::Rejected => ("REJECTED", egui::Color32::from_rgb(235, 86, 86)),
+                        };
+                        let frame_bg = if selected {
+                            egui::Color32::from_rgb(30, 42, 62)
+                        } else {
+                            egui::Color32::from_rgb(20, 24, 33)
+                        };
+                        let resp = egui::Frame::NONE
+                            .fill(frame_bg)
+                            .stroke(egui::Stroke::new(
+                                if selected { 1.5_f32 } else { 1.0_f32 },
+                                if selected {
+                                    color
+                                } else {
+                                    egui::Color32::from_rgb(38, 44, 58)
+                                },
+                            ))
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(badge).small().strong().color(color),
+                                    );
+                                    ui.strong(&flag.layer);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{:.0}%",
+                                                    flag.confidence * 100.0
+                                                ))
+                                                .small()
+                                                .weak(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(&flag.reason)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(190, 200, 214)),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if selected && want_scroll {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if resp.clicked() {
+                            clicked_idx = Some(idx);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    });
+                    if let Some(idx) = clicked_idx {
+                        self.qa_queue.active_index = idx;
+                        self.focus_active_qa();
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("+ Accept (A)")
+                                    .fill(egui::Color32::from_rgb(28, 92, 58)),
+                            )
+                            .clicked()
+                            && self.set_active_qa_status_with_undo(QaStatus::Accepted)
+                        {
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("x Reject (R)")
+                                    .fill(egui::Color32::from_rgb(112, 38, 42)),
+                            )
+                            .clicked()
+                            && self.set_active_qa_status_with_undo(QaStatus::Rejected)
+                        {
+                            self.refresh_lines();
+                            self.focus_active_qa();
+                        }
+                    });
+                    } else {
+                        // All Features Punchcard Tab
+                        let summary = self.layer_punchcard_summary();
+                        let vis_features = self.visible_review_features();
+                        let (tot_all, tot_ver, tot_rej) = summary.values().fold(
+                            (0usize, 0usize, 0usize),
+                            |(t, v, r), s| (t + s.total, v + s.verified, r + s.rejected),
+                        );
+                        let feat_prog = (tot_ver + tot_rej) as f32 / tot_all.max(1) as f32;
+                        ui.add(egui::ProgressBar::new(feat_prog).text(format!(
+                            "{}/{} punched ({} ok · {} rej)",
+                            tot_ver + tot_rej,
+                            tot_all,
+                            tot_ver,
+                            tot_rej
+                        )));
+                        ui.label(
+                            egui::RichText::new("[A] Verify · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point")
+                                .small()
+                                .weak(),
+                        );
+                        ui.separator();
+
+                        let mut clicked_feat: Option<ReviewFeatureItem> = None;
+                        let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                        let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
+                        let cap = vis_features.len().min(400);
+                        egui::ScrollArea::vertical()
+                            .id_salt("pcc_features_scroll")
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                for item in &vis_features[..cap] {
+                                    let selected = self
+                                        .active_feature_id
+                                        .as_deref()
+                                        == Some(item.id.as_str());
+                                    let (badge, color) = match item.status {
+                                        FeatureReviewStatus::Unreviewed => {
+                                            ("UNREV", egui::Color32::from_rgb(148, 172, 210))
+                                        }
+                                        FeatureReviewStatus::Verified => {
+                                            ("OK", egui::Color32::from_rgb(66, 210, 125))
+                                        }
+                                        FeatureReviewStatus::Rejected => {
+                                            ("REJ", egui::Color32::from_rgb(235, 86, 86))
+                                        }
+                                    };
+                                    let frame_bg = if selected {
+                                        egui::Color32::from_rgb(30, 46, 70)
+                                    } else {
+                                        egui::Color32::from_rgb(20, 24, 33)
+                                    };
+                                    let resp = egui::Frame::NONE
+                                        .fill(frame_bg)
+                                        .stroke(egui::Stroke::new(
+                                            if selected { 1.5_f32 } else { 1.0_f32 },
+                                            if selected {
+                                                color
+                                            } else {
+                                                egui::Color32::from_rgb(38, 44, 58)
+                                            },
+                                        ))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(badge)
+                                                        .small()
+                                                        .strong()
+                                                        .color(color),
+                                                );
+                                                ui.strong(&item.label);
+                                                if item.origin == FeatureOrigin::AddedByHuman {
+                                                    ui.label(
+                                                        egui::RichText::new("HUMAN")
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(120, 220, 255)),
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if selected && want_scroll {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if resp.clicked() {
+                                        clicked_feat = Some(item.clone());
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                if vis_features.len() > cap {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Showing first {} of {} — uncheck large layers (e.g. CURB) to narrow",
+                                            cap,
+                                            vis_features.len()
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                            });
+                        if let Some(item) = clicked_feat {
+                            self.focus_review_feature(&item);
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("+ Verify (A)")
+                                        .fill(egui::Color32::from_rgb(28, 92, 58)),
+                                )
+                                .clicked()
+                            {
+                                self.punch_active_feature(FeatureReviewStatus::Verified);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("x Reject (R)")
+                                        .fill(egui::Color32::from_rgb(112, 38, 42)),
+                                )
+                                .clicked()
+                            {
+                                self.punch_active_feature(FeatureReviewStatus::Rejected);
+                            }
+                            if ui.small_button("<").on_hover_text("Previous (Backspace)").clicked() {
+                                self.step_visible_review(-1);
+                            }
+                            if ui.small_button(">").on_hover_text("Next (Space)").clicked() {
+                                self.step_visible_review(1);
+                            }
+                        });
+                    }
+                });
+        }
+    }
+}

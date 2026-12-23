@@ -76,9 +76,7 @@ impl QaQueue {
         let arr = doc
             .get("flagged")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                PccError::InvalidData("qa_flags.json missing 'flagged' array".into())
-            })?;
+            .ok_or_else(|| PccError::InvalidData("qa_flags.json missing 'flagged' array".into()))?;
         let mut flags = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
             let layer = item

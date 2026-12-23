@@ -388,11 +388,7 @@ impl DxfDocument {
         writeln!(w, "0\nENDTAB")?;
         writeln!(w, "0\nTABLE\n2\nLAYER\n70\n{}", layers.len())?;
         for layer in &layers {
-            writeln!(
-                w,
-                "0\nLAYER\n2\n{}\n70\n0\n62\n7\n6\nCONTINUOUS",
-                layer
-            )?;
+            writeln!(w, "0\nLAYER\n2\n{}\n70\n0\n62\n7\n6\nCONTINUOUS", layer)?;
         }
         writeln!(w, "0\nENDTAB\n0\nENDSEC")?;
 
@@ -433,7 +429,10 @@ mod tests {
         let mut doc = DxfDocument::default();
         doc.add_polyline(
             "PAVEMENT_EDGE",
-            vec![[2415160.0, 1842595.2, 650.05], [2415240.0, 1842595.2, 650.06]],
+            vec![
+                [2415160.0, 1842595.2, 650.05],
+                [2415240.0, 1842595.2, 650.06],
+            ],
             false,
         )
         .unwrap();
@@ -458,7 +457,7 @@ mod tests {
         let mut in_ltype = false;
         let mut in_layer = false;
         let mut in_entities = false;
-        for pair in lines.chunks_exact(2) {
+        for pair in lines.as_chunks::<2>().0 {
             let (code, val) = (pair[0].trim(), pair[1].trim());
             match (code, val) {
                 ("0", "LTYPE") => {
@@ -536,7 +535,11 @@ mod tests {
         let mut doc = DxfDocument::default();
         doc.add_polyline(
             "CURB",
-            vec![[100.5, 200.25, 10.0], [110.5, 200.25, 10.2], [120.5, 205.0, 10.4]],
+            vec![
+                [100.5, 200.25, 10.0],
+                [110.5, 200.25, 10.2],
+                [120.5, 205.0, 10.4],
+            ],
             false,
         )
         .unwrap();

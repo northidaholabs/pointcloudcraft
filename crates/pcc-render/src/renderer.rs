@@ -50,7 +50,10 @@ impl ViewFrustum {
 /// Partition a point cloud into spatial-friendly VBO slices that strictly respect `max_buffer_bytes`
 /// (avoiding wgpu's 256 MiB default `max_buffer_size` validation panic on >12M-pt clouds).
 /// Caps chunks at 10 MiB (~524k pts) so per-chunk AABB frustum culling skips off-screen blocks cleanly.
-pub fn plan_vbo_chunks(total_points: usize, max_buffer_bytes: u64) -> Result<Vec<Range<usize>>, String> {
+pub fn plan_vbo_chunks(
+    total_points: usize,
+    max_buffer_bytes: u64,
+) -> Result<Vec<Range<usize>>, String> {
     let stride = std::mem::size_of::<CloudPointGpu>() as u64;
     let max_pts_per_chunk = (max_buffer_bytes / stride) as usize;
     if max_pts_per_chunk == 0 {
@@ -167,15 +170,38 @@ impl RenderCacheKey {
     fn new(params: &RenderParams, scene_revision: u64) -> Self {
         let cols = params.view_proj.to_cols_array_2d();
         let view_proj = [
-            [cols[0][0].to_bits(), cols[0][1].to_bits(), cols[0][2].to_bits(), cols[0][3].to_bits()],
-            [cols[1][0].to_bits(), cols[1][1].to_bits(), cols[1][2].to_bits(), cols[1][3].to_bits()],
-            [cols[2][0].to_bits(), cols[2][1].to_bits(), cols[2][2].to_bits(), cols[2][3].to_bits()],
-            [cols[3][0].to_bits(), cols[3][1].to_bits(), cols[3][2].to_bits(), cols[3][3].to_bits()],
+            [
+                cols[0][0].to_bits(),
+                cols[0][1].to_bits(),
+                cols[0][2].to_bits(),
+                cols[0][3].to_bits(),
+            ],
+            [
+                cols[1][0].to_bits(),
+                cols[1][1].to_bits(),
+                cols[1][2].to_bits(),
+                cols[1][3].to_bits(),
+            ],
+            [
+                cols[2][0].to_bits(),
+                cols[2][1].to_bits(),
+                cols[2][2].to_bits(),
+                cols[2][3].to_bits(),
+            ],
+            [
+                cols[3][0].to_bits(),
+                cols[3][1].to_bits(),
+                cols[3][2].to_bits(),
+                cols[3][3].to_bits(),
+            ],
         ];
         Self {
             scene_revision,
             view_proj,
-            viewport_size: [params.viewport_size[0].max(1), params.viewport_size[1].max(1)],
+            viewport_size: [
+                params.viewport_size[0].max(1),
+                params.viewport_size[1].max(1),
+            ],
             point_size_bits: params.point_size.to_bits(),
             color_mode: params.color_mode as u32,
             highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
@@ -247,14 +273,26 @@ pub fn build_ground_grid(min_local: [f32; 3], max_local: [f32; 3]) -> Vec<LineVe
     for i in 0..=nx {
         let x = x0 + i as f32 * step_x;
         let col = if i % 5 == 0 { major_col } else { minor_col };
-        out.push(LineVertexGpu { pos: [x, y0, z], color: col });
-        out.push(LineVertexGpu { pos: [x, y1, z], color: col });
+        out.push(LineVertexGpu {
+            pos: [x, y0, z],
+            color: col,
+        });
+        out.push(LineVertexGpu {
+            pos: [x, y1, z],
+            color: col,
+        });
     }
     for j in 0..=ny {
         let y = y0 + j as f32 * step_y;
         let col = if j % 5 == 0 { major_col } else { minor_col };
-        out.push(LineVertexGpu { pos: [x0, y, z], color: col });
-        out.push(LineVertexGpu { pos: [x1, y, z], color: col });
+        out.push(LineVertexGpu {
+            pos: [x0, y, z],
+            color: col,
+        });
+        out.push(LineVertexGpu {
+            pos: [x1, y, z],
+            color: col,
+        });
     }
     out
 }
@@ -395,14 +433,29 @@ pub fn build_slice_box_lines(slice: &SliceBox) -> Vec<LineVertexGpu> {
         [x0, y1, z1],
     ];
     let edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     ];
     let mut out = Vec::with_capacity(24);
     for (a, b) in edges {
-        out.push(LineVertexGpu { pos: corners[a], color: c });
-        out.push(LineVertexGpu { pos: corners[b], color: c });
+        out.push(LineVertexGpu {
+            pos: corners[a],
+            color: c,
+        });
+        out.push(LineVertexGpu {
+            pos: corners[b],
+            color: c,
+        });
     }
     out
 }
@@ -763,20 +816,19 @@ impl PointCloudRenderer {
                     },
                 ],
             });
-        let compute_chunk_bgl =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("pcc_cs_chunk_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let compute_chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pcc_cs_chunk_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let cs_clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pcc_cs_clear_layout"),
             bind_group_layouts: &[&compute_global_bgl],
@@ -1259,8 +1311,18 @@ impl PointCloudRenderer {
             z_max: params.z_max,
             slice_enabled: if params.slice.enabled { 1 } else { 0 },
             highlight_class: params.highlight_class.map(u32::from).unwrap_or(u32::MAX),
-            slice_min: [params.slice.min[0], params.slice.min[1], params.slice.min[2], 0.0],
-            slice_max: [params.slice.max[0], params.slice.max[1], params.slice.max[2], 0.0],
+            slice_min: [
+                params.slice.min[0],
+                params.slice.min[1],
+                params.slice.min[2],
+                0.0,
+            ],
+            slice_max: [
+                params.slice.max[0],
+                params.slice.max[1],
+                params.slice.max[2],
+                0.0,
+            ],
             class_mask: params.class_mask,
             _pad1: 0,
             _pad2: 0,
@@ -1628,11 +1690,13 @@ mod tests {
     #[test]
     fn headless_wgpu_renders_demo_corridor_and_3d_overlay_to_non_blank_pixels() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        })) else {
+        let Some(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
             // Skip only if host has zero GPU and zero software Vulkan/llvmpipe adapter.
             return;
         };
@@ -1716,7 +1780,9 @@ mod tests {
         assert_eq!((w, h), (320, 240));
         // Background clear color is dark slate (~37, 41, 48 in sRGB); verify >1,000 foreground pixels drew.
         let non_bg = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 55 || px[1] > 55 || px[2] > 60)
             .count();
         assert!(
@@ -1737,7 +1803,9 @@ mod tests {
         let (_, _, rgba_spot) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
         assert_ne!(rgba, rgba_spot);
         let orange_pixels = rgba_spot
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 200 && px[1] > 120 && px[2] < 130)
             .count();
         assert!(
@@ -1754,7 +1822,9 @@ mod tests {
         queue.submit(Some(enc_cs.finish()));
         let (_, _, rgba_cs) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
         let cs_non_bg = rgba_cs
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 55 || px[1] > 55 || px[2] > 60)
             .count();
         assert!(
@@ -1850,11 +1920,13 @@ mod tests {
     #[test]
     fn headless_compute_occludes_rear_wall_at_close_zoom_and_edl_adds_depth_contrast() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        })) else {
+        let Some(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
             return;
         };
         let (device, queue) = block_on_simple(adapter.request_device(
@@ -1938,7 +2010,11 @@ mod tests {
                 }
             }
         }
-        assert!(red_center > 2_000, "expected solid red front wall, got {}", red_center);
+        assert!(
+            red_center > 2_000,
+            "expected solid red front wall, got {}",
+            red_center
+        );
         assert_eq!(
             blue_bleed, 0,
             "rear blue wall bled through front red wall in compute mode ({} pixels)",
@@ -1990,13 +2066,33 @@ mod tests {
 
         let flat_px = run_blit(&mut renderer, 0.0);
         let edl_px = run_blit(&mut renderer, 0.6);
-        assert_ne!(flat_px, edl_px, "EDL=0.6 must modify depth-step shading vs EDL=0.0");
+        assert_ne!(
+            flat_px, edl_px,
+            "EDL=0.6 must modify depth-step shading vs EDL=0.0"
+        );
         // Corner (0, 0) is background sky — EDL must leave it identical.
-        assert_eq!(&flat_px[0..4], &edl_px[0..4], "EDL must not alter background sky");
+        assert_eq!(
+            &flat_px[0..4],
+            &edl_px[0..4],
+            "EDL must not alter background sky"
+        );
         // Verify EDL darkens crevices (total luminance strictly lower with EDL on).
-        let sum_flat: u64 = flat_px.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
-        let sum_edl: u64 = edl_px.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
-        assert!(sum_edl < sum_flat, "EDL should darken depth discontinuities");
+        let sum_flat: u64 = flat_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+            .sum();
+        let sum_edl: u64 = edl_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+            .sum();
+        assert!(
+            sum_edl < sum_flat,
+            "EDL should darken depth discontinuities"
+        );
 
         // 3. Matrix test: EVERY combination of (use_compute × interactive_lod × edl × point_size)
         // must render cleanly without panics, validation errors, or pipeline mismatch.
@@ -2024,9 +2120,12 @@ mod tests {
                                 pt_px
                             );
                         }
-                        let (_, _, out) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+                        let (_, _, out) =
+                            renderer.readback_offscreen_rgba(&device, &queue).unwrap();
                         let non_bg = out
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
                             .count();
                         assert!(
@@ -2061,7 +2160,9 @@ mod tests {
         assert_eq!(renderer.render_pass_count(), before_prog + 2);
         let (_, _, prog_rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
         let prog_non_bg = prog_rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
             .count();
         assert!(
@@ -2074,13 +2175,15 @@ mod tests {
         for use_compute in [false, true] {
             let mut masked = params;
             masked.use_compute_raster = use_compute;
-            masked.class_mask = u32::MAX & !(1u32 << 6);
+            masked.class_mask = !(1u32 << 6);
             let mut em = device.create_command_encoder(&Default::default());
             renderer.render_offscreen(&device, &queue, &mut em, &masked);
             queue.submit(Some(em.finish()));
             let (_, _, masked_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
             let visible_wall_px = masked_px
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
                 .count();
             assert_eq!(
@@ -2092,13 +2195,15 @@ mod tests {
             // Positive control: hiding an unrelated class (5) must keep class-6 walls visible.
             let mut keep = params;
             keep.use_compute_raster = use_compute;
-            keep.class_mask = u32::MAX & !(1u32 << 5);
+            keep.class_mask = !(1u32 << 5);
             let mut ek = device.create_command_encoder(&Default::default());
             renderer.render_offscreen(&device, &queue, &mut ek, &keep);
             queue.submit(Some(ek.finish()));
             let (_, _, kept_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
             let kept_wall_px = kept_px
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
                 .count();
             assert!(
@@ -2125,7 +2230,9 @@ mod tests {
             queue.submit(Some(es.finish()));
             let (_, _, small_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
             let small_cnt = small_px
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] > 120 && px[1] > 100)
                 .count();
 
@@ -2136,7 +2243,9 @@ mod tests {
             queue.submit(Some(eb.finish()));
             let (_, _, big_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
             let big_cnt = big_px
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] > 120 && px[1] > 100)
                 .count();
             assert!(
