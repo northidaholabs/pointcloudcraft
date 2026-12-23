@@ -168,6 +168,37 @@ pub fn normalize_intensity(raw: u16, max_intensity: u16) -> f32 {
     }
 }
 
+/// Compute P2–P98 intensity contrast bounds from a strided subsample (up to 16,384 points)
+/// so retroreflective road signs/outliers never crush asphalt & lane markings to black.
+pub fn intensity_percentile_range(samples: &[u16]) -> (u16, u16) {
+    if samples.is_empty() {
+        return (0, 0);
+    }
+    const MAX_SUB: usize = 16_384;
+    let step = (samples.len() / MAX_SUB).max(1);
+    let mut sub: Vec<u16> = samples.iter().step_by(step).copied().collect();
+    sub.sort_unstable();
+    let n = sub.len();
+    let p2 = sub[(n * 2) / 100];
+    let p98 = sub[((n * 98) / 100).min(n - 1)];
+    if p98 > p2 {
+        (p2, p98)
+    } else {
+        let lo = sub[0];
+        let hi = sub[n - 1];
+        (lo, hi)
+    }
+}
+
+/// Normalize raw LAS intensity against a `(lo, hi)` percentile contrast window.
+pub fn normalize_intensity_range(raw: u16, lo: u16, hi: u16) -> f32 {
+    if hi <= lo {
+        normalize_intensity(raw, hi)
+    } else {
+        ((raw.saturating_sub(lo)) as f32 / (hi - lo) as f32).clamp(0.0, 1.0)
+    }
+}
+
 impl PointCloud {
     /// Load a `.las` or `.laz` file with f64 origin-shift precision, load-time SHA-256
     /// provenance, bounded pre-allocation, true point-derived bounds, and chunked conversion.
@@ -353,11 +384,22 @@ impl PointCloud {
                     .any(|(pt, &had)| had && (pt.rgba[0] != 0 || pt.rgba[1] != 0 || pt.rgba[2] != 0));
                 let has_classifications = points.par_iter().any(|pt| pt.classification() > 1);
 
+                let raw_i_samples: Vec<u16> = {
+                    let step = (points.len() / 16_384).max(1);
+                    points
+                        .iter()
+                        .step_by(step)
+                        .map(|pt| pt.raw_intensity())
+                        .collect()
+                };
+                let (i_lo, i_hi) = intensity_percentile_range(&raw_i_samples);
+                let i_hi = if i_hi == 0 { max_intensity } else { i_hi };
+
                 points
                     .par_iter_mut()
                     .zip(has_color_flags.par_iter())
                     .for_each(|(pt, &had_color)| {
-                        let norm = normalize_intensity(pt.raw_intensity(), max_intensity);
+                        let norm = normalize_intensity_range(pt.raw_intensity(), i_lo, i_hi);
                         pt.set_intensity(norm);
                         if !had_color {
                             let v = (norm * 255.0).clamp(40.0, 255.0) as u8;
@@ -588,7 +630,7 @@ impl PointCloud {
                 let mut min_w = [f64::INFINITY; 3];
                 let mut max_w = [f64::NEG_INFINITY; 3];
                 let mut is_16bit_color = false;
-                let mut max_intensity: u16 = 255;
+                let mut intensity_window: Option<(u16, u16)> = None;
                 let mut any_rgb = false;
                 let mut any_class = false;
                 let mut total_read = 0usize;
@@ -629,10 +671,15 @@ impl PointCloud {
                     {
                         is_16bit_color = true;
                     }
-                    let chunk_max_i = raw_chunk.par_iter().map(|p| p.intensity).max().unwrap_or(0);
-                    if chunk_max_i > max_intensity {
-                        max_intensity = chunk_max_i;
-                    }
+                    let (i_lo, i_hi) = match intensity_window {
+                        Some(w) => w,
+                        None => {
+                            let samples: Vec<u16> = raw_chunk.iter().map(|p| p.intensity).collect();
+                            let w = intensity_percentile_range(&samples);
+                            intensity_window = Some(w);
+                            w
+                        }
+                    };
 
                     let gpu_chunk: Vec<CloudPointGpu> = raw_chunk
                         .par_iter()
@@ -640,7 +687,7 @@ impl PointCloud {
                             let lx = (p.x - origin_world.x) as f32;
                             let ly = (p.y - origin_world.y) as f32;
                             let lz = (p.z - origin_world.z) as f32;
-                            let norm = normalize_intensity(p.intensity, max_intensity);
+                            let norm = normalize_intensity_range(p.intensity, i_lo, i_hi);
                             let rgba = match p.color {
                                 Some(c) => scale_las_color(c.red, c.green, c.blue, is_16bit_color),
                                 None => {
@@ -1794,5 +1841,19 @@ mod tests {
         let res = PointCloud::from_las_path(&p_bomb);
         assert!(res.is_err());
         let _ = std::fs::remove_file(&p_bomb);
+    }
+
+    #[test]
+    fn intensity_percentile_stretch_prevents_bright_sign_outliers_from_darkening_road() {
+        // 980 road/curb points in 5..=35 + 15 retroreflective road signs at 65535.
+        let mut samples: Vec<u16> = (0..980).map(|i| 5 + (i % 31) as u16).collect();
+        samples.extend(std::iter::repeat_n(65535u16, 15));
+        let (lo, hi) = intensity_percentile_range(&samples);
+        assert!(lo <= 10 && hi <= 50, "expected road window, got ({}, {})", lo, hi);
+        // Mid-road intensity (20) should map near ~0.5 instead of ~0.0003.
+        let mid = normalize_intensity_range(20, lo, hi);
+        assert!(mid > 0.35 && mid < 0.75, "expected readable mid-tone, got {}", mid);
+        // Retroreflective sign clamps cleanly to 1.0.
+        assert_eq!(normalize_intensity_range(65535, lo, hi), 1.0);
     }
 }

@@ -4336,7 +4336,8 @@ impl eframe::App for PccApp {
                     }
                     if !layer_counts.is_empty() {
                         let total_pl: usize = layer_counts.values().map(|(p, _)| *p).sum();
-                        let mut clear_overlay = false;
+                        let mut clear_dxf = false;
+                        let mut clear_qa = false;
                         let mut layers_changed = false;
                         egui::CollapsingHeader::new(format!(
                             "CAD & QA Layer Filters ({} layers · {} lines)",
@@ -4356,9 +4357,14 @@ impl eframe::App for PccApp {
                                     layers_changed = true;
                                 }
                                 if self.overlay_dxf.is_some()
-                                    && ui.small_button("Clear Overlay").clicked()
+                                    && ui.small_button("Clear DXF").clicked()
                                 {
-                                    clear_overlay = true;
+                                    clear_dxf = true;
+                                }
+                                if !self.qa_queue.flags.is_empty()
+                                    && ui.small_button("Clear QA").clicked()
+                                {
+                                    clear_qa = true;
                                 }
                             });
                             for (layer, (pl_cnt, qa_cnt)) in &layer_counts {
@@ -4380,11 +4386,20 @@ impl eframe::App for PccApp {
                                 }
                             }
                         });
-                        if clear_overlay {
+                        if clear_dxf {
                             self.overlay_dxf = None;
                             self.overlay_hidden_layers.clear();
+                            self.status_msg = "Cleared CAD DXF overlay".into();
                             self.refresh_lines();
-                        } else if layers_changed {
+                        }
+                        if clear_qa {
+                            self.qa_queue = QaQueue::default();
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            self.status_msg = "Cleared Glass-Box QA queue".into();
+                            self.refresh_lines();
+                        }
+                        if !clear_dxf && !clear_qa && layers_changed {
                             self.refresh_lines();
                         }
                         ui.separator();
