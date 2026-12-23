@@ -237,6 +237,21 @@ impl Receipt {
         qa: &QaQueue,
         receipt_path: &Path,
     ) -> Result<Self> {
+        let model = if cloud.is_demo {
+            "demo-synthetic"
+        } else {
+            "manual-local"
+        };
+        Self::build_and_write_with_model(cloud, output_dxf, qa, receipt_path, model)
+    }
+
+    pub fn build_and_write_with_model(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+        model_version: &str,
+    ) -> Result<Self> {
         let input_sha256 = cloud.input_sha256.clone();
         let output_sha256 = sha256_file(output_dxf)?;
         let (qa_pending, qa_accepted, qa_rejected) = qa.counts();
@@ -254,11 +269,7 @@ impl Receipt {
         let receipt = Self {
             tool: "PointCloudCraft".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            model_version: if cloud.is_demo {
-                "demo-synthetic".into()
-            } else {
-                "manual-local".into()
-            },
+            model_version: model_version.to_string(),
             source_file: cloud
                 .source_path
                 .as_ref()
@@ -281,6 +292,22 @@ impl Receipt {
         };
         let json = serde_json::to_string_pretty(&receipt)?;
         std::fs::write(receipt_path, json)?;
+        Ok(receipt)
+    }
+
+    /// Parse and verify a `receipt.json` file has valid JSON and required provenance fields.
+    pub fn verify_file(receipt_path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(receipt_path)?;
+        let receipt: Self = serde_json::from_str(&raw)?;
+        if receipt.model_version.trim().is_empty()
+            || receipt.output_sha256.trim().is_empty()
+            || receipt.crs.label.trim().is_empty()
+        {
+            return Err(PccError::InvalidData(
+                "receipt.json is missing required provenance fields (model_version/output_sha256/crs)"
+                    .into(),
+            ));
+        }
         Ok(receipt)
     }
 }

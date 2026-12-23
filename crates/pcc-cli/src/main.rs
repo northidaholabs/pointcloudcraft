@@ -40,7 +40,7 @@ enum Commands {
     },
     /// Send a live JSON-RPC command to a running PointCloudCraft desktop window (127.0.0.1)
     Ctl {
-        /// Method name (e.g. pcc.ping, pcc.state, pcc.audit, pcc.open, pcc.view, pcc.screenshot)
+        /// Method name (e.g. pcc.ping, pcc.state, pcc.audit, pcc.open, pcc.view, pcc.extract, pcc.screenshot)
         method: String,
         /// Optional JSON object parameters (defaults to "{}")
         #[arg(default_value = "{}")]
@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let tgt = NarrowAiTarget::from_str_loose(&target).ok_or_else(|| {
-                format!("Unknown target '{}' (expected auto|local|cloud)", target)
+                format!("Unknown target '{}' (expected local|cloud|auto)", target)
             })?;
             let mut cfg = NarrowAiConfig::from_env();
             cfg.target = tgt;
@@ -320,7 +320,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "files": { "type": "array", "items": { "type": "string" } },
                                 "workflows": { "type": "array", "items": { "type": "string" } },
-                                "target": { "type": "string", "description": "auto | local | cloud" }
+                                "target": { "type": "string", "description": "local (default) | cloud | auto" }
                             }
                         }
                     },

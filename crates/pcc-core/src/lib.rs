@@ -7,6 +7,7 @@ pub mod dxf;
 pub mod measure;
 pub mod nilabs;
 pub mod nilabs_batch;
+pub mod nilabs_extract;
 pub mod qa;
 
 pub use audit::{audit_scan, ScanAudit};

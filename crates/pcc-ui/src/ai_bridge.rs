@@ -266,6 +266,7 @@ impl PccApp {
         }
         let out_dir = path
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("pcc_extract"));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -300,46 +301,80 @@ impl PccApp {
     }
 
     pub(crate) fn apply_extraction_artifacts(&mut self, artifacts: ExtractionArtifacts) {
-        let mut loaded_dxf_counts: Option<(usize, usize)> = None;
-        if let Some(dxf_path) = &artifacts.dxf_path {
-            match DxfDocument::from_dxf_path(dxf_path) {
-                Ok(doc) => {
-                    loaded_dxf_counts = Some((doc.polylines.len(), doc.points.len()));
-                    self.overlay_dxf = Some(doc);
-                    self.overlay_hidden_layers.clear();
-                }
+        // Guard against stale-cloud race: never overlay artifacts onto a different scan.
+        if !artifacts.source_path.as_os_str().is_empty()
+            && self.cloud.source_path.as_deref() != Some(artifacts.source_path.as_path())
+        {
+            let msg = format!(
+                "Extraction completed for {}, but a different cloud is now open — results saved on disk",
+                artifacts.source_path.display()
+            );
+            self.narrow_ai_last_msg = msg.clone();
+            self.status_msg = msg;
+            return;
+        }
+
+        // Phase 1: Parse DXF and QA JSON before mutating any state (atomic on failure).
+        let loaded_dxf = match &artifacts.dxf_path {
+            Some(dxf_path) => match DxfDocument::from_dxf_path(dxf_path) {
+                Ok(doc) => Some(doc),
                 Err(e) => {
                     let msg = format!("Extraction finished, but DXF load failed: {}", e);
                     self.narrow_ai_last_msg = msg.clone();
                     self.status_msg = msg;
                     return;
                 }
-            }
-        }
-        if let Some(qa_path) = &artifacts.qa_json_path {
-            match QaQueue::from_corridor_qa_json(qa_path, self.cloud.origin_world) {
-                Ok(q) => {
-                    self.qa_queue = q;
-                    self.undo_stack.clear();
-                    self.redo_stack.clear();
-                }
+            },
+            None => None,
+        };
+        let loaded_qa = match &artifacts.qa_json_path {
+            Some(qa_path) => match QaQueue::from_corridor_qa_json(qa_path, self.cloud.origin_world)
+            {
+                Ok(q) => q,
                 Err(e) => {
                     let msg = format!("Extraction finished, but QA JSON load failed: {}", e);
                     self.narrow_ai_last_msg = msg.clone();
                     self.status_msg = msg;
                     return;
                 }
-            }
+            },
+            None => QaQueue::default(),
+        };
+
+        // Phase 2: Commit validated DXF + QA state atomically.
+        let loaded_dxf_counts = loaded_dxf
+            .as_ref()
+            .map(|d| (d.polylines.len(), d.points.len()));
+        if let Some(doc) = loaded_dxf {
+            self.overlay_dxf = Some(doc);
+            self.overlay_hidden_layers.clear();
         }
-        // Guarantee a verified receipt.json next to the output DXF on every completed run.
+        self.qa_queue = loaded_qa;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+
+        // Phase 3: Guarantee a verified receipt.json next to the output DXF on every run.
         let mut receipt_note = String::new();
         if let Some(dxf_path) = &artifacts.dxf_path {
-            let verified_receipt = match &artifacts.receipt_path {
-                Some(rp) if rp.is_file() => Ok(rp.clone()),
-                _ => {
+            let expected_dir = dxf_path.parent();
+            let server_receipt_ok = artifacts
+                .receipt_path
+                .as_ref()
+                .filter(|rp| rp.is_file() && rp.parent() == expected_dir)
+                .and_then(|rp| Receipt::verify_file(rp).ok().map(|_| rp.clone()));
+            let verified_receipt = match server_receipt_ok {
+                Some(rp) => Ok(rp),
+                None => {
                     let fallback = dxf_path.with_extension("receipt.json");
-                    Receipt::build_and_write(&self.cloud, dxf_path, &self.qa_queue, &fallback)
-                        .map(|_| fallback)
+                    let model_ver = format!("nilabs-{}", artifacts.workflow.job_type());
+                    Receipt::build_and_write_with_model(
+                        &self.cloud,
+                        dxf_path,
+                        &self.qa_queue,
+                        &fallback,
+                        &model_ver,
+                    )
+                    .map(|_| fallback)
                 }
             };
             match verified_receipt {
@@ -355,7 +390,8 @@ impl PccApp {
                 }
             }
         }
-        // Switch focus straight to Punchcard Review (`A` Accept / `R` Reject).
+
+        // Phase 4: Switch focus straight to Punchcard Review (`A` Accept / `R` Reject).
         self.show_qa = true;
         self.review_tab = if !self.qa_queue.flags.is_empty() {
             ReviewTab::QaFlags
@@ -605,12 +641,9 @@ impl PccApp {
         }
         if let Some(cancel) = self.narrow_ai_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
-        }
-        if self.narrow_ai_rx.take().is_some() {
-            self.narrow_ai_started = None;
-            self.narrow_ai_progress_text.clear();
-            self.narrow_ai_last_msg = "Cancelled.".into();
-            self.status_msg = "Narrow AI extraction cancelled".into();
+            self.narrow_ai_progress_text = "Cancelling extraction…".into();
+            self.narrow_ai_last_msg = "Cancellation requested…".into();
+            self.status_msg = "Narrow AI extraction cancellation requested".into();
         }
         if let Some(cancel) = self.batch_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -739,8 +772,13 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("pcc_handoff_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let src_scan = dir.join("scan.laz");
+        app.cloud.source_path = Some(src_scan.clone());
+        app.cloud.input_sha256 = Some("deadbeef".into());
         let dxf_path = dir.join("corridor_out.dxf");
         let qa_path = dir.join("qa_flags.json");
+        let bad_receipt = dir.join("bad.receipt.json");
+        std::fs::write(&bad_receipt, r#"{"not":"a receipt"}"#).unwrap();
 
         let mut doc = DxfDocument::default();
         let o = app.cloud.origin_world;
@@ -758,14 +796,32 @@ mod tests {
         )
         .unwrap();
 
+        // 1. Stale-cloud guard refuses overlaying onto a different scan.
+        let stale_artifacts = ExtractionArtifacts {
+            job_id: "job_stale".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: dir.join("other_scan.laz"),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: Some(qa_path.clone()),
+            receipt_path: None,
+            message: "stale".into(),
+        };
+        app.apply_extraction_artifacts(stale_artifacts);
+        assert!(app.overlay_dxf.is_none());
+        assert!(!app.show_qa);
+
+        // 2. Matching scan + malformed server receipt regenerates verified receipt with model_version.
         let artifacts = ExtractionArtifacts {
             job_id: "job_handoff_1".into(),
             workflow: NarrowAiWorkflow::Corridor,
             is_local: true,
             endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: src_scan,
             dxf_path: Some(dxf_path.clone()),
             qa_json_path: Some(qa_path),
-            receipt_path: None,
+            receipt_path: Some(bad_receipt),
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(artifacts);
@@ -776,11 +832,15 @@ mod tests {
         assert!(app.show_qa);
         assert_eq!(app.review_tab, ReviewTab::QaFlags);
         assert_eq!(app.guide_step, GuideStep::ReviewQa);
-        // Verified receipt.json must be written next to the DXF.
-        let receipt_path = dxf_path.with_extension("receipt.json");
-        assert!(receipt_path.is_file());
 
-        // Cancel active AI sets narrow_ai_cancel and clears progress text.
+        let receipt_path = dxf_path.with_extension("receipt.json");
+        let parsed = Receipt::verify_file(&receipt_path).unwrap();
+        assert_eq!(parsed.model_version, "nilabs-corridor");
+        assert_eq!(parsed.input_sha256.as_deref(), Some("deadbeef"));
+        assert!(!parsed.output_sha256.is_empty());
+        assert_eq!(parsed.qa_decisions.len(), 1);
+
+        // 3. Cancel active AI sets narrow_ai_cancel and keeps narrow_ai_rx until worker finishes.
         let cancel = Arc::new(AtomicBool::new(false));
         let (_tx, rx) = mpsc::channel();
         app.narrow_ai_cancel = Some(Arc::clone(&cancel));
@@ -788,8 +848,8 @@ mod tests {
         app.narrow_ai_progress_text = "Extracting curbs (50%)".into();
         app.cancel_active_ai();
         assert!(cancel.load(Ordering::Relaxed));
-        assert!(app.narrow_ai_rx.is_none());
-        assert!(app.narrow_ai_progress_text.is_empty());
+        assert!(app.narrow_ai_rx.is_some());
+        assert!(app.narrow_ai_progress_text.contains("Cancelling"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

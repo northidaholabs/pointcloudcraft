@@ -44,16 +44,22 @@ impl PccApp {
                             });
                     } else if self.narrow_ai_health_rx.is_some() {
                         ui.label(
-                            egui::RichText::new("Probing local engine (127.0.0.1:8787)…")
-                                .small()
-                                .color(egui::Color32::from_rgb(160, 196, 235)),
+                            egui::RichText::new(format!(
+                                "Probing local engine ({})…",
+                                self.narrow_ai_config.local_url
+                            ))
+                            .small()
+                            .color(egui::Color32::from_rgb(160, 196, 235)),
                         );
                     } else {
                         ui.label(
-                            egui::RichText::new("Local Engine Not Detected on 127.0.0.1:8787")
-                                .small()
-                                .strong()
-                                .color(egui::Color32::from_rgb(245, 190, 88)),
+                            egui::RichText::new(format!(
+                                "Local Engine Not Detected ({})",
+                                self.narrow_ai_config.local_url
+                            ))
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(245, 190, 88)),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -265,6 +271,8 @@ impl PccApp {
                             if ui.small_button("Sign Out").clicked() {
                                 self.narrow_ai_config.token = None;
                                 self.cloud_credits_remaining = None;
+                                self.cloud_otp_code.clear();
+                                self.cloud_otp_code_sent = false;
                                 self.cloud_otp_status = "Signed out".into();
                             }
                         });
@@ -315,7 +323,7 @@ impl PccApp {
                         "• Unlimited local runs on your own CPU/GPU",
                         "• 365 days of model & engine updates",
                         "• Downloaded weights keep working offline forever",
-                        "• Zero annual seat tax · 100% air-gapped NDA-safe",
+                        "• Zero annual seat tax · runs locally without cloud upload",
                     ] {
                         ui.label(
                             egui::RichText::new(bullet)
@@ -412,8 +420,10 @@ impl PccApp {
             let files = self.batch_files.clone();
             let target = if self.narrow_ai_local_ready {
                 Some(NarrowAiTarget::Local)
+            } else if self.narrow_ai_config.token.is_some() {
+                Some(NarrowAiTarget::Cloud)
             } else {
-                Some(self.narrow_ai_config.target)
+                Some(NarrowAiTarget::Local)
             };
             if let Err(e) = self.start_batch_queue(files, selected_wfs, target) {
                 self.narrow_ai_last_msg = e;
