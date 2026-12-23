@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use pcc_core::{
-    audit_scan, build_batch_items, control_port_from_env, run_batch_fifo, send_control_request,
-    BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud,
-    QaQueue, Receipt,
+    audit_scan, build_batch_items, control_port_from_env, normalize_control_method,
+    parse_ctl_params, run_batch_fifo, send_control_request, BatchItemState, DxfDocument,
+    NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -40,9 +40,9 @@ enum Commands {
     },
     /// Send a live JSON-RPC command to a running PointCloudCraft desktop window (127.0.0.1)
     Ctl {
-        /// Method name (e.g. pcc.ping, pcc.state, pcc.audit, pcc.open, pcc.view, pcc.extract, pcc.screenshot)
+        /// Method name (e.g. ping, state, audit, open, view, extract, screenshot — with or without `pcc.` prefix)
         method: String,
-        /// Optional JSON object parameters (defaults to "{}")
+        /// Optional JSON object parameters (defaults to "{}"), or a bare path for open/screenshot/workspace
         #[arg(default_value = "{}")]
         params: String,
     },
@@ -89,8 +89,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         Commands::Ctl { method, params } => {
-            let parsed: Value = serde_json::from_str(&params)?;
-            let res = send_control_request(control_port_from_env(), &method, parsed)?;
+            let canonical_method = normalize_control_method(&method);
+            let parsed = parse_ctl_params(&canonical_method, &params)?;
+            let res = send_control_request(control_port_from_env(), &canonical_method, parsed)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Batch {

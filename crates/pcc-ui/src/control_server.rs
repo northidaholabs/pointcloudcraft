@@ -357,4 +357,64 @@ mod tests {
         let resp2: Value = serde_json::from_str(&line2).unwrap();
         assert_eq!(resp2["error"]["code"], -32001);
     }
+
+    #[test]
+    fn send_control_request_roundtrips_ping_state_open_and_audit_against_live_server() {
+        use pcc_core::{parse_ctl_params, send_control_request_with_token};
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let tok = "e2e-client-roundtrip-token".to_string();
+        let (port, rx) = spawn_control_server_on_listener(
+            listener,
+            tok.clone(),
+            CONTROL_PRE_AUTH_READ_TIMEOUT,
+            || {},
+        )
+        .unwrap();
+
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let mut app = test_app(false);
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(env) => {
+                        if let Some(resp) = app.handle_control_rpc(env.id, &env.method, &env.params)
+                        {
+                            let _ = env.reply_tx.send(resp);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        // Exercise both shorthand (`ping`, `state`, `open`, `audit`) and canonical `pcc.*` names.
+        let ping = send_control_request_with_token(port, &tok, "ping", json!({})).unwrap();
+        assert_eq!(ping["status"], "ok");
+
+        let state = send_control_request_with_token(port, &tok, "state", json!({})).unwrap();
+        assert_eq!(state["point_count"], 135_000);
+        assert_eq!(state["is_demo"], true);
+
+        let open_demo_params = parse_ctl_params("pcc.open", "demo").unwrap();
+        let open_demo =
+            send_control_request_with_token(port, &tok, "open", open_demo_params).unwrap();
+        assert_eq!(open_demo["opened"], "demo");
+
+        let open_path_params = parse_ctl_params("pcc.open", "/tmp/nonexistent_probe.laz").unwrap();
+        let open_path =
+            send_control_request_with_token(port, &tok, "pcc.open", open_path_params).unwrap();
+        assert_eq!(open_path["loading"], "/tmp/nonexistent_probe.laz");
+
+        let audit = send_control_request_with_token(port, &tok, "pcc.audit", json!({})).unwrap();
+        assert_eq!(audit["meets_uav_15_spec"], true);
+        assert!(audit["mean_density_per_sq_m"].as_f64().unwrap() > 0.0);
+
+        let _ = stop_tx.send(());
+        worker.join().unwrap();
+    }
 }
