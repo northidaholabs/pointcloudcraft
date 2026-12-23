@@ -23,7 +23,7 @@ pub use copilot::{
     CopilotBackend, CopilotConfig, CopilotContext, CopilotPlan, PccAction, PROFILE_DEPTH_MAX,
     PROFILE_DEPTH_MIN,
 };
-pub use dxf::{DxfDocument, DxfPolyline3d, DXF_ACADVER, DXF_FORMAT_LABEL};
+pub use dxf::{DxfDocument, DxfPoint3d, DxfPolyline3d, DXF_ACADVER, DXF_FORMAT_LABEL};
 pub use measure::{
     measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,
     PointMeasurement,

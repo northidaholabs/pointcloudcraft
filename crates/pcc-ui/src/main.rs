@@ -327,6 +327,12 @@ fn build_scene_lines(
                     .filter(|pl| !hidden_layers.contains(&pl.layer))
                     .cloned()
                     .collect(),
+                points: ov
+                    .points
+                    .iter()
+                    .filter(|pt| !hidden_layers.contains(&pt.layer))
+                    .cloned()
+                    .collect(),
             };
             lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
         }
@@ -335,6 +341,7 @@ fn build_scene_lines(
     if !drafted_polylines.is_empty() {
         let draft_doc = DxfDocument {
             polylines: drafted_polylines.to_vec(),
+            points: Vec::new(),
         };
         lines.extend(build_dxf_overlay_lines(&draft_doc, cloud.origin_world));
     }
@@ -381,6 +388,11 @@ fn build_scene_lines(
                     .polylines
                     .into_iter()
                     .filter(|pl| !hidden_layers.contains(&pl.layer))
+                    .collect(),
+                points: doc
+                    .points
+                    .into_iter()
+                    .filter(|pt| !hidden_layers.contains(&pt.layer))
                     .collect(),
             };
             lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
@@ -2098,10 +2110,12 @@ impl PccApp {
                     );
                 }
                 let mut poly_count = 0usize;
+                let mut point_count = 0usize;
                 if let Some(p) = dxf_path {
                     match DxfDocument::from_dxf_path(p) {
                         Ok(doc) => {
                             poly_count = doc.polylines.len();
+                            point_count = doc.points.len();
                             self.overlay_dxf = Some(doc);
                             self.overlay_hidden_layers.clear();
                         }
@@ -2123,14 +2137,15 @@ impl PccApp {
                 }
                 self.refresh_lines();
                 let msg = format!(
-                    "Loaded CAD overlay ({} polylines, {} QA pins)",
-                    poly_count, qa_count
+                    "Loaded CAD overlay ({} lines, {} points, {} QA pins)",
+                    poly_count, point_count, qa_count
                 );
                 self.status_msg = msg.clone();
                 self.agent_toast = Some((msg, Instant::now()));
                 ok(json!({
                     "loaded": true,
                     "polylines": poly_count,
+                    "points": point_count,
                     "qa_flags": qa_count,
                 }))
             }
@@ -4323,26 +4338,31 @@ impl eframe::App for PccApp {
                     let progress = (accepted + rejected) as f32 / total as f32;
 
                     ui.heading("Glass-Box QA Queue");
-                    // Build unified layer counts from CAD overlay polylines + QA flags so
-                    // layer checkboxes filter BOTH 3D polylines AND QA pins/cards together.
-                    let mut layer_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                    // Build unified layer counts from CAD overlay (polylines + points) + QA flags so
+                    // layer checkboxes filter 3D lines, 3D pole/sign beacons, AND QA pins/cards together.
+                    let mut layer_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
                     if let Some(ov) = &self.overlay_dxf {
                         for pl in &ov.polylines {
                             layer_counts.entry(pl.layer.clone()).or_default().0 += 1;
                         }
+                        for pt in &ov.points {
+                            layer_counts.entry(pt.layer.clone()).or_default().1 += 1;
+                        }
                     }
                     for f in &self.qa_queue.flags {
-                        layer_counts.entry(f.layer.clone()).or_default().1 += 1;
+                        layer_counts.entry(f.layer.clone()).or_default().2 += 1;
                     }
                     if !layer_counts.is_empty() {
-                        let total_pl: usize = layer_counts.values().map(|(p, _)| *p).sum();
+                        let total_pl: usize = layer_counts.values().map(|(p, _, _)| *p).sum();
+                        let total_pts: usize = layer_counts.values().map(|(_, pt, _)| *pt).sum();
                         let mut clear_dxf = false;
                         let mut clear_qa = false;
                         let mut layers_changed = false;
                         egui::CollapsingHeader::new(format!(
-                            "CAD & QA Layer Filters ({} layers · {} lines)",
+                            "CAD & QA Layer Filters ({} layers · {} lines · {} pts)",
                             layer_counts.len(),
-                            total_pl
+                            total_pl,
+                            total_pts
                         ))
                         .default_open(true)
                         .show(ui, |ui| {
@@ -4367,15 +4387,19 @@ impl eframe::App for PccApp {
                                     clear_qa = true;
                                 }
                             });
-                            for (layer, (pl_cnt, qa_cnt)) in &layer_counts {
+                            for (layer, (pl_cnt, pt_cnt, qa_cnt)) in &layer_counts {
                                 let mut visible = !self.overlay_hidden_layers.contains(layer);
-                                let label = if *qa_cnt > 0 && *pl_cnt > 0 {
-                                    format!("{} ({} lines · {} QA)", layer, pl_cnt, qa_cnt)
-                                } else if *pl_cnt > 0 {
-                                    format!("{} ({} lines)", layer, pl_cnt)
-                                } else {
-                                    format!("{} ({} QA)", layer, qa_cnt)
-                                };
+                                let mut parts = Vec::new();
+                                if *pl_cnt > 0 {
+                                    parts.push(format!("{} lines", pl_cnt));
+                                }
+                                if *pt_cnt > 0 {
+                                    parts.push(format!("{} pts", pt_cnt));
+                                }
+                                if *qa_cnt > 0 {
+                                    parts.push(format!("{} QA", qa_cnt));
+                                }
+                                let label = format!("{} ({})", layer, parts.join(" · "));
                                 if ui.checkbox(&mut visible, label).changed() {
                                     if visible {
                                         self.overlay_hidden_layers.remove(layer);

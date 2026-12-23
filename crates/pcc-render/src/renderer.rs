@@ -339,6 +339,40 @@ pub fn build_dxf_overlay_lines(doc: &DxfDocument, origin_world: DVec3) -> Vec<Li
             );
         }
     }
+    // Render DXF POINT entities (e.g. POLE, SIGN) as high-visibility 3D vertical beacons + base crosshairs.
+    for pt in &doc.points {
+        let x = (pt.pos[0] - origin_world.x) as f32;
+        let y = (pt.pos[1] - origin_world.y) as f32;
+        let z = (pt.pos[2] - origin_world.z) as f32 + 0.04;
+        let color = if pt.layer == "POLE" {
+            [0.98, 0.56, 0.14, 1.0]
+        } else if pt.layer == "SIGN" {
+            [0.96, 0.34, 0.88, 1.0]
+        } else {
+            [0.24, 0.94, 0.62, 1.0]
+        };
+        let arm = 0.65f32;
+        let h = 4.0f32;
+        // Ground crosshair
+        push_segment_lines(&mut out, [x - arm, y, z], [x + arm, y, z], color, false);
+        push_segment_lines(&mut out, [x, y - arm, z], [x, y + arm, z], color, false);
+        // Vertical 3D post + top cap crossbar
+        push_segment_lines(&mut out, [x, y, z], [x, y, z + h], color, false);
+        push_segment_lines(
+            &mut out,
+            [x - arm * 0.5, y, z + h],
+            [x + arm * 0.5, y, z + h],
+            color,
+            false,
+        );
+        push_segment_lines(
+            &mut out,
+            [x, y - arm * 0.5, z + h],
+            [x, y + arm * 0.5, z + h],
+            color,
+            false,
+        );
+    }
     out
 }
 

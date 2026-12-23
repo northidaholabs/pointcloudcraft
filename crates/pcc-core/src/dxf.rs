@@ -17,9 +17,18 @@ pub struct DxfPolyline3d {
     pub closed: bool,
 }
 
+/// A layered 3D point marker (e.g., POLE, SIGN, manhole) in full f64 world coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DxfPoint3d {
+    pub layer: String,
+    pub pos: [f64; 3],
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DxfDocument {
     pub polylines: Vec<DxfPolyline3d>,
+    #[serde(default)]
+    pub points: Vec<DxfPoint3d>,
 }
 
 /// Strict R12 (AC1009) DXF layer-name validation: ASCII alphanumeric, `_`, `-`, `$` only
@@ -131,6 +140,10 @@ impl DxfDocument {
         let mut lx1 = 0.0f64;
         let mut ly1 = 0.0f64;
         let mut lz1 = 0.0f64;
+        let mut pt_layer = String::from("0");
+        let mut px = 0.0f64;
+        let mut py = 0.0f64;
+        let mut pz = 0.0f64;
 
         while let (Some(code_res), Some(val_res)) = (lines.next(), lines.next()) {
             let code_str = code_res?;
@@ -157,6 +170,12 @@ impl DxfDocument {
                             layer: line_layer.clone(),
                             vertices: vec![[lx0, ly0, lz0], [lx1, ly1, lz1]],
                             closed: false,
+                        });
+                    }
+                    Some("POINT") if px.is_finite() && py.is_finite() && pz.is_finite() => {
+                        doc.points.push(DxfPoint3d {
+                            layer: pt_layer.clone(),
+                            pos: [px, py, pz],
                         });
                     }
                     _ => {}
@@ -203,6 +222,13 @@ impl DxfDocument {
                             lz1 = 0.0;
                             mode = Some("LINE");
                         }
+                        "POINT" => {
+                            pt_layer = String::from("0");
+                            px = 0.0;
+                            py = 0.0;
+                            pz = 0.0;
+                            mode = Some("POINT");
+                        }
                         _ => {
                             mode = None;
                         }
@@ -244,6 +270,13 @@ impl DxfDocument {
                     11 => lx1 = val.parse().unwrap_or(lx1),
                     21 => ly1 = val.parse().unwrap_or(ly1),
                     31 => lz1 = val.parse().unwrap_or(lz1),
+                    _ => {}
+                },
+                Some("POINT") => match code {
+                    8 => pt_layer = val.to_string(),
+                    10 => px = val.parse().unwrap_or(px),
+                    20 => py = val.parse().unwrap_or(py),
+                    30 => pz = val.parse().unwrap_or(pz),
                     _ => {}
                 },
                 _ => {}
@@ -445,5 +478,21 @@ mod tests {
         assert_eq!(loaded.polylines[1].layer, "SUGGEST_MARKING");
         assert!(loaded.polylines[1].closed);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn dxf_reader_parses_point_entities_for_poles_and_signs() {
+        let p = std::env::temp_dir().join("pcc_dxf_points_test.dxf");
+        std::fs::write(
+            &p,
+            "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\nPOLE\n10\n10.5\n20\n20.25\n30\n1.5\n0\nPOINT\n8\nSIGN\n10\n12.0\n20\n22.0\n30\n2.0\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let loaded = DxfDocument::from_dxf_path(&p).unwrap();
+        assert_eq!(loaded.points.len(), 2);
+        assert_eq!(loaded.points[0].layer, "POLE");
+        assert!((loaded.points[0].pos[0] - 10.5).abs() < 1e-6);
+        assert_eq!(loaded.points[1].layer, "SIGN");
+        let _ = std::fs::remove_file(&p);
     }
 }
