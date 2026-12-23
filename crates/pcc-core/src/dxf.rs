@@ -17,6 +17,62 @@ pub struct DxfPolyline3d {
     pub closed: bool,
 }
 
+/// Provenance of a CAD feature in the Punchcard Review workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureOrigin {
+    AiExtracted,
+    AddedByHuman,
+}
+
+/// Human review verdict for any extracted or manually added CAD feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureReviewStatus {
+    #[default]
+    Unreviewed,
+    Verified,
+    Rejected,
+}
+
+/// Per-layer punchcard progress summary (orthogonal origin & review status).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerPunchcardSummary {
+    pub total: usize,
+    pub verified: usize,
+    pub rejected: usize,
+    pub unreviewed: usize,
+    pub added_by_human: usize,
+}
+
+/// Deterministic, index-independent ID for a 3D point feature (mm-quantized world coords).
+pub fn feature_id_for_point(layer: &str, pos: [f64; 3]) -> String {
+    format!(
+        "PT:{}:{},{},{}",
+        layer,
+        (pos[0] * 1000.0).round() as i64,
+        (pos[1] * 1000.0).round() as i64,
+        (pos[2] * 1000.0).round() as i64
+    )
+}
+
+/// Deterministic, index-independent ID for a 3D polyline feature (mm-quantized endpoints & count).
+pub fn feature_id_for_polyline(layer: &str, vertices: &[[f64; 3]]) -> String {
+    let first = vertices.first().copied().unwrap_or([0.0; 3]);
+    let last = vertices.last().copied().unwrap_or([0.0; 3]);
+    format!(
+        "PL:{}:{}:{},{},{}:{},{},{}",
+        layer,
+        vertices.len(),
+        (first[0] * 1000.0).round() as i64,
+        (first[1] * 1000.0).round() as i64,
+        (first[2] * 1000.0).round() as i64,
+        (last[0] * 1000.0).round() as i64,
+        (last[1] * 1000.0).round() as i64,
+        (last[2] * 1000.0).round() as i64
+    )
+}
+
 /// A layered 3D point marker (e.g., POLE, SIGN, manhole) in full f64 world coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DxfPoint3d {
@@ -64,6 +120,18 @@ impl DxfDocument {
                 closed,
             });
         }
+        Ok(())
+    }
+
+    pub fn add_point(&mut self, layer: impl Into<String>, pos: [f64; 3]) -> Result<()> {
+        let layer = layer.into();
+        validate_layer_name(&layer)?;
+        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+            return Err(PccError::InvalidData(
+                "DXF POINT coordinates must be finite numbers".into(),
+            ));
+        }
+        self.points.push(DxfPoint3d { layer, pos });
         Ok(())
     }
 
@@ -297,6 +365,10 @@ impl DxfDocument {
             validate_layer_name(&pl.layer)?;
             layers.insert(pl.layer.clone());
         }
+        for pt in &self.points {
+            validate_layer_name(&pt.layer)?;
+            layers.insert(pt.layer.clone());
+        }
 
         let file = File::create(path)?;
         let mut w = BufWriter::new(file);
@@ -338,6 +410,13 @@ impl DxfDocument {
                 )?;
             }
             writeln!(w, "0\nSEQEND")?;
+        }
+        for pt in &self.points {
+            writeln!(
+                w,
+                "0\nPOINT\n8\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}",
+                pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
+            )?;
         }
         writeln!(w, "0\nENDSEC\n0\nEOF")?;
         w.flush()?;
@@ -494,5 +573,23 @@ mod tests {
         assert!((loaded.points[0].pos[0] - 10.5).abs() < 1e-6);
         assert_eq!(loaded.points[1].layer, "SIGN");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn dxf_point_write_and_read_roundtrip_and_validation() {
+        let mut doc = DxfDocument::default();
+        assert!(doc.add_point("BAD LAYER", [0.0, 0.0, 0.0]).is_err());
+        assert!(doc.add_point("POLE", [f64::NAN, 0.0, 0.0]).is_err());
+        doc.add_point("POLE", [123.456, 789.012, 4.5]).unwrap();
+        doc.add_point("SIGN", [125.0, 790.0, 5.0]).unwrap();
+        let out = std::env::temp_dir().join("pcc_dxf_point_rt.dxf");
+        doc.write_dxf(&out).unwrap();
+        let loaded = DxfDocument::from_dxf_path(&out).unwrap();
+        assert_eq!(loaded.points.len(), 2);
+        assert_eq!(
+            feature_id_for_point(&loaded.points[0].layer, loaded.points[0].pos),
+            feature_id_for_point("POLE", [123.456, 789.012, 4.5])
+        );
+        let _ = std::fs::remove_file(&out);
     }
 }

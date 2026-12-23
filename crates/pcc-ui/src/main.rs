@@ -1,13 +1,15 @@
 use eframe::egui;
 use pcc_core::{
     audit_scan, build_batch_items, control_port_from_env, create_and_write_control_token,
-    measure_distance, parse_control_line, pick_nearest_point_to_ray, polygon_area_2d,
-    preflight_narrow_ai, probe_engine_health, run_batch_fifo, run_copilot_query,
-    submit_narrow_ai_job, validate_screenshot_path, BatchItemState, BatchQueueItem, CameraViewArg, CloudPointGpu,
-    ColorModeArg, CopilotConfig, CopilotContext, CopilotPlan, DxfDocument, DxfPolyline3d,
-    LoadStreamEvent, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow,
-    PccAction, PointCloud, PointMeasurement, QaFlag, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL,
-    MAX_CONTROL_LINE_BYTES, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    feature_id_for_point, feature_id_for_polyline, measure_distance, parse_control_line,
+    pick_nearest_point_to_ray, polygon_area_2d, preflight_narrow_ai, probe_engine_health,
+    run_batch_fifo, run_copilot_query, submit_narrow_ai_job, validate_screenshot_path,
+    BatchItemState, BatchQueueItem, CameraViewArg, CloudPointGpu, ColorModeArg, CopilotConfig,
+    CopilotContext, CopilotPlan, DxfDocument, DxfPoint3d, DxfPolyline3d, FeatureOrigin,
+    FeatureReviewStatus, LayerPunchcardSummary, LoadStreamEvent, NarrowAiConfig,
+    NarrowAiJobOutcome, NarrowAiTarget, NarrowAiWorkflow, PccAction, PointCloud, PointMeasurement,
+    QaFlag, QaQueue, QaStatus, Receipt, DXF_FORMAT_LABEL, MAX_CONTROL_LINE_BYTES,
+    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
@@ -218,6 +220,31 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewTab {
+    QaFlags,
+    AllFeatures,
+}
+
+#[derive(Debug, Clone)]
+struct ReviewFeatureItem {
+    id: String,
+    layer: String,
+    label: String,
+    origin: FeatureOrigin,
+    status: FeatureReviewStatus,
+    center_local: [f32; 3],
+    focus_dist: f32,
+}
+
+#[derive(Debug, Clone)]
+struct UndoSnapshot {
+    drafted_polylines: Vec<DxfPolyline3d>,
+    added_points: Vec<DxfPoint3d>,
+    qa_flags: Vec<QaFlag>,
+    feature_reviews: BTreeMap<String, FeatureReviewStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QaStatusFilter {
     All,
     Pending,
@@ -307,6 +334,9 @@ fn build_scene_lines(
     hidden_layers: &BTreeSet<String>,
     show_grid: bool,
     drafted_polylines: &[DxfPolyline3d],
+    added_points: &[DxfPoint3d],
+    feature_reviews: &BTreeMap<String, FeatureReviewStatus>,
+    status_filter: QaStatusFilter,
     draft_active: &[[f64; 3]],
     measure_points: &[PointMeasurement],
 ) -> Arc<[LineVertexGpu]> {
@@ -316,32 +346,66 @@ fn build_scene_lines(
         Vec::new()
     };
 
+    let show_rejected = status_filter == QaStatusFilter::Rejected;
+    let keep_id = |id: &str, default_status: FeatureReviewStatus| -> bool {
+        let st = feature_reviews.get(id).copied().unwrap_or(default_status);
+        st != FeatureReviewStatus::Rejected || show_rejected
+    };
+
     if let Some(ov) = overlay_dxf {
-        if hidden_layers.is_empty() {
-            lines.extend(build_dxf_overlay_lines(ov, cloud.origin_world));
-        } else {
-            let filtered = DxfDocument {
-                polylines: ov
-                    .polylines
-                    .iter()
-                    .filter(|pl| !hidden_layers.contains(&pl.layer))
-                    .cloned()
-                    .collect(),
-                points: ov
-                    .points
-                    .iter()
-                    .filter(|pt| !hidden_layers.contains(&pt.layer))
-                    .cloned()
-                    .collect(),
-            };
-            lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
-        }
+        let filtered = DxfDocument {
+            polylines: ov
+                .polylines
+                .iter()
+                .filter(|pl| {
+                    !hidden_layers.contains(&pl.layer)
+                        && keep_id(
+                            &feature_id_for_polyline(&pl.layer, &pl.vertices),
+                            FeatureReviewStatus::Unreviewed,
+                        )
+                })
+                .cloned()
+                .collect(),
+            points: ov
+                .points
+                .iter()
+                .filter(|pt| {
+                    !hidden_layers.contains(&pt.layer)
+                        && keep_id(
+                            &feature_id_for_point(&pt.layer, pt.pos),
+                            FeatureReviewStatus::Unreviewed,
+                        )
+                })
+                .cloned()
+                .collect(),
+        };
+        lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
     }
 
-    if !drafted_polylines.is_empty() {
+    if !drafted_polylines.is_empty() || !added_points.is_empty() {
         let draft_doc = DxfDocument {
-            polylines: drafted_polylines.to_vec(),
-            points: Vec::new(),
+            polylines: drafted_polylines
+                .iter()
+                .filter(|pl| {
+                    !hidden_layers.contains(&pl.layer)
+                        && keep_id(
+                            &feature_id_for_polyline(&pl.layer, &pl.vertices),
+                            FeatureReviewStatus::Verified,
+                        )
+                })
+                .cloned()
+                .collect(),
+            points: added_points
+                .iter()
+                .filter(|pt| {
+                    !hidden_layers.contains(&pt.layer)
+                        && keep_id(
+                            &feature_id_for_point(&pt.layer, pt.pos),
+                            FeatureReviewStatus::Verified,
+                        )
+                })
+                .cloned()
+                .collect(),
         };
         lines.extend(build_dxf_overlay_lines(&draft_doc, cloud.origin_world));
     }
@@ -721,6 +785,8 @@ const DRAFT_LAYERS: &[&str] = &[
     "UTILITY",
 ];
 
+const DROP_POINT_LAYERS: &[&str] = &["POLE", "SIGN", "UTILITY"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WorkspaceState {
     version: u32,
@@ -734,6 +800,10 @@ struct WorkspaceState {
     overlay_hidden_layers: BTreeSet<String>,
     qa_queue: QaQueue,
     drafted_polylines: Vec<DxfPolyline3d>,
+    #[serde(default)]
+    added_points: Vec<DxfPoint3d>,
+    #[serde(default)]
+    feature_reviews: BTreeMap<String, FeatureReviewStatus>,
 }
 
 struct ExternalAgentActivity {
@@ -778,8 +848,15 @@ struct PccApp {
     draft_layer: String,
     draft_active: Vec<[f64; 3]>,
     drafted_polylines: Vec<DxfPolyline3d>,
-    undo_stack: Vec<(Vec<DxfPolyline3d>, Vec<QaFlag>)>,
-    redo_stack: Vec<(Vec<DxfPolyline3d>, Vec<QaFlag>)>,
+    drop_point_mode: bool,
+    drop_point_layer: String,
+    added_points: Vec<DxfPoint3d>,
+    feature_reviews: BTreeMap<String, FeatureReviewStatus>,
+    review_tab: ReviewTab,
+    active_feature_id: Option<String>,
+    scroll_to_active_review: bool,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
     point_size: f32,
     auto_point_size: bool,
     edl_enabled: bool,
@@ -914,6 +991,9 @@ impl PccApp {
                 true,
                 &[],
                 &[],
+                &BTreeMap::new(),
+                QaStatusFilter::All,
+                &[],
                 &[],
             ))
         };
@@ -951,6 +1031,13 @@ impl PccApp {
             draft_layer: "CURB".to_string(),
             draft_active: Vec::new(),
             drafted_polylines: Vec::new(),
+            drop_point_mode: false,
+            drop_point_layer: "POLE".to_string(),
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
+            review_tab: ReviewTab::QaFlags,
+            active_feature_id: None,
+            scroll_to_active_review: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             point_size: 2.6,
@@ -1037,14 +1124,296 @@ impl PccApp {
             &self.overlay_hidden_layers,
             self.show_grid,
             &self.drafted_polylines,
+            &self.added_points,
+            &self.feature_reviews,
+            self.qa_status_filter,
             &self.draft_active,
             &self.measure_points,
         ));
     }
 
+    fn all_review_features(&self) -> Vec<ReviewFeatureItem> {
+        let mut out = Vec::new();
+        let o = self.cloud.origin_world;
+        let to_local = |p: [f64; 3]| -> [f32; 3] {
+            [(p[0] - o.x) as f32, (p[1] - o.y) as f32, (p[2] - o.z) as f32]
+        };
+
+        // Point assets first (POLE, SIGN) so punchcarding through point assets is instant.
+        if let Some(ov) = &self.overlay_dxf {
+            let mut per_layer_idx: BTreeMap<&str, usize> = BTreeMap::new();
+            for pt in &ov.points {
+                let n = per_layer_idx.entry(pt.layer.as_str()).or_insert(0);
+                *n += 1;
+                let id = feature_id_for_point(&pt.layer, pt.pos);
+                let status = self
+                    .feature_reviews
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(FeatureReviewStatus::Unreviewed);
+                out.push(ReviewFeatureItem {
+                    id,
+                    layer: pt.layer.clone(),
+                    label: format!("{} #{}", pt.layer, *n),
+                    origin: FeatureOrigin::AiExtracted,
+                    status,
+                    center_local: to_local(pt.pos),
+                    focus_dist: 12.0,
+                });
+            }
+        }
+        for (i, pt) in self.added_points.iter().enumerate() {
+            let id = feature_id_for_point(&pt.layer, pt.pos);
+            let status = self
+                .feature_reviews
+                .get(&id)
+                .copied()
+                .unwrap_or(FeatureReviewStatus::Verified);
+            out.push(ReviewFeatureItem {
+                id,
+                layer: pt.layer.clone(),
+                label: format!("{} +{}", pt.layer, i + 1),
+                origin: FeatureOrigin::AddedByHuman,
+                status,
+                center_local: to_local(pt.pos),
+                focus_dist: 12.0,
+            });
+        }
+        if let Some(ov) = &self.overlay_dxf {
+            let mut per_layer_idx: BTreeMap<&str, usize> = BTreeMap::new();
+            for pl in &ov.polylines {
+                if pl.vertices.is_empty() {
+                    continue;
+                }
+                let n = per_layer_idx.entry(pl.layer.as_str()).or_insert(0);
+                *n += 1;
+                let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
+                let status = self
+                    .feature_reviews
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(FeatureReviewStatus::Unreviewed);
+                let mid = pl.vertices[pl.vertices.len() / 2];
+                let first = pl.vertices[0];
+                let last = pl.vertices[pl.vertices.len() - 1];
+                let span = ((last[0] - first[0]).hypot(last[1] - first[1]) as f32).clamp(10.0, 36.0);
+                out.push(ReviewFeatureItem {
+                    id,
+                    layer: pl.layer.clone(),
+                    label: format!("{} L#{} ({}v)", pl.layer, *n, pl.vertices.len()),
+                    origin: FeatureOrigin::AiExtracted,
+                    status,
+                    center_local: to_local(mid),
+                    focus_dist: span,
+                });
+            }
+        }
+        for (i, pl) in self.drafted_polylines.iter().enumerate() {
+            if pl.vertices.is_empty() {
+                continue;
+            }
+            let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
+            let status = self
+                .feature_reviews
+                .get(&id)
+                .copied()
+                .unwrap_or(FeatureReviewStatus::Verified);
+            let mid = pl.vertices[pl.vertices.len() / 2];
+            out.push(ReviewFeatureItem {
+                id,
+                layer: pl.layer.clone(),
+                label: format!("{} +L{} ({}v)", pl.layer, i + 1, pl.vertices.len()),
+                origin: FeatureOrigin::AddedByHuman,
+                status,
+                center_local: to_local(mid),
+                focus_dist: 16.0,
+            });
+        }
+        out
+    }
+
+    fn visible_review_features(&self) -> Vec<ReviewFeatureItem> {
+        self.all_review_features()
+            .into_iter()
+            .filter(|it| {
+                if self.overlay_hidden_layers.contains(&it.layer) {
+                    return false;
+                }
+                match self.qa_status_filter {
+                    QaStatusFilter::All => true,
+                    QaStatusFilter::Pending => it.status == FeatureReviewStatus::Unreviewed,
+                    QaStatusFilter::Accepted => it.status == FeatureReviewStatus::Verified,
+                    QaStatusFilter::Rejected => it.status == FeatureReviewStatus::Rejected,
+                }
+            })
+            .collect()
+    }
+
+    fn layer_punchcard_summary(&self) -> BTreeMap<String, LayerPunchcardSummary> {
+        let mut map: BTreeMap<String, LayerPunchcardSummary> = BTreeMap::new();
+        for it in self.all_review_features() {
+            let entry = map.entry(it.layer).or_default();
+            entry.total += 1;
+            match it.status {
+                FeatureReviewStatus::Verified => entry.verified += 1,
+                FeatureReviewStatus::Rejected => entry.rejected += 1,
+                FeatureReviewStatus::Unreviewed => entry.unreviewed += 1,
+            }
+            if it.origin == FeatureOrigin::AddedByHuman {
+                entry.added_by_human += 1;
+            }
+        }
+        map
+    }
+
+    fn focus_review_feature(&mut self, item: &ReviewFeatureItem) {
+        self.active_feature_id = Some(item.id.clone());
+        self.camera.focus_on(item.center_local, item.focus_dist);
+        self.profile_center_x = item.center_local[0];
+        self.sync_slice_to_profile();
+        self.scroll_to_active_review = true;
+    }
+
+    fn sync_qa_flags_for_feature(
+        &mut self,
+        layer: &str,
+        center_local: [f32; 3],
+        status: FeatureReviewStatus,
+    ) {
+        let qa_st = match status {
+            FeatureReviewStatus::Verified => QaStatus::Accepted,
+            FeatureReviewStatus::Rejected => QaStatus::Rejected,
+            FeatureReviewStatus::Unreviewed => QaStatus::Pending,
+        };
+        for f in &mut self.qa_queue.flags {
+            if f.layer == layer {
+                let dx = f.pos_local[0] - center_local[0];
+                let dy = f.pos_local[1] - center_local[1];
+                let dz = f.pos_local[2] - center_local[2];
+                if dx * dx + dy * dy + dz * dz <= 0.5 * 0.5 {
+                    f.status = qa_st;
+                }
+            }
+        }
+    }
+
+    fn sync_features_for_qa_flag(&mut self, flag: &QaFlag, status: QaStatus) {
+        let f_st = match status {
+            QaStatus::Accepted => FeatureReviewStatus::Verified,
+            QaStatus::Rejected => FeatureReviewStatus::Rejected,
+            QaStatus::Pending => FeatureReviewStatus::Unreviewed,
+        };
+        let matching_ids: Vec<String> = self
+            .all_review_features()
+            .into_iter()
+            .filter(|it| {
+                if it.layer != flag.layer {
+                    return false;
+                }
+                let dx = it.center_local[0] - flag.pos_local[0];
+                let dy = it.center_local[1] - flag.pos_local[1];
+                let dz = it.center_local[2] - flag.pos_local[2];
+                dx * dx + dy * dy + dz * dz <= 0.5 * 0.5
+            })
+            .map(|it| it.id)
+            .collect();
+        for id in matching_ids {
+            self.feature_reviews.insert(id, f_st);
+        }
+    }
+
+    fn punch_active_feature(&mut self, new_status: FeatureReviewStatus) -> bool {
+        let visible = self.visible_review_features();
+        if visible.is_empty() {
+            return false;
+        }
+        let cur_idx = self
+            .active_feature_id
+            .as_ref()
+            .and_then(|id| visible.iter().position(|it| &it.id == id))
+            .unwrap_or(0);
+        let cur = visible[cur_idx].clone();
+        let changed = cur.status != new_status;
+        if changed {
+            self.push_undo_snapshot();
+            self.feature_reviews.insert(cur.id.clone(), new_status);
+            self.sync_qa_flags_for_feature(&cur.layer, cur.center_local, new_status);
+            self.refresh_lines();
+        }
+        // Advance to next visible Unreviewed item, falling back to next visible item.
+        let visible_after = self.visible_review_features();
+        if !visible_after.is_empty() {
+            let next_start = (cur_idx + 1).min(visible_after.len() - 1);
+            let next_item = visible_after[next_start..]
+                .iter()
+                .chain(visible_after[..next_start].iter())
+                .find(|it| it.id != cur.id && it.status == FeatureReviewStatus::Unreviewed)
+                .or_else(|| {
+                    visible_after
+                        .get((cur_idx + 1) % visible_after.len())
+                        .or_else(|| visible_after.first())
+                })
+                .cloned();
+            if let Some(target) = next_item {
+                self.focus_review_feature(&target);
+            }
+        }
+        changed
+    }
+
+    fn step_visible_review(&mut self, delta: isize) -> bool {
+        match self.review_tab {
+            ReviewTab::AllFeatures => {
+                let visible = self.visible_review_features();
+                if visible.is_empty() {
+                    return false;
+                }
+                let cur_idx = self
+                    .active_feature_id
+                    .as_ref()
+                    .and_then(|id| visible.iter().position(|it| &it.id == id))
+                    .unwrap_or(0);
+                let len = visible.len() as isize;
+                let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+                let target = visible[next_idx].clone();
+                self.focus_review_feature(&target);
+                true
+            }
+            ReviewTab::QaFlags => {
+                let vis_indices: Vec<usize> = self
+                    .qa_queue
+                    .flags
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        qa_flag_is_visible(f, &self.overlay_hidden_layers, self.qa_status_filter)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if vis_indices.is_empty() {
+                    return false;
+                }
+                let cur_pos = vis_indices
+                    .iter()
+                    .position(|&i| i == self.qa_queue.active_index)
+                    .unwrap_or(0);
+                let len = vis_indices.len() as isize;
+                let next_pos = ((cur_pos as isize + delta).rem_euclid(len)) as usize;
+                self.qa_queue.active_index = vis_indices[next_pos];
+                self.scroll_to_active_review = true;
+                self.focus_active_qa();
+                true
+            }
+        }
+    }
+
     fn push_undo_snapshot(&mut self) {
-        self.undo_stack
-            .push((self.drafted_polylines.clone(), self.qa_queue.flags.clone()));
+        self.undo_stack.push(UndoSnapshot {
+            drafted_polylines: self.drafted_polylines.clone(),
+            added_points: self.added_points.clone(),
+            qa_flags: self.qa_queue.flags.clone(),
+            feature_reviews: self.feature_reviews.clone(),
+        });
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
@@ -1052,36 +1421,66 @@ impl PccApp {
     }
 
     fn set_active_qa_status_with_undo(&mut self, status: QaStatus) -> bool {
-        if self.qa_queue.active().is_some_and(|f| f.status != status) {
-            self.push_undo_snapshot();
-            self.qa_queue.set_active_status(status);
-            true
-        } else {
-            false
+        let Some(active_flag) = self.qa_queue.active().cloned() else {
+            return false;
+        };
+        if active_flag.status == status {
+            return false;
         }
+        self.push_undo_snapshot();
+        self.qa_queue.set_active_status(status);
+        self.sync_features_for_qa_flag(&active_flag, status);
+        // Ensure active_index lands on a visible item if filters are active.
+        let vis_indices: Vec<usize> = self
+            .qa_queue
+            .flags
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                qa_flag_is_visible(f, &self.overlay_hidden_layers, self.qa_status_filter)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !vis_indices.is_empty() && !vis_indices.contains(&self.qa_queue.active_index) {
+            self.qa_queue.active_index = vis_indices[0];
+        }
+        self.scroll_to_active_review = true;
+        true
     }
 
     fn undo(&mut self) -> bool {
-        let Some((prev_polylines, prev_flags)) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack
-            .push((self.drafted_polylines.clone(), self.qa_queue.flags.clone()));
-        self.drafted_polylines = prev_polylines;
-        self.qa_queue.flags = prev_flags;
+        self.redo_stack.push(UndoSnapshot {
+            drafted_polylines: self.drafted_polylines.clone(),
+            added_points: self.added_points.clone(),
+            qa_flags: self.qa_queue.flags.clone(),
+            feature_reviews: self.feature_reviews.clone(),
+        });
+        self.drafted_polylines = prev.drafted_polylines;
+        self.added_points = prev.added_points;
+        self.qa_queue.flags = prev.qa_flags;
+        self.feature_reviews = prev.feature_reviews;
         self.refresh_lines();
         self.status_msg = "Undo applied".into();
         true
     }
 
     fn redo(&mut self) -> bool {
-        let Some((next_polylines, next_flags)) = self.redo_stack.pop() else {
+        let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack
-            .push((self.drafted_polylines.clone(), self.qa_queue.flags.clone()));
-        self.drafted_polylines = next_polylines;
-        self.qa_queue.flags = next_flags;
+        self.undo_stack.push(UndoSnapshot {
+            drafted_polylines: self.drafted_polylines.clone(),
+            added_points: self.added_points.clone(),
+            qa_flags: self.qa_queue.flags.clone(),
+            feature_reviews: self.feature_reviews.clone(),
+        });
+        self.drafted_polylines = next.drafted_polylines;
+        self.added_points = next.added_points;
+        self.qa_queue.flags = next.qa_flags;
+        self.feature_reviews = next.feature_reviews;
         self.refresh_lines();
         self.status_msg = "Redo applied".into();
         true
@@ -1144,6 +1543,8 @@ impl PccApp {
             overlay_hidden_layers: self.overlay_hidden_layers.clone(),
             qa_queue: self.qa_queue.clone(),
             drafted_polylines: self.drafted_polylines.clone(),
+            added_points: self.added_points.clone(),
+            feature_reviews: self.feature_reviews.clone(),
         };
         let body = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
         std::fs::write(path, body).map_err(|e| format!("Failed to write workspace: {}", e))
@@ -1187,6 +1588,11 @@ impl PccApp {
                 .add_polyline(pl.layer.clone(), pl.vertices.clone(), pl.closed)
                 .map_err(|e| format!("Invalid workspace drafted polyline: {}", e))?;
         }
+        for pt in &ws.added_points {
+            validated_drafts
+                .add_point(pt.layer.clone(), pt.pos)
+                .map_err(|e| format!("Invalid workspace added point: {}", e))?;
+        }
         // Validate every QA flag layer name (even 0-1 vertex flags) and finite coordinates.
         for flag in &ws.qa_queue.flags {
             let mut qa_check = DxfDocument::default();
@@ -1214,6 +1620,9 @@ impl PccApp {
         self.overlay_hidden_layers = ws.overlay_hidden_layers.clone();
         self.qa_queue = ws.qa_queue.clone();
         self.drafted_polylines = validated_drafts.polylines;
+        self.added_points = validated_drafts.points;
+        self.feature_reviews = ws.feature_reviews.clone();
+        self.active_feature_id = None;
         self.draft_active.clear();
         self.refresh_lines();
         Ok(ws)
@@ -1298,6 +1707,9 @@ impl PccApp {
                 self.measure_points.clear();
                 self.draft_active.clear();
                 self.drafted_polylines.clear();
+                self.added_points.clear();
+                self.feature_reviews.clear();
+                self.active_feature_id = None;
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.profile_center_x = (c.bounds.min_local[0] + c.bounds.max_local[0]) * 0.5;
@@ -1373,6 +1785,9 @@ impl PccApp {
                     self.measure_points.clear();
                     self.draft_active.clear();
                     self.drafted_polylines.clear();
+                    self.added_points.clear();
+                    self.feature_reviews.clear();
+                    self.active_feature_id = None;
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     self.profile_center_x = (bounds.min_local[0] + bounds.max_local[0]) * 0.5;
@@ -1966,6 +2381,7 @@ impl PccApp {
                 }
                 if let Some(qf) = parsed_qa_filter {
                     self.qa_status_filter = qf;
+                    lines_dirty = true;
                 }
                 if let Some(cam) = parsed_cam {
                     match cam {
@@ -2359,6 +2775,118 @@ impl PccApp {
                     }
                     Err(e) => err(-32000, &e),
                 }
+            }
+            "pcc.review" => {
+                // Phase 1: Validate all parameters before mutating state.
+                let parsed_tab = match params.get("tab") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "qa" | "qa_flags" => Some(ReviewTab::QaFlags),
+                        "features" | "all_features" | "all" => Some(ReviewTab::AllFeatures),
+                        _ => return err(-32602, "Invalid tab (expected 'qa' or 'features')"),
+                    },
+                    Some(_) => return err(-32602, "Invalid tab: expected string"),
+                };
+                let parsed_action = match params.get("action") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "accept" | "verify" => Some("accept"),
+                        "reject" => Some("reject"),
+                        "next" | "skip" => Some("next"),
+                        "prev" | "back" => Some("prev"),
+                        _ => {
+                            return err(
+                                -32602,
+                                "Invalid action (expected accept|reject|next|prev)",
+                            );
+                        }
+                    },
+                    Some(_) => return err(-32602, "Invalid action: expected string"),
+                };
+                let parsed_add_point = match params.get("add_point") {
+                    None | Some(Value::Null) => None,
+                    Some(obj) => {
+                        let Some(layer) = obj.get("layer").and_then(|v| v.as_str()) else {
+                            return err(-32602, "Invalid add_point: expected string 'layer'");
+                        };
+                        let Some(arr) = obj.get("pos").and_then(|v| v.as_array()) else {
+                            return err(-32602, "Invalid add_point: expected [x, y, z] 'pos'");
+                        };
+                        if arr.len() != 3 {
+                            return err(-32602, "Invalid add_point: 'pos' must have 3 elements");
+                        }
+                        let (Some(x), Some(y), Some(z)) =
+                            (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                        else {
+                            return err(-32602, "Invalid add_point: coordinates must be numbers");
+                        };
+                        let mut check = DxfDocument::default();
+                        if let Err(e) = check.add_point(layer, [x, y, z]) {
+                            return err(-32602, &e.to_string());
+                        }
+                        Some(DxfPoint3d {
+                            layer: layer.to_string(),
+                            pos: [x, y, z],
+                        })
+                    }
+                };
+
+                // Phase 2: Apply validated changes.
+                if let Some(tab) = parsed_tab {
+                    self.review_tab = tab;
+                    self.show_qa = true;
+                }
+                if let Some(pt) = parsed_add_point {
+                    let id = feature_id_for_point(&pt.layer, pt.pos);
+                    self.push_undo_snapshot();
+                    self.added_points.push(pt);
+                    self.feature_reviews
+                        .insert(id.clone(), FeatureReviewStatus::Verified);
+                    self.active_feature_id = Some(id);
+                    self.refresh_lines();
+                }
+                if let Some(act) = parsed_action {
+                    match act {
+                        "accept" => match self.review_tab {
+                            ReviewTab::AllFeatures => {
+                                self.punch_active_feature(FeatureReviewStatus::Verified);
+                            }
+                            ReviewTab::QaFlags => {
+                                if self.set_active_qa_status_with_undo(QaStatus::Accepted) {
+                                    self.refresh_lines();
+                                    self.focus_active_qa();
+                                }
+                            }
+                        },
+                        "reject" => match self.review_tab {
+                            ReviewTab::AllFeatures => {
+                                self.punch_active_feature(FeatureReviewStatus::Rejected);
+                            }
+                            ReviewTab::QaFlags => {
+                                if self.set_active_qa_status_with_undo(QaStatus::Rejected) {
+                                    self.refresh_lines();
+                                    self.focus_active_qa();
+                                }
+                            }
+                        },
+                        "next" => {
+                            self.step_visible_review(1);
+                        }
+                        "prev" => {
+                            self.step_visible_review(-1);
+                        }
+                        _ => {}
+                    }
+                }
+                let tab_str = match self.review_tab {
+                    ReviewTab::QaFlags => "qa",
+                    ReviewTab::AllFeatures => "features",
+                };
+                ok(json!({
+                    "tab": tab_str,
+                    "active_feature_id": self.active_feature_id,
+                    "layers": self.layer_punchcard_summary(),
+                }))
             }
             _ => err(-32601, "Method not found"),
         }
@@ -2874,6 +3402,7 @@ impl PccApp {
                 self.measure_mode = !self.measure_mode;
                 if self.measure_mode {
                     self.draft_mode = false;
+                    self.drop_point_mode = false;
                     self.status_msg =
                         "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
                             .into();
@@ -2885,12 +3414,26 @@ impl PccApp {
                 self.draft_mode = !self.draft_mode;
                 if self.draft_mode {
                     self.measure_mode = false;
+                    self.drop_point_mode = false;
                     self.status_msg = format!(
                         "Draft mode ON ({}) · Left-click points, Enter to finish polyline",
                         self.draft_layer
                     );
                 } else {
                     self.status_msg = "Draft mode OFF".into();
+                }
+            }
+            egui::Key::P => {
+                self.drop_point_mode = !self.drop_point_mode;
+                if self.drop_point_mode {
+                    self.measure_mode = false;
+                    self.draft_mode = false;
+                    self.status_msg = format!(
+                        "Drop Point mode ON ({}) · Left-click cloud to add human-verified point",
+                        self.drop_point_layer
+                    );
+                } else {
+                    self.status_msg = "Drop Point mode OFF".into();
                 }
             }
             egui::Key::Enter if self.draft_mode => {
@@ -2908,15 +3451,27 @@ impl PccApp {
                 }
             }
             egui::Key::Q => self.show_qa = !self.show_qa,
-            egui::Key::A if self.show_qa => {
-                qa_changed = self.set_active_qa_status_with_undo(QaStatus::Accepted);
-            }
-            egui::Key::R if self.show_qa => {
-                qa_changed = self.set_active_qa_status_with_undo(QaStatus::Rejected);
-            }
+            egui::Key::A if self.show_qa => match self.review_tab {
+                ReviewTab::QaFlags => {
+                    qa_changed = self.set_active_qa_status_with_undo(QaStatus::Accepted);
+                }
+                ReviewTab::AllFeatures => {
+                    self.punch_active_feature(FeatureReviewStatus::Verified);
+                }
+            },
+            egui::Key::R if self.show_qa => match self.review_tab {
+                ReviewTab::QaFlags => {
+                    qa_changed = self.set_active_qa_status_with_undo(QaStatus::Rejected);
+                }
+                ReviewTab::AllFeatures => {
+                    self.punch_active_feature(FeatureReviewStatus::Rejected);
+                }
+            },
             egui::Key::Space if self.show_qa => {
-                self.qa_queue.next_flag();
-                self.focus_active_qa();
+                self.step_visible_review(1);
+            }
+            egui::Key::Backspace if self.show_qa => {
+                self.step_visible_review(-1);
             }
             _ => {}
         }
@@ -2968,7 +3523,10 @@ impl PccApp {
     fn start_background_export(&mut self, out_path: PathBuf) {
         let cloud = self.cloud.clone();
         let qa = self.qa_queue.clone();
+        let overlay = self.overlay_dxf.clone();
         let drafted = self.drafted_polylines.clone();
+        let added_pts = self.added_points.clone();
+        let reviews = self.feature_reviews.clone();
         let (tx, rx) = mpsc::channel();
         self.status_msg = format!("Exporting {} on background worker…", out_path.display());
         self.export_rx = Some(rx);
@@ -2977,7 +3535,32 @@ impl PccApp {
             let res = (|| -> Result<String, String> {
                 let mut doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)
                     .map_err(|e| format!("DXF build failed: {}", e))?;
-                doc.polylines.extend(drafted);
+                if let Some(ov) = overlay {
+                    for pl in ov.polylines {
+                        let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
+                        if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                            doc.polylines.push(pl);
+                        }
+                    }
+                    for pt in ov.points {
+                        let id = feature_id_for_point(&pt.layer, pt.pos);
+                        if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                            doc.points.push(pt);
+                        }
+                    }
+                }
+                for pl in drafted {
+                    let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
+                    if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                        doc.polylines.push(pl);
+                    }
+                }
+                for pt in added_pts {
+                    let id = feature_id_for_point(&pt.layer, pt.pos);
+                    if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                        doc.points.push(pt);
+                    }
+                }
                 doc.write_dxf(&out_path)
                     .map_err(|e| format!("DXF export failed: {}", e))?;
                 let receipt_path = out_path.with_extension("receipt.json");
@@ -2985,9 +3568,10 @@ impl PccApp {
                     format!("Exported DXF, but failed to write receipt.json: {}", e)
                 })?;
                 Ok(format!(
-                    "Exported {} ({} polylines) + {}",
+                    "Exported {} ({} lines, {} points) + {}",
                     out_path.display(),
                     doc.polylines.len(),
+                    doc.points.len(),
                     receipt_path
                         .file_name()
                         .unwrap_or_default()
@@ -3610,6 +4194,40 @@ impl PccApp {
             self.qa_queue.active_index = idx;
             self.focus_active_qa();
         }
+
+        // Draw a glowing white 3D halo around the active feature in `All Features` punchcard mode.
+        if self.review_tab == ReviewTab::AllFeatures {
+            if let Some(active_id) = &self.active_feature_id {
+                if let Some(item) = self
+                    .all_review_features()
+                    .into_iter()
+                    .find(|it| &it.id == active_id)
+                {
+                    if let Some([sx, sy]) = self.camera.project_to_viewport(
+                        item.center_local,
+                        rect.width(),
+                        rect.height(),
+                    ) {
+                        let sp = egui::pos2(rect.left() + sx, rect.top() + sy);
+                        if rect.contains(sp) {
+                            painter.circle_stroke(
+                                sp,
+                                15.0,
+                                egui::Stroke::new(2.5_f32, egui::Color32::WHITE),
+                            );
+                            painter.circle_stroke(
+                                sp,
+                                19.0,
+                                egui::Stroke::new(
+                                    1.2_f32,
+                                    egui::Color32::from_rgba_unmultiplied(100, 210, 255, 220),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn draw_profile_panel(&mut self, ctx: &egui::Context) {
@@ -3935,12 +4553,14 @@ impl eframe::App for PccApp {
                 egui::Key::F,
                 egui::Key::M,
                 egui::Key::D,
+                egui::Key::P,
                 egui::Key::Enter,
                 egui::Key::Escape,
                 egui::Key::Q,
                 egui::Key::A,
                 egui::Key::R,
                 egui::Key::Space,
+                egui::Key::Backspace,
             ]
             .into_iter()
             .filter(|&k| i.key_pressed(k))
@@ -4123,6 +4743,7 @@ impl eframe::App for PccApp {
                     && self.measure_mode
                 {
                     self.draft_mode = false;
+                    self.drop_point_mode = false;
                 }
                 if ui
                     .toggle_value(&mut self.draft_mode, "Draft (D)")
@@ -4131,6 +4752,7 @@ impl eframe::App for PccApp {
                     && self.draft_mode
                 {
                     self.measure_mode = false;
+                    self.drop_point_mode = false;
                 }
                 if self.draft_mode {
                     egui::ComboBox::from_id_salt("pcc_draft_layer_combo")
@@ -4148,6 +4770,29 @@ impl eframe::App for PccApp {
                     {
                         self.finish_active_draft();
                     }
+                }
+                if ui
+                    .toggle_value(&mut self.drop_point_mode, "+ Point (P)")
+                    .on_hover_text("Click 3D cloud to drop a human-verified POLE / SIGN point into the DXF")
+                    .changed()
+                    && self.drop_point_mode
+                {
+                    self.measure_mode = false;
+                    self.draft_mode = false;
+                }
+                if self.drop_point_mode {
+                    egui::ComboBox::from_id_salt("pcc_drop_point_layer_combo")
+                        .selected_text(&self.drop_point_layer)
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for &layer in DROP_POINT_LAYERS {
+                                ui.selectable_value(
+                                    &mut self.drop_point_layer,
+                                    layer.to_string(),
+                                    layer,
+                                );
+                            }
+                        });
                 }
                 if ui
                     .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
@@ -4337,8 +4982,23 @@ impl eframe::App for PccApp {
                     let total = self.qa_queue.flags.len().max(1);
                     let progress = (accepted + rejected) as f32 / total as f32;
 
-                    ui.heading("Glass-Box QA Queue");
-                    // Build unified layer counts from CAD overlay (polylines + points) + QA flags so
+                    ui.horizontal(|ui| {
+                        ui.heading("Punchcard Review");
+                    });
+                    let all_feat_count = self.all_review_features().len();
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.review_tab,
+                            ReviewTab::QaFlags,
+                            format!("QA Flags ({})", self.qa_queue.flags.len()),
+                        );
+                        ui.selectable_value(
+                            &mut self.review_tab,
+                            ReviewTab::AllFeatures,
+                            format!("All Features ({})", all_feat_count),
+                        );
+                    });
+                    // Build unified layer counts from CAD overlay (polylines + points) + added + QA flags so
                     // layer checkboxes filter 3D lines, 3D pole/sign beacons, AND QA pins/cards together.
                     let mut layer_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
                     if let Some(ov) = &self.overlay_dxf {
@@ -4348,6 +5008,12 @@ impl eframe::App for PccApp {
                         for pt in &ov.points {
                             layer_counts.entry(pt.layer.clone()).or_default().1 += 1;
                         }
+                    }
+                    for pt in &self.added_points {
+                        layer_counts.entry(pt.layer.clone()).or_default().1 += 1;
+                    }
+                    for pl in &self.drafted_polylines {
+                        layer_counts.entry(pl.layer.clone()).or_default().0 += 1;
                     }
                     for f in &self.qa_queue.flags {
                         layer_counts.entry(f.layer.clone()).or_default().2 += 1;
@@ -4428,33 +5094,47 @@ impl eframe::App for PccApp {
                         }
                         ui.separator();
                     }
+                    let mut filter_changed = false;
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.qa_status_filter, QaStatusFilter::All, "All");
-                        ui.selectable_value(
-                            &mut self.qa_status_filter,
-                            QaStatusFilter::Pending,
-                            format!("Pending ({})", pending),
-                        );
-                        ui.selectable_value(
-                            &mut self.qa_status_filter,
-                            QaStatusFilter::Accepted,
-                            format!("Ok ({})", accepted),
-                        );
-                        ui.selectable_value(
-                            &mut self.qa_status_filter,
-                            QaStatusFilter::Rejected,
-                            format!("Rej ({})", rejected),
-                        );
+                        filter_changed |= ui
+                            .selectable_value(&mut self.qa_status_filter, QaStatusFilter::All, "All")
+                            .changed();
+                        filter_changed |= ui
+                            .selectable_value(
+                                &mut self.qa_status_filter,
+                                QaStatusFilter::Pending,
+                                "Unrev",
+                            )
+                            .changed();
+                        filter_changed |= ui
+                            .selectable_value(
+                                &mut self.qa_status_filter,
+                                QaStatusFilter::Accepted,
+                                "Ok",
+                            )
+                            .changed();
+                        filter_changed |= ui
+                            .selectable_value(
+                                &mut self.qa_status_filter,
+                                QaStatusFilter::Rejected,
+                                "Rej",
+                            )
+                            .changed();
                     });
+                    if filter_changed {
+                        self.refresh_lines();
+                    }
+
+                    if self.review_tab == ReviewTab::QaFlags {
                     ui.add(egui::ProgressBar::new(progress).text(format!(
-                        "{}/{} reviewed · {} pending",
+                        "{}/{} QA reviewed · {} pending",
                         accepted + rejected,
                         self.qa_queue.flags.len(),
                         pending
                     )));
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Click a 3D pin or press [A] Accept · [R] Reject · [Space] Next")
+                        egui::RichText::new("[A] Accept · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point")
                             .small()
                             .weak(),
                     );
@@ -4462,7 +5142,9 @@ impl eframe::App for PccApp {
 
                     let mut clicked_idx = None;
                     let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                    let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
                     egui::ScrollArea::vertical()
+                        .id_salt("pcc_qa_scroll")
                         .max_height(scroll_h)
                         .show(ui, |ui| {
                     for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
@@ -4525,6 +5207,9 @@ impl eframe::App for PccApp {
                             })
                             .response
                             .interact(egui::Sense::click());
+                        if selected && want_scroll {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if resp.clicked() {
                             clicked_idx = Some(idx);
                         }
@@ -4561,6 +5246,142 @@ impl eframe::App for PccApp {
                             self.focus_active_qa();
                         }
                     });
+                    } else {
+                        // All Features Punchcard Tab
+                        let summary = self.layer_punchcard_summary();
+                        let vis_features = self.visible_review_features();
+                        let (tot_all, tot_ver, tot_rej) = summary.values().fold(
+                            (0usize, 0usize, 0usize),
+                            |(t, v, r), s| (t + s.total, v + s.verified, r + s.rejected),
+                        );
+                        let feat_prog = (tot_ver + tot_rej) as f32 / tot_all.max(1) as f32;
+                        ui.add(egui::ProgressBar::new(feat_prog).text(format!(
+                            "{}/{} punched ({} ok · {} rej)",
+                            tot_ver + tot_rej,
+                            tot_all,
+                            tot_ver,
+                            tot_rej
+                        )));
+                        ui.label(
+                            egui::RichText::new("[A] Verify · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point")
+                                .small()
+                                .weak(),
+                        );
+                        ui.separator();
+
+                        let mut clicked_feat: Option<ReviewFeatureItem> = None;
+                        let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                        let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
+                        let cap = vis_features.len().min(400);
+                        egui::ScrollArea::vertical()
+                            .id_salt("pcc_features_scroll")
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                for item in &vis_features[..cap] {
+                                    let selected = self
+                                        .active_feature_id
+                                        .as_deref()
+                                        == Some(item.id.as_str());
+                                    let (badge, color) = match item.status {
+                                        FeatureReviewStatus::Unreviewed => {
+                                            ("UNREV", egui::Color32::from_rgb(148, 172, 210))
+                                        }
+                                        FeatureReviewStatus::Verified => {
+                                            ("OK", egui::Color32::from_rgb(66, 210, 125))
+                                        }
+                                        FeatureReviewStatus::Rejected => {
+                                            ("REJ", egui::Color32::from_rgb(235, 86, 86))
+                                        }
+                                    };
+                                    let frame_bg = if selected {
+                                        egui::Color32::from_rgb(30, 46, 70)
+                                    } else {
+                                        egui::Color32::from_rgb(20, 24, 33)
+                                    };
+                                    let resp = egui::Frame::NONE
+                                        .fill(frame_bg)
+                                        .stroke(egui::Stroke::new(
+                                            if selected { 1.5_f32 } else { 1.0_f32 },
+                                            if selected {
+                                                color
+                                            } else {
+                                                egui::Color32::from_rgb(38, 44, 58)
+                                            },
+                                        ))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(badge)
+                                                        .small()
+                                                        .strong()
+                                                        .color(color),
+                                                );
+                                                ui.strong(&item.label);
+                                                if item.origin == FeatureOrigin::AddedByHuman {
+                                                    ui.label(
+                                                        egui::RichText::new("HUMAN")
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(120, 220, 255)),
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if selected && want_scroll {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if resp.clicked() {
+                                        clicked_feat = Some(item.clone());
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                if vis_features.len() > cap {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Showing first {} of {} — uncheck large layers (e.g. CURB) to narrow",
+                                            cap,
+                                            vis_features.len()
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                            });
+                        if let Some(item) = clicked_feat {
+                            self.focus_review_feature(&item);
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("+ Verify (A)")
+                                        .fill(egui::Color32::from_rgb(28, 92, 58)),
+                                )
+                                .clicked()
+                            {
+                                self.punch_active_feature(FeatureReviewStatus::Verified);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("x Reject (R)")
+                                        .fill(egui::Color32::from_rgb(112, 38, 42)),
+                                )
+                                .clicked()
+                            {
+                                self.punch_active_feature(FeatureReviewStatus::Rejected);
+                            }
+                            if ui.small_button("<").on_hover_text("Previous (Backspace)").clicked() {
+                                self.step_visible_review(-1);
+                            }
+                            if ui.small_button(">").on_hover_text("Next (Space)").clicked() {
+                                self.step_visible_review(1);
+                            }
+                        });
+                    }
                 });
         }
 
@@ -4907,7 +5728,7 @@ impl eframe::App for PccApp {
                     self.cloud.bounds.max_local,
                 );
                 if response.clicked_by(egui::PointerButton::Primary)
-                    && (self.measure_mode || self.draft_mode)
+                    && (self.measure_mode || self.draft_mode || self.drop_point_mode)
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
@@ -4943,6 +5764,22 @@ impl eframe::App for PccApp {
                                     "Draft {}: {} vertices (Enter or Finish to commit)",
                                     self.draft_layer,
                                     self.draft_active.len()
+                                );
+                                self.refresh_lines();
+                            } else if self.drop_point_mode {
+                                let layer = self.drop_point_layer.clone();
+                                let id = feature_id_for_point(&layer, m.world_xyz);
+                                self.push_undo_snapshot();
+                                self.added_points.push(DxfPoint3d {
+                                    layer: layer.clone(),
+                                    pos: m.world_xyz,
+                                });
+                                self.feature_reviews
+                                    .insert(id.clone(), FeatureReviewStatus::Verified);
+                                self.active_feature_id = Some(id);
+                                self.status_msg = format!(
+                                    "Added human-verified {} at E {:.2}, N {:.2}, Z {:.2}",
+                                    layer, m.world_xyz[0], m.world_xyz[1], m.world_xyz[2]
                                 );
                                 self.refresh_lines();
                             }
@@ -5128,6 +5965,13 @@ mod tests {
             draft_layer: "CURB".into(),
             draft_active: Vec::new(),
             drafted_polylines: Vec::new(),
+            drop_point_mode: false,
+            drop_point_layer: "POLE".into(),
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
+            review_tab: ReviewTab::QaFlags,
+            active_feature_id: None,
+            scroll_to_active_review: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             point_size: 2.6,
@@ -5797,6 +6641,9 @@ mod tests {
             true,
             &[],
             &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
             &[],
         );
         let mut hidden = BTreeSet::new();
@@ -5809,6 +6656,9 @@ mod tests {
             &hidden,
             true,
             &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
             &[],
             &[],
         );
@@ -6024,6 +6874,8 @@ mod tests {
                 vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
                 closed: false,
             }],
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
         };
         assert!(app.apply_workspace_state(ws_bad_layer).is_err());
 
@@ -6043,6 +6895,8 @@ mod tests {
                 vertices: vec![[0.0, 0.0, 0.0]],
                 closed: false,
             }],
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
         };
         assert!(app.apply_workspace_state(ws_short_verts).is_err());
 
@@ -6070,6 +6924,8 @@ mod tests {
                 active_index: 0,
             },
             drafted_polylines: Vec::new(),
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
         };
         assert!(app.apply_workspace_state(ws_bad_qa_layer).is_err());
     }
@@ -6322,6 +7178,9 @@ mod tests {
             false,
             &[],
             &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
             &[],
         );
         let v_res = app
@@ -6345,6 +7204,9 @@ mod tests {
             &app.overlay_hidden_layers,
             false,
             &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
             &[],
             &[],
         );
@@ -6388,6 +7250,103 @@ mod tests {
     }
 
     #[test]
+    fn punchcard_review_syncs_qa_validates_add_point_persists_ids_and_handles_filters() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        // Populate 2 POLE points + 1 SIGN point in overlay_dxf, and a matching POLE QA flag at pole #1.
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [o.x + 10.0, o.y + 5.0, o.z]).unwrap();
+        ov.add_point("POLE", [o.x + 30.0, o.y + 5.0, o.z]).unwrap();
+        ov.add_point("SIGN", [o.x + 20.0, o.y - 5.0, o.z]).unwrap();
+        app.overlay_dxf = Some(ov);
+        app.qa_queue = QaQueue {
+            flags: vec![QaFlag {
+                id: "QA-POLE-1".into(),
+                layer: "POLE".into(),
+                reason: "Low-conf pole".into(),
+                confidence: 0.35,
+                pos_local: [10.0, 5.0, 0.0],
+                polyline_local: Vec::new(),
+                status: QaStatus::Pending,
+            }],
+            active_index: 0,
+        };
+
+        // 1. Switch to All Features tab and punch Accept on POLE #1 -> syncs QA-POLE-1 too!
+        let r1 = app
+            .handle_control_rpc(
+                json!(501),
+                "pcc.review",
+                &json!({"tab": "features", "action": "accept"}),
+            )
+            .unwrap();
+        assert_eq!(r1["result"]["tab"], "features");
+        assert_eq!(r1["result"]["layers"]["POLE"]["verified"], 1);
+        assert_eq!(r1["result"]["layers"]["POLE"]["unreviewed"], 1);
+        assert_eq!(app.qa_queue.flags[0].status, QaStatus::Accepted);
+
+        // 2. Reject POLE #2 -> removes its 3D beacon from normal build_scene_lines, but keeps it under Rejected filter.
+        let _ = app
+            .handle_control_rpc(json!(502), "pcc.review", &json!({"action": "reject"}))
+            .unwrap();
+        let norm_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            app.overlay_dxf.as_ref(),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &app.added_points,
+            &app.feature_reviews,
+            QaStatusFilter::All,
+            &[],
+            &[],
+        );
+        let rej_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            app.overlay_dxf.as_ref(),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &app.added_points,
+            &app.feature_reviews,
+            QaStatusFilter::Rejected,
+            &[],
+            &[],
+        );
+        assert!(rej_lines.len() > norm_lines.len());
+
+        // 3. Undo restores POLE #2 cleanly.
+        assert!(app.undo());
+        assert_eq!(app.layer_punchcard_summary()["POLE"].rejected, 0);
+
+        // 4. `add_point` validates R12 layer & finite coords, and adds orthogonal origin=AddedByHuman, status=Verified.
+        let bad_layer = app
+            .handle_control_rpc(
+                json!(503),
+                "pcc.review",
+                &json!({"add_point": {"layer": "BAD\n0\nEOF", "pos": [o.x, o.y, o.z]}}),
+            )
+            .unwrap();
+        assert_eq!(bad_layer["error"]["code"], -32602);
+
+        let add_ok = app
+            .handle_control_rpc(
+                json!(504),
+                "pcc.review",
+                &json!({"add_point": {"layer": "POLE", "pos": [o.x + 40.0, o.y + 5.0, o.z]}}),
+            )
+            .unwrap();
+        assert_eq!(add_ok["result"]["layers"]["POLE"]["added_by_human"], 1);
+        assert_eq!(add_ok["result"]["layers"]["POLE"]["verified"], 2);
+        assert_eq!(add_ok["result"]["layers"]["POLE"]["total"], 3);
+    }
+
+    #[test]
     fn undo_after_load_workspace_restores_consistent_state() {
         let mut app = test_app(false);
         let ws = WorkspaceState {
@@ -6406,6 +7365,8 @@ mod tests {
                 vertices: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
                 closed: false,
             }],
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
         };
         app.apply_workspace_state(ws).unwrap();
         // Undo immediately after workspace load must be a no-op (never leaves mixed camera/draft state).

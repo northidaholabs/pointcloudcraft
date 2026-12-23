@@ -374,6 +374,24 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "path": { "type": "string", "description": "Path to .pcc.json workspace file" }
                             }
                         }
+                    },
+                    {
+                        "name": "pcc_review_feature",
+                        "description": "Punchcard Feature Review control: switch tab ('qa'|'features'), punch action ('accept'|'reject'|'next'|'prev'), add a human-verified 3D point ({layer, pos:[x,y,z]}), or pass {} to inspect per-layer punchcard progress.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "tab": { "type": "string", "description": "qa | features" },
+                                "action": { "type": "string", "description": "accept | reject | next | prev" },
+                                "add_point": {
+                                    "type": "object",
+                                    "properties": {
+                                        "layer": { "type": "string" },
+                                        "pos": { "type": "array", "items": { "type": "number" } }
+                                    }
+                                }
+                            }
+                        }
                     }
                 ]
             }
@@ -473,6 +491,9 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 "pcc_load_workspace" => {
                     mcp_tool_result(id, send_control_request(port, "pcc.load_workspace", args_val).map_err(|e| e.to_string()))
                 }
+                "pcc_review_feature" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()))
+                }
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -532,6 +553,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_draft_polyline"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_save_workspace"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_review_feature"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
