@@ -32,7 +32,7 @@ jobs:
             target_label: windows-x86_64
             archive_ext: zip
             bin_ext: ".exe"
-          - os: macos-14
+          - os: macos-latest
             target_label: macos-arm64
             archive_ext: tar.gz
             bin_ext: ""
