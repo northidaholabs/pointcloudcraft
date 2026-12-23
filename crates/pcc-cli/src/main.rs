@@ -262,6 +262,8 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "lens": { "type": "string" },
                                 "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
                                 "hidden_classes": { "type": "array", "items": { "type": "integer" }, "description": "ASPRS class codes (0-31) to hide on GPU (empty array shows all classes)" },
+                                "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
+                                "qa_status_filter": { "type": "string", "description": "Filter Glass-Box QA queue & 3D pins by status: all | pending | accepted | rejected" },
                                 "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
                                 "camera": { "type": "string" },
                                 "focus_qa": { "type": "string" },

@@ -218,6 +218,30 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QaStatusFilter {
+    All,
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+fn qa_flag_is_visible(
+    flag: &QaFlag,
+    hidden_layers: &BTreeSet<String>,
+    status_filter: QaStatusFilter,
+) -> bool {
+    if hidden_layers.contains(&flag.layer) {
+        return false;
+    }
+    match status_filter {
+        QaStatusFilter::All => true,
+        QaStatusFilter::Pending => flag.status == QaStatus::Pending,
+        QaStatusFilter::Accepted => flag.status == QaStatus::Accepted,
+        QaStatusFilter::Rejected => flag.status == QaStatus::Rejected,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuideStep {
     Inspect,
     Profile,
@@ -349,12 +373,26 @@ fn build_scene_lines(
     }
 
     if let Ok(doc) = DxfDocument::from_cloud_and_qa(cloud, qa) {
-        lines.extend(build_dxf_overlay_lines(&doc, cloud.origin_world));
+        if hidden_layers.is_empty() {
+            lines.extend(build_dxf_overlay_lines(&doc, cloud.origin_world));
+        } else {
+            let filtered = DxfDocument {
+                polylines: doc
+                    .polylines
+                    .into_iter()
+                    .filter(|pl| !hidden_layers.contains(&pl.layer))
+                    .collect(),
+            };
+            lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
+        }
     }
 
     // Draw pending & rejected QA polylines directly over the cloud (accepted ones are in `doc`).
     for flag in &qa.flags {
-        if flag.polyline_local.len() < 2 || flag.status == QaStatus::Accepted {
+        if flag.polyline_local.len() < 2
+            || flag.status == QaStatus::Accepted
+            || hidden_layers.contains(&flag.layer)
+        {
             continue;
         }
         let dashed = flag.layer.starts_with("SUGGEST_");
@@ -745,6 +783,7 @@ struct PccApp {
     profile_sync_3d: bool,
     show_qa: bool,
     qa_queue: QaQueue,
+    qa_status_filter: QaStatusFilter,
     overlay_dxf: Option<DxfDocument>,
     overlay_hidden_layers: BTreeSet<String>,
     show_palette: bool,
@@ -917,6 +956,7 @@ impl PccApp {
             profile_sync_3d: false,
             show_qa: true,
             qa_queue,
+            qa_status_filter: QaStatusFilter::All,
             overlay_dxf: None,
             overlay_hidden_layers: BTreeSet::new(),
             show_palette: false,
@@ -1848,6 +1888,50 @@ impl PccApp {
                     Some(Value::Bool(b)) => Some(*b),
                     Some(_) => return err(-32602, "Invalid show_grid: expected boolean"),
                 };
+                let parsed_hidden_overlay: Option<BTreeSet<String>> =
+                    match params.get("hidden_overlay_layers") {
+                        None => None,
+                        Some(Value::Null) => Some(BTreeSet::new()),
+                        Some(Value::Array(arr)) => {
+                            let mut set = BTreeSet::new();
+                            for item in arr {
+                                match item.as_str() {
+                                    Some(s) => {
+                                        set.insert(s.to_string());
+                                    }
+                                    None => {
+                                        return err(
+                                            -32602,
+                                            "Invalid hidden_overlay_layers: expected array of strings",
+                                        );
+                                    }
+                                }
+                            }
+                            Some(set)
+                        }
+                        Some(_) => {
+                            return err(
+                                -32602,
+                                "Invalid hidden_overlay_layers: expected array of strings or null",
+                            );
+                        }
+                    };
+                let parsed_qa_filter = match params.get("qa_status_filter") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "all" => Some(QaStatusFilter::All),
+                        "pending" => Some(QaStatusFilter::Pending),
+                        "accepted" => Some(QaStatusFilter::Accepted),
+                        "rejected" => Some(QaStatusFilter::Rejected),
+                        _ => {
+                            return err(
+                                -32602,
+                                "Invalid qa_status_filter (expected all|pending|accepted|rejected)",
+                            );
+                        }
+                    },
+                    Some(_) => return err(-32602, "Invalid qa_status_filter: expected string"),
+                };
 
                 // Phase 2: Apply all validated changes atomically.
                 let mut lines_dirty = false;
@@ -1863,6 +1947,13 @@ impl PccApp {
                 if let Some(grid) = parsed_show_grid {
                     self.show_grid = grid;
                     lines_dirty = true;
+                }
+                if let Some(hidden_ov) = parsed_hidden_overlay {
+                    self.overlay_hidden_layers = hidden_ov;
+                    lines_dirty = true;
+                }
+                if let Some(qf) = parsed_qa_filter {
+                    self.qa_status_filter = qf;
                 }
                 if let Some(cam) = parsed_cam {
                     match cam {
@@ -3416,6 +3507,9 @@ impl PccApp {
         let mut clicked_idx: Option<usize> = None;
 
         for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
+            if !qa_flag_is_visible(flag, &self.overlay_hidden_layers, self.qa_status_filter) {
+                continue;
+            }
             let Some([sx, sy]) =
                 self.camera
                     .project_to_viewport(flag.pos_local, rect.width(), rect.height())
@@ -4229,25 +4323,54 @@ impl eframe::App for PccApp {
                     let progress = (accepted + rejected) as f32 / total as f32;
 
                     ui.heading("Glass-Box QA Queue");
+                    // Build unified layer counts from CAD overlay polylines + QA flags so
+                    // layer checkboxes filter BOTH 3D polylines AND QA pins/cards together.
+                    let mut layer_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
                     if let Some(ov) = &self.overlay_dxf {
-                        let mut layer_counts: BTreeMap<String, usize> = BTreeMap::new();
                         for pl in &ov.polylines {
-                            *layer_counts.entry(pl.layer.clone()).or_insert(0) += 1;
+                            layer_counts.entry(pl.layer.clone()).or_default().0 += 1;
                         }
+                    }
+                    for f in &self.qa_queue.flags {
+                        layer_counts.entry(f.layer.clone()).or_default().1 += 1;
+                    }
+                    if !layer_counts.is_empty() {
+                        let total_pl: usize = layer_counts.values().map(|(p, _)| *p).sum();
                         let mut clear_overlay = false;
                         let mut layers_changed = false;
                         egui::CollapsingHeader::new(format!(
-                            "CAD Overlay Layers ({} polylines)",
-                            ov.polylines.len()
+                            "CAD & QA Layer Filters ({} layers · {} lines)",
+                            layer_counts.len(),
+                            total_pl
                         ))
                         .default_open(true)
                         .show(ui, |ui| {
-                            for (layer, count) in &layer_counts {
-                                let mut visible = !self.overlay_hidden_layers.contains(layer);
-                                if ui
-                                    .checkbox(&mut visible, format!("{} ({})", layer, count))
-                                    .changed()
+                            ui.horizontal(|ui| {
+                                if ui.small_button("All").clicked() {
+                                    self.overlay_hidden_layers.clear();
+                                    layers_changed = true;
+                                }
+                                if ui.small_button("None").clicked() {
+                                    self.overlay_hidden_layers =
+                                        layer_counts.keys().cloned().collect();
+                                    layers_changed = true;
+                                }
+                                if self.overlay_dxf.is_some()
+                                    && ui.small_button("Clear Overlay").clicked()
                                 {
+                                    clear_overlay = true;
+                                }
+                            });
+                            for (layer, (pl_cnt, qa_cnt)) in &layer_counts {
+                                let mut visible = !self.overlay_hidden_layers.contains(layer);
+                                let label = if *qa_cnt > 0 && *pl_cnt > 0 {
+                                    format!("{} ({} lines · {} QA)", layer, pl_cnt, qa_cnt)
+                                } else if *pl_cnt > 0 {
+                                    format!("{} ({} lines)", layer, pl_cnt)
+                                } else {
+                                    format!("{} ({} QA)", layer, qa_cnt)
+                                };
+                                if ui.checkbox(&mut visible, label).changed() {
                                     if visible {
                                         self.overlay_hidden_layers.remove(layer);
                                     } else {
@@ -4255,9 +4378,6 @@ impl eframe::App for PccApp {
                                     }
                                     layers_changed = true;
                                 }
-                            }
-                            if ui.small_button("Clear Overlay").clicked() {
-                                clear_overlay = true;
                             }
                         });
                         if clear_overlay {
@@ -4269,6 +4389,24 @@ impl eframe::App for PccApp {
                         }
                         ui.separator();
                     }
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.qa_status_filter, QaStatusFilter::All, "All");
+                        ui.selectable_value(
+                            &mut self.qa_status_filter,
+                            QaStatusFilter::Pending,
+                            format!("Pending ({})", pending),
+                        );
+                        ui.selectable_value(
+                            &mut self.qa_status_filter,
+                            QaStatusFilter::Accepted,
+                            format!("Ok ({})", accepted),
+                        );
+                        ui.selectable_value(
+                            &mut self.qa_status_filter,
+                            QaStatusFilter::Rejected,
+                            format!("Rej ({})", rejected),
+                        );
+                    });
                     ui.add(egui::ProgressBar::new(progress).text(format!(
                         "{}/{} reviewed · {} pending",
                         accepted + rejected,
@@ -4289,6 +4427,13 @@ impl eframe::App for PccApp {
                         .max_height(scroll_h)
                         .show(ui, |ui| {
                     for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
+                        if !qa_flag_is_visible(
+                            flag,
+                            &self.overlay_hidden_layers,
+                            self.qa_status_filter,
+                        ) {
+                            continue;
+                        }
                         let selected = idx == self.qa_queue.active_index;
                         let (badge, color) = match flag.status {
                             QaStatus::Pending => ("PENDING", egui::Color32::from_rgb(245, 175, 42)),
@@ -4961,6 +5106,7 @@ mod tests {
             profile_sync_3d: false,
             show_qa: true,
             qa_queue: QaQueue::demo_corridor_flags(),
+            qa_status_filter: QaStatusFilter::All,
             overlay_dxf: None,
             overlay_hidden_layers: BTreeSet::new(),
             show_palette: false,
@@ -6119,6 +6265,87 @@ mod tests {
         let undo = send_rpc(4, "pcc.draft", json!({"undo": true}), &mut app);
         assert_eq!(undo["result"]["undone"], true);
         assert_eq!(undo["result"]["drafted_count"], 0);
+    }
+
+    #[test]
+    fn glass_box_qa_filters_control_cards_3d_pins_and_scene_lines() {
+        let mut app = test_app(false);
+        assert_eq!(app.qa_queue.flags.len(), 3);
+        let first_layer = app.qa_queue.flags[0].layer.clone();
+
+        // 1. Hiding a layer hides matching QA flags (cards + 3D pins) and removes their lines.
+        let baseline_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            None,
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &[],
+        );
+        let v_res = app
+            .handle_control_rpc(
+                json!(401),
+                "pcc.view",
+                &json!({"hidden_overlay_layers": [first_layer]}),
+            )
+            .unwrap();
+        assert_eq!(v_res["result"]["updated"], true);
+        assert!(!qa_flag_is_visible(
+            &app.qa_queue.flags[0],
+            &app.overlay_hidden_layers,
+            app.qa_status_filter
+        ));
+        let filtered_lines = build_scene_lines(
+            &app.cloud,
+            &app.qa_queue,
+            &app.slice,
+            None,
+            &app.overlay_hidden_layers,
+            false,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(filtered_lines.len() < baseline_lines.len());
+
+        // 2. Status filter (Pending / Accepted / Rejected / All) filters QA queue accurately.
+        app.overlay_hidden_layers.clear();
+        app.set_active_qa_status_with_undo(QaStatus::Accepted); // accepts QA-001
+        app.set_active_qa_status_with_undo(QaStatus::Rejected); // rejects QA-002
+
+        let f_acc = app
+            .handle_control_rpc(json!(402), "pcc.view", &json!({"qa_status_filter": "accepted"}))
+            .unwrap();
+        assert_eq!(f_acc["result"]["updated"], true);
+        let visible_acc: Vec<&str> = app
+            .qa_queue
+            .flags
+            .iter()
+            .filter(|f| qa_flag_is_visible(f, &app.overlay_hidden_layers, app.qa_status_filter))
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(visible_acc, vec!["QA-001"]);
+
+        let f_rej = app
+            .handle_control_rpc(json!(403), "pcc.view", &json!({"qa_status_filter": "rejected"}))
+            .unwrap();
+        assert_eq!(f_rej["result"]["updated"], true);
+        let visible_rej: Vec<&str> = app
+            .qa_queue
+            .flags
+            .iter()
+            .filter(|f| qa_flag_is_visible(f, &app.overlay_hidden_layers, app.qa_status_filter))
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(visible_rej, vec!["QA-002"]);
+
+        let f_bad = app
+            .handle_control_rpc(json!(404), "pcc.view", &json!({"qa_status_filter": "bogus"}))
+            .unwrap();
+        assert_eq!(f_bad["error"]["code"], -32602);
     }
 
     #[test]
