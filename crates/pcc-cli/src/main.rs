@@ -377,12 +377,14 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_review_feature",
-                        "description": "Punchcard Feature Review control: switch tab ('qa'|'features'), punch action ('accept'|'reject'|'next'|'prev'), add a human-verified 3D point ({layer, pos:[x,y,z]}), or pass {} to inspect per-layer punchcard progress.",
+                        "description": "Punchcard Feature Review control: switch tab ('qa'|'features'), punch action ('accept'|'reject'|'next'|'prev'), jump to a specific feature ('focus_id'), list visible features ('list': true), add a human-verified 3D point ({layer, pos:[x,y,z]}), or pass {} to inspect per-layer punchcard progress.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "tab": { "type": "string", "description": "qa | features" },
                                 "action": { "type": "string", "description": "accept | reject | next | prev" },
+                                "focus_id": { "type": "string", "description": "Jump camera & halo directly to a specific feature_id" },
+                                "list": { "type": "boolean", "description": "Include up to 200 visible review features in the response" },
                                 "add_point": {
                                     "type": "object",
                                     "properties": {

@@ -2831,10 +2831,31 @@ impl PccApp {
                     }
                 };
 
+                let parsed_focus_id = match params.get("focus_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let found = self
+                            .all_review_features()
+                            .into_iter()
+                            .find(|it| it.id == *s);
+                        match found {
+                            Some(item) => Some(item),
+                            None => return err(-32602, "focus_id not found in review features"),
+                        }
+                    }
+                    Some(_) => return err(-32602, "Invalid focus_id: expected string"),
+                };
+                let want_list = params.get("list").and_then(|v| v.as_bool()).unwrap_or(false);
+
                 // Phase 2: Apply validated changes.
                 if let Some(tab) = parsed_tab {
                     self.review_tab = tab;
                     self.show_qa = true;
+                }
+                if let Some(item) = parsed_focus_id {
+                    self.review_tab = ReviewTab::AllFeatures;
+                    self.show_qa = true;
+                    self.focus_review_feature(&item);
                 }
                 if let Some(pt) = parsed_add_point {
                     let id = feature_id_for_point(&pt.layer, pt.pos);
@@ -2882,11 +2903,29 @@ impl PccApp {
                     ReviewTab::QaFlags => "qa",
                     ReviewTab::AllFeatures => "features",
                 };
-                ok(json!({
+                let mut res = json!({
                     "tab": tab_str,
                     "active_feature_id": self.active_feature_id,
                     "layers": self.layer_punchcard_summary(),
-                }))
+                });
+                if want_list {
+                    let vis: Vec<Value> = self
+                        .visible_review_features()
+                        .into_iter()
+                        .take(200)
+                        .map(|it| {
+                            json!({
+                                "id": it.id,
+                                "layer": it.layer,
+                                "label": it.label,
+                                "origin": it.origin,
+                                "status": it.status,
+                            })
+                        })
+                        .collect();
+                    res["features"] = Value::Array(vis);
+                }
+                ok(res)
             }
             _ => err(-32601, "Method not found"),
         }
@@ -3520,6 +3559,45 @@ impl PccApp {
         });
     }
 
+    fn build_export_dxf_document(
+        cloud: &PointCloud,
+        qa: &QaQueue,
+        overlay: Option<&DxfDocument>,
+        drafted: &[DxfPolyline3d],
+        added_pts: &[DxfPoint3d],
+        reviews: &BTreeMap<String, FeatureReviewStatus>,
+    ) -> Result<DxfDocument, String> {
+        let mut doc = DxfDocument::from_cloud_and_qa(cloud, qa)
+            .map_err(|e| format!("DXF build failed: {}", e))?;
+        if let Some(ov) = overlay {
+            for pl in &ov.polylines {
+                let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
+                if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                    doc.polylines.push(pl.clone());
+                }
+            }
+            for pt in &ov.points {
+                let id = feature_id_for_point(&pt.layer, pt.pos);
+                if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                    doc.points.push(pt.clone());
+                }
+            }
+        }
+        for pl in drafted {
+            let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
+            if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                doc.polylines.push(pl.clone());
+            }
+        }
+        for pt in added_pts {
+            let id = feature_id_for_point(&pt.layer, pt.pos);
+            if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
+                doc.points.push(pt.clone());
+            }
+        }
+        Ok(doc)
+    }
+
     fn start_background_export(&mut self, out_path: PathBuf) {
         let cloud = self.cloud.clone();
         let qa = self.qa_queue.clone();
@@ -3533,34 +3611,14 @@ impl PccApp {
 
         std::thread::spawn(move || {
             let res = (|| -> Result<String, String> {
-                let mut doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)
-                    .map_err(|e| format!("DXF build failed: {}", e))?;
-                if let Some(ov) = overlay {
-                    for pl in ov.polylines {
-                        let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
-                        if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                            doc.polylines.push(pl);
-                        }
-                    }
-                    for pt in ov.points {
-                        let id = feature_id_for_point(&pt.layer, pt.pos);
-                        if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                            doc.points.push(pt);
-                        }
-                    }
-                }
-                for pl in drafted {
-                    let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
-                    if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                        doc.polylines.push(pl);
-                    }
-                }
-                for pt in added_pts {
-                    let id = feature_id_for_point(&pt.layer, pt.pos);
-                    if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                        doc.points.push(pt);
-                    }
-                }
+                let doc = Self::build_export_dxf_document(
+                    &cloud,
+                    &qa,
+                    overlay.as_ref(),
+                    &drafted,
+                    &added_pts,
+                    &reviews,
+                )?;
                 doc.write_dxf(&out_path)
                     .map_err(|e| format!("DXF export failed: {}", e))?;
                 let receipt_path = out_path.with_extension("receipt.json");
@@ -7160,6 +7218,25 @@ mod tests {
         let undo = send_rpc(4, "pcc.draft", json!({"undo": true}), &mut app);
         assert_eq!(undo["result"]["undone"], true);
         assert_eq!(undo["result"]["drafted_count"], 0);
+
+        // Also exercise `pcc.review` (add_point + list + focus_id) over the live loopback TCP server.
+        let o = app.cloud.origin_world;
+        let rev_add = send_rpc(
+            5,
+            "pcc.review",
+            json!({
+                "tab": "features",
+                "add_point": {"layer": "POLE", "pos": [o.x + 15.0, o.y + 3.0, o.z]},
+                "list": true
+            }),
+            &mut app,
+        );
+        assert_eq!(rev_add["result"]["layers"]["POLE"]["added_by_human"], 1);
+        let feats = rev_add["result"]["features"].as_array().unwrap();
+        assert_eq!(feats.len(), 1);
+        let fid = feats[0]["id"].as_str().unwrap().to_string();
+        let rev_focus = send_rpc(6, "pcc.review", json!({"focus_id": fid}), &mut app);
+        assert_eq!(rev_focus["result"]["active_feature_id"], fid);
     }
 
     #[test]
@@ -7344,6 +7421,71 @@ mod tests {
         assert_eq!(add_ok["result"]["layers"]["POLE"]["added_by_human"], 1);
         assert_eq!(add_ok["result"]["layers"]["POLE"]["verified"], 2);
         assert_eq!(add_ok["result"]["layers"]["POLE"]["total"], 3);
+
+        // 5. Reject POLE #2, then verify:
+        //    (a) DXF export excludes rejected POLE #2 while exporting POLE #1 + human-added POLE #3 as R12 POINTs.
+        let pole2_id = feature_id_for_point("POLE", [o.x + 30.0, o.y + 5.0, o.z]);
+        let _ = app
+            .handle_control_rpc(
+                json!(505),
+                "pcc.review",
+                &json!({"focus_id": pole2_id, "action": "reject"}),
+            )
+            .unwrap();
+        let export_doc = PccApp::build_export_dxf_document(
+            &app.cloud,
+            &app.qa_queue,
+            app.overlay_dxf.as_ref(),
+            &app.drafted_polylines,
+            &app.added_points,
+            &app.feature_reviews,
+        )
+        .unwrap();
+        let dxf_out = std::env::temp_dir().join(format!("pcc_punch_export_{}.dxf", std::process::id()));
+        export_doc.write_dxf(&dxf_out).unwrap();
+        let reloaded_dxf = DxfDocument::from_dxf_path(&dxf_out).unwrap();
+        let exported_pole_ids: Vec<String> = reloaded_dxf
+            .points
+            .iter()
+            .filter(|p| p.layer == "POLE")
+            .map(|p| feature_id_for_point(&p.layer, p.pos))
+            .collect();
+        assert_eq!(exported_pole_ids.len(), 2);
+        assert!(!exported_pole_ids.contains(&pole2_id));
+        let _ = std::fs::remove_file(&dxf_out);
+
+        //    (b) Non-`All` filter advance: under `Rejected` filter, `next` lands on POLE #2 and `accept` un-rejects it.
+        app.qa_status_filter = QaStatusFilter::Rejected;
+        let _ = app
+            .handle_control_rpc(json!(506), "pcc.review", &json!({"action": "next"}))
+            .unwrap();
+        assert_eq!(app.active_feature_id.as_deref(), Some(pole2_id.as_str()));
+        let _ = app
+            .handle_control_rpc(json!(507), "pcc.review", &json!({"action": "accept"}))
+            .unwrap();
+        assert_eq!(app.layer_punchcard_summary()["POLE"].rejected, 0);
+        assert_eq!(app.layer_punchcard_summary()["POLE"].verified, 3);
+
+        //    (c) Workspace `.pcc.json` round-trip after DXF re-import preserves `feature_reviews` + `added_points`.
+        let ws_path = std::env::temp_dir().join(format!("pcc_punch_ws_{}.pcc.json", std::process::id()));
+        let ws_str = ws_path.to_string_lossy().to_string();
+        assert_eq!(
+            app.handle_control_rpc(json!(508), "pcc.save_workspace", &json!({"path": ws_str}))
+                .unwrap()["result"]["saved"],
+            true
+        );
+        let mut app2 = test_app(false);
+        app2.overlay_dxf = app.overlay_dxf.clone(); // simulate fresh DXF re-import
+        assert_eq!(
+            app2.handle_control_rpc(json!(509), "pcc.load_workspace", &json!({"path": ws_str}))
+                .unwrap()["result"]["loaded"],
+            true
+        );
+        let sum2 = app2.layer_punchcard_summary();
+        assert_eq!(sum2["POLE"].verified, 3);
+        assert_eq!(sum2["POLE"].added_by_human, 1);
+        assert_eq!(sum2["POLE"].unreviewed, 0);
+        let _ = std::fs::remove_file(&ws_path);
     }
 
     #[test]
