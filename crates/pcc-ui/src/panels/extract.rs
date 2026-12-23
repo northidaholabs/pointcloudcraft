@@ -401,6 +401,33 @@ impl PccApp {
             ui.checkbox(&mut self.batch_wf_corridor, "Roadway Extraction AI");
             ui.checkbox(&mut self.batch_wf_canopy, "Canopy & Tree AI");
         });
+        if self.narrow_ai_config.token.is_none()
+            && self.narrow_ai_config.target == NarrowAiTarget::Cloud
+        {
+            self.narrow_ai_config.target = NarrowAiTarget::Local;
+        }
+        let batch_target = if self.narrow_ai_config.target == NarrowAiTarget::Cloud
+            && self.narrow_ai_config.token.is_some()
+        {
+            NarrowAiTarget::Cloud
+        } else {
+            NarrowAiTarget::Local
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Target:").small().weak());
+            ui.selectable_value(
+                &mut self.narrow_ai_config.target,
+                NarrowAiTarget::Local,
+                "Local (Air-Gapped)",
+            );
+            ui.add_enabled_ui(self.narrow_ai_config.token.is_some(), |ui| {
+                ui.selectable_value(
+                    &mut self.narrow_ai_config.target,
+                    NarrowAiTarget::Cloud,
+                    "Cloud (Explicit Opt-In)",
+                );
+            });
+        });
         let mut selected_wfs = Vec::new();
         if self.batch_wf_corridor {
             selected_wfs.push(NarrowAiWorkflow::Corridor);
@@ -409,23 +436,20 @@ impl PccApp {
             selected_wfs.push(NarrowAiWorkflow::Canopy);
         }
         let total_jobs = self.batch_files.len() * selected_wfs.len();
+        let start_label = if batch_target == NarrowAiTarget::Cloud {
+            format!("Start Cloud Batch ({} jobs)", total_jobs)
+        } else {
+            format!("Start Local Batch ({} jobs)", total_jobs)
+        };
         if ui
             .add_enabled(
                 self.batch_rx.is_none() && total_jobs > 0,
-                egui::Button::new(format!("Start Batch ({} jobs)", total_jobs))
-                    .fill(egui::Color32::from_rgb(34, 104, 196)),
+                egui::Button::new(start_label).fill(egui::Color32::from_rgb(34, 104, 196)),
             )
             .clicked()
         {
             let files = self.batch_files.clone();
-            let target = if self.narrow_ai_local_ready {
-                Some(NarrowAiTarget::Local)
-            } else if self.narrow_ai_config.token.is_some() {
-                Some(NarrowAiTarget::Cloud)
-            } else {
-                Some(NarrowAiTarget::Local)
-            };
-            if let Err(e) = self.start_batch_queue(files, selected_wfs, target) {
+            if let Err(e) = self.start_batch_queue(files, selected_wfs, Some(batch_target)) {
                 self.narrow_ai_last_msg = e;
             }
         }

@@ -218,7 +218,8 @@ pub fn validate_engine_url(url: &str, has_token: bool) -> Result<()> {
     }
     if has_token && !is_loopback_url(url) && !lower.starts_with("https://") {
         return Err(PccError::InvalidData(
-            "Refusing to send North Idaho Labs token over non-HTTPS remote URL".into(),
+            "Refusing to send North Idaho Labs token or point cloud over non-HTTPS remote URL"
+                .into(),
         ));
     }
     Ok(())
