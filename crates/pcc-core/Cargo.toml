@@ -1,0 +1,21 @@
+[package]
+name = "pcc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core f64 spatial engine, LAS/LAZ reader, R12 (AC1009) 3D DXF I/O, QA queue, and nilabs client for PointCloudCraft"
+
+[dependencies]
+bytemuck.workspace = true
+getrandom.workspace = true
+glam.workspace = true
+hex.workspace = true
+las.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

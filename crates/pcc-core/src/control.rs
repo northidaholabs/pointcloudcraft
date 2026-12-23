@@ -1,0 +1,318 @@
+use crate::{PccError, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Default local loopback port for the PointCloudCraft Desktop Control Protocol.
+/// Strictly bound to `127.0.0.1` — never exposed on non-loopback network interfaces.
+pub const DEFAULT_CONTROL_PORT: u16 = 17420;
+/// Maximum single JSON-RPC request line size (64 KiB) to prevent memory exhaustion.
+pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+
+pub fn control_port_from_env() -> u16 {
+    std::env::var("PCC_CONTROL_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_CONTROL_PORT)
+}
+
+/// Path to the per-user 0600 session token file for the local Desktop Control Protocol.
+/// Requires `$XDG_RUNTIME_DIR` on Unix (refuses shared world-writable `/tmp` fallback).
+pub fn control_token_path() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("pointcloudcraft.token"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        Err(PccError::InvalidData(
+            "XDG_RUNTIME_DIR is not set; refusing to place control token in shared /tmp".into(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::env::temp_dir().join("pointcloudcraft.token"))
+    }
+}
+
+/// Generate a cryptographically random 32-byte hex session token from OS randomness
+/// (`getrandom`) and write it atomically with mode `0600` on Unix.
+pub fn create_and_write_control_token() -> Result<String> {
+    let path = control_token_path()?;
+    write_control_token_to_path(&path)
+}
+
+pub fn write_control_token_to_path(path: &Path) -> Result<String> {
+    let mut entropy = [0u8; 32];
+    getrandom::fill(&mut entropy).map_err(|e| {
+        PccError::InvalidData(format!(
+            "OS randomness failure generating control token: {}",
+            e
+        ))
+    })?;
+    let token = hex::encode(entropy);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            // Refuse to follow symlinks or clobber a non-0600 file created by another user.
+            if meta.file_type().is_symlink() || (meta.mode() & 0o077) != 0 {
+                return Err(PccError::InvalidData(format!(
+                    "Refusing unsafe pre-existing token path: {}",
+                    path.display()
+                )));
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(token.as_bytes())?;
+        f.flush()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, &token)?;
+    }
+    Ok(token)
+}
+
+pub fn read_control_token() -> Result<String> {
+    let path = control_token_path()?;
+    let tok = std::fs::read_to_string(&path).map_err(|e| {
+        PccError::InvalidData(format!(
+            "Could not read control token at {} ({}). Is pointcloudcraft running?",
+            path.display(),
+            e
+        ))
+    })?;
+    Ok(tok.trim().to_string())
+}
+
+/// Validate a `pcc.screenshot` destination path: must be absolute, end in `.png`,
+/// and must not already exist (actual write uses `create_new(true)` to avoid TOCTOU).
+pub fn validate_screenshot_path(out: &str) -> Result<PathBuf> {
+    let p = Path::new(out);
+    if !p.is_absolute() {
+        return Err(PccError::InvalidData(
+            "Screenshot output path must be an absolute .png path".into(),
+        ));
+    }
+    let is_png = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err(PccError::InvalidData(
+            "Screenshot output path must have a .png extension".into(),
+        ));
+    }
+    if p.exists() {
+        return Err(PccError::InvalidData(format!(
+            "Refusing to overwrite existing file: {}",
+            p.display()
+        )));
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Send an authenticated JSON-RPC 2.0 request to a live `pointcloudcraft` window on `127.0.0.1:<port>`.
+pub fn send_control_request(port: u16, method: &str, params: Value) -> Result<Value> {
+    let token = read_control_token()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| {
+        PccError::InvalidData(format!(
+            "Could not connect to live PointCloudCraft window on 127.0.0.1:{} ({}). Is pointcloudcraft running?",
+            port, e
+        ))
+    })?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "token": token,
+        "method": method,
+        "params": params
+    });
+    writeln!(stream, "{}", req)?;
+    stream.flush()?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.take(MAX_CONTROL_LINE_BYTES as u64));
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Err(PccError::InvalidData(
+            "Empty response from PointCloudCraft control socket".into(),
+        ));
+    }
+    let resp: Value = serde_json::from_str(&line)?;
+    if let Some(err) = resp.get("error") {
+        let msg = err["message"].as_str().unwrap_or("Control RPC error");
+        return Err(PccError::InvalidData(msg.to_string()));
+    }
+    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Parse and authenticate an incoming JSON-RPC 2.0 line on the desktop control socket.
+/// Rejects HTTP verbs / non-JSON lines immediately (caller MUST close the socket on `Err`
+/// to prevent browser cross-protocol `fetch(..., {mode:'no-cors'})` attacks).
+pub fn parse_control_line(
+    line: &str,
+    expected_token: &str,
+) -> std::result::Result<(Value, String, Value), Value> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('{') {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32700, "message": "Parse error: expected JSON object" }
+        }));
+    }
+    let req: Value = serde_json::from_str(trimmed).map_err(|_| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32700, "message": "Parse error" }
+        })
+    })?;
+    if !req.is_object() {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    }
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let provided = req.get("token").and_then(|t| t.as_str()).unwrap_or("");
+    if provided != expected_token || expected_token.is_empty() {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32001, "message": "Unauthorized: invalid control token" }
+        }));
+    }
+    let Some(method) = req.get("method").and_then(|m| m.as_str()) else {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32600, "message": "Invalid Request: missing method" }
+        }));
+    };
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    if !params.is_object() {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "Invalid params: expected object" }
+        }));
+    }
+    Ok((id, method.to_string(), params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_line_parser_enforces_token_and_rejects_http_cross_protocol() {
+        let tok = "test-secret-token";
+        let (id, method, params) = parse_control_line(
+            r#"{"jsonrpc":"2.0","id":3,"token":"test-secret-token","method":"pcc.state","params":{}}"#,
+            tok,
+        )
+        .unwrap();
+        assert_eq!(id, 3);
+        assert_eq!(method, "pcc.state");
+        assert!(params.is_object());
+
+        // Cross-protocol browser POST request must fail immediately on the first line.
+        let http_err = parse_control_line("POST / HTTP/1.1\r\n", tok).unwrap_err();
+        assert_eq!(http_err["error"]["code"], -32700);
+
+        // Missing or wrong token must return -32001 Unauthorized.
+        let unauth = parse_control_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"pcc.state","params":{}}"#,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(unauth["error"]["code"], -32001);
+
+        let bad_params = parse_control_line(
+            r#"{"jsonrpc":"2.0","id":5,"token":"test-secret-token","method":"pcc.open","params":"x"}"#,
+            tok,
+        )
+        .unwrap_err();
+        assert_eq!(bad_params["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn screenshot_path_validation_requires_absolute_png_and_refuses_overwrite() {
+        assert!(validate_screenshot_path("relative.png").is_err());
+        assert!(validate_screenshot_path("/home/jim/.bashrc").is_err());
+        assert!(validate_screenshot_path("/tmp/not_a_png.txt").is_err());
+
+        let existing = std::env::temp_dir().join("pcc_existing_test.png");
+        std::fs::write(&existing, b"existing").unwrap();
+        assert!(validate_screenshot_path(&existing.display().to_string()).is_err());
+        let _ = std::fs::remove_file(&existing);
+
+        assert!(validate_screenshot_path(&existing.display().to_string()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_control_token_refuses_world_readable_preexisting_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join("pcc_unsafe_0644.token");
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, b"attacker").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(write_control_token_to_path(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_control_token_refuses_symlink() {
+        let dir = std::env::temp_dir();
+        let target = dir.join("pcc_symlink_target.txt");
+        let link = dir.join("pcc_symlink_test.token");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(write_control_token_to_path(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn write_control_token_generates_unique_os_random_tokens() {
+        let p1 = std::env::temp_dir().join("pcc_rand_tok_1.token");
+        let p2 = std::env::temp_dir().join("pcc_rand_tok_2.token");
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+
+        let t1 = write_control_token_to_path(&p1).unwrap();
+        let t2 = write_control_token_to_path(&p2).unwrap();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert_ne!(t1, t2);
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "pcc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Headless CLI and stdio MCP server for PointCloudCraft (PCC)"
+
+[[bin]]
+name = "pcc"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+pcc-core = { path = "../pcc-core" }
+serde.workspace = true
+serde_json.workspace = true

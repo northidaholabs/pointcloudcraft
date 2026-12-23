@@ -1,0 +1,56 @@
+pub mod audit;
+pub mod cloud;
+pub mod control;
+pub mod copc;
+pub mod copilot;
+pub mod dxf;
+pub mod measure;
+pub mod nilabs;
+pub mod qa;
+
+pub use audit::{audit_scan, ScanAudit};
+pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
+pub use control::{
+    control_port_from_env, create_and_write_control_token, parse_control_line,
+    send_control_request, validate_screenshot_path, DEFAULT_CONTROL_PORT, MAX_CONTROL_LINE_BYTES,
+};
+pub use copc::{
+    copc_node_bounds, parse_copc_info_vlr, read_copc_octree, select_visible_copc_nodes, CopcInfo,
+    CopcNode,
+};
+pub use copilot::{
+    fallback_parse_intent, parse_copilot_plan, run_copilot_query, CameraViewArg, ColorModeArg,
+    CopilotBackend, CopilotConfig, CopilotContext, CopilotPlan, PccAction, PROFILE_DEPTH_MAX,
+    PROFILE_DEPTH_MIN,
+};
+pub use dxf::{
+    feature_id_for_point, feature_id_for_polyline, DxfDocument, DxfPoint3d, DxfPolyline3d,
+    FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, DXF_ACADVER, DXF_FORMAT_LABEL,
+};
+pub use measure::{
+    measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,
+    PointMeasurement,
+};
+pub use nilabs::{
+    build_batch_items, preflight_narrow_ai, probe_engine_health, run_batch_fifo,
+    submit_narrow_ai_job, validate_engine_url, BatchItemState, BatchQueueItem, EngineHealth,
+    NarrowAiConfig, NarrowAiJobOutcome, NarrowAiPreflight, NarrowAiTarget, NarrowAiWorkflow,
+    DEFAULT_CLOUD_ENGINE_URL, DEFAULT_LOCAL_ENGINE_URL,
+};
+pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PccError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("LAS/LAZ read error: {0}")]
+    Las(#[from] las::Error),
+    #[error("Serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Invalid spatial data: {0}")]
+    InvalidData(String),
+}
+
+pub type Result<T> = std::result::Result<T, PccError>;

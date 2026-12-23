@@ -1,0 +1,585 @@
+use clap::{Parser, Subcommand};
+use pcc_core::{
+    audit_scan, build_batch_items, control_port_from_env, run_batch_fifo, send_control_request,
+    BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud,
+    QaQueue, Receipt,
+};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Parser)]
+#[command(
+    name = "pcc",
+    version,
+    about = "PointCloudCraft (PCC) headless CLI, desktop control client, and MCP server"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect a .las/.laz point cloud and print a deterministic JSON summary
+    Inspect {
+        /// Path to a .las or .laz file (omit to inspect the built-in demo corridor)
+        path: Option<PathBuf>,
+    },
+    /// Run a deterministic pre-drafting quality audit (density, CRS, spec readiness)
+    Audit {
+        /// Path to a .las or .laz file (omit to audit the built-in demo corridor)
+        path: Option<PathBuf>,
+    },
+    /// Export the synthetic demo corridor DXF + cryptographic receipt.json
+    DemoExport {
+        /// Output .dxf file path
+        #[arg(short, long, default_value = "pcc_demo_corridor.dxf")]
+        out: PathBuf,
+    },
+    /// Send a live JSON-RPC command to a running PointCloudCraft desktop window (127.0.0.1)
+    Ctl {
+        /// Method name (e.g. pcc.ping, pcc.state, pcc.audit, pcc.open, pcc.view, pcc.screenshot)
+        method: String,
+        /// Optional JSON object parameters (defaults to "{}")
+        #[arg(default_value = "{}")]
+        params: String,
+    },
+    /// Run a FIFO batch of Narrow AI workflows (roadway/canopy) across multiple .las/.laz tiles
+    Batch {
+        /// Narrow AI workflows to run (repeatable: roadway|corridor, canopy|trees)
+        #[arg(short, long = "workflow", required = true)]
+        workflows: Vec<String>,
+        /// Execution target (auto|local|cloud)
+        #[arg(long, default_value = "auto")]
+        target: String,
+        /// Input .las/.laz point cloud tiles
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
+    Mcp,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Inspect { path } => {
+            let cloud = match path {
+                Some(p) => PointCloud::from_las_path(&p)?,
+                None => PointCloud::demo_corridor(),
+            };
+            println!("{}", serde_json::to_string_pretty(&cloud.summary())?);
+        }
+        Commands::Audit { path } => {
+            let cloud = match path {
+                Some(p) => PointCloud::from_las_path(&p)?,
+                None => PointCloud::demo_corridor(),
+            };
+            println!("{}", serde_json::to_string_pretty(&audit_scan(&cloud))?);
+        }
+        Commands::DemoExport { out } => {
+            let cloud = PointCloud::demo_corridor();
+            let qa = QaQueue::demo_corridor_flags();
+            let doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)?;
+            doc.write_dxf(&out)?;
+            let receipt_path = out.with_extension("receipt.json");
+            let receipt = Receipt::build_and_write(&cloud, &out, &qa, &receipt_path)?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
+        Commands::Ctl { method, params } => {
+            let parsed: Value = serde_json::from_str(&params)?;
+            let res = send_control_request(control_port_from_env(), &method, parsed)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Batch {
+            workflows,
+            target,
+            files,
+        } => {
+            let mut parsed_wfs = Vec::new();
+            for w in &workflows {
+                let wf = NarrowAiWorkflow::from_str_loose(w)
+                    .ok_or_else(|| format!("Unknown workflow '{}' (expected corridor|canopy)", w))?;
+                if !parsed_wfs.contains(&wf) {
+                    parsed_wfs.push(wf);
+                }
+            }
+            let tgt = NarrowAiTarget::from_str_loose(&target)
+                .ok_or_else(|| format!("Unknown target '{}' (expected auto|local|cloud)", target))?;
+            let mut cfg = NarrowAiConfig::from_env();
+            cfg.target = tgt;
+            let items = build_batch_items(&files, &parsed_wfs);
+            let cancel = AtomicBool::new(false);
+            let done = run_batch_fifo(&cfg, items, &cancel, |it| {
+                eprintln!(
+                    "[batch #{}] {:?} {} ({})",
+                    it.id,
+                    it.state,
+                    it.workflow.display_name(),
+                    it.file.display()
+                );
+            });
+            let completed = done
+                .iter()
+                .filter(|i| i.state == BatchItemState::Completed)
+                .count();
+            let failed = done
+                .iter()
+                .filter(|i| i.state == BatchItemState::Failed)
+                .count();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "total": done.len(),
+                    "completed": completed,
+                    "failed": failed,
+                    "items": done,
+                }))?
+            );
+        }
+        Commands::Mcp => run_mcp_stdio()?,
+    }
+    Ok(())
+}
+
+fn mcp_tool_result(id: Value, res: std::result::Result<Value, String>) -> Value {
+    match res {
+        Ok(val) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                }]
+            }
+        }),
+        Err(msg) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": msg }]
+            }
+        }),
+    }
+}
+
+/// Process a single JSON-RPC 2.0 line for MCP.
+fn handle_mcp_line(line: &str) -> Option<Value> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            }));
+        }
+    };
+
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    }
+
+    let id = req.get("id")?.clone();
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+    let resp = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {
+                    "name": "pointcloudcraft",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": { "tools": {} }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "pcc_inspect_cloud",
+                        "description": "Headlessly inspect a local .las/.laz point cloud (or synthetic demo corridor if path omitted) and return CRS, f64 bounds, point count, and ASPRS class counts.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_audit_scan",
+                        "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density, CRS warnings, UAV/mobile-LiDAR spec readiness) on a local .las/.laz file.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_live_state",
+                        "description": "Read the live state of a running PointCloudCraft desktop window (cloud, CRS, lens, profile station, QA flags).",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "pcc_live_audit",
+                        "description": "Run a deterministic scan quality audit on the cloud currently loaded in the live PointCloudCraft window.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "pcc_live_open",
+                        "description": "Open a local .las/.laz file (or demo:true) in the live PointCloudCraft desktop window.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "demo": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_live_view",
+                        "description": "Control the live PointCloudCraft 3D viewport (lens: rgb|intensity|elevation|asprs, highlight_class: ASPRS class 0-255 or name or null, hidden_classes: array of ASPRS class codes 0-31 to hide on GPU, show_grid: bool, camera: top|iso|front|fit, focus_qa: QA-001, sync_3d: bool, step_profile: float).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "lens": { "type": "string" },
+                                "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
+                                "hidden_classes": { "type": "array", "items": { "type": "integer" }, "description": "ASPRS class codes (0-31) to hide on GPU (empty array shows all classes)" },
+                                "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
+                                "qa_status_filter": { "type": "string", "description": "Filter Glass-Box QA queue & 3D pins by status: all | pending | accepted | rejected" },
+                                "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
+                                "camera": { "type": "string" },
+                                "focus_qa": { "type": "string" },
+                                "sync_3d": { "type": "boolean" },
+                                "step_profile": { "type": "number" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_live_screenshot",
+                        "description": "Capture a PNG screenshot of the live PointCloudCraft window to a local path for visual inspection.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["out"],
+                            "properties": {
+                                "out": { "type": "string", "description": "Destination .png file path" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_run_narrow_ai",
+                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud, force: bool to override domain mismatch pre-flight guard).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["workflow"],
+                            "properties": {
+                                "workflow": { "type": "string", "description": "corridor | canopy" },
+                                "target": { "type": "string", "description": "auto | local | cloud" },
+                                "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_batch_submit",
+                        "description": "Submit a FIFO batch queue of .las/.laz tiles and Narrow AI workflows ('corridor', 'canopy') to the live PointCloudCraft desktop window.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["files", "workflows"],
+                            "properties": {
+                                "files": { "type": "array", "items": { "type": "string" } },
+                                "workflows": { "type": "array", "items": { "type": "string" } },
+                                "target": { "type": "string", "description": "auto | local | cloud" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_batch_status",
+                        "description": "Inspect the live FIFO Batch Queue status (queued/running/completed/failed items) in PointCloudCraft.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "pcc_load_overlay",
+                        "description": "Overlay an extracted 3D DXF file and/or North Idaho Labs qa_flags.json directly onto the live PointCloudCraft 3D viewport.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "dxf_path": { "type": "string", "description": "Path to 3D .dxf file" },
+                                "qa_json_path": { "type": "string", "description": "Path to corridor.deliver qa_flags.json" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_measure",
+                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, and 2D polygon area (pass p1+p2, points array, clear:true, or {} to read active UI measurements).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "p1": { "type": "array", "items": { "type": "number" } },
+                                "p2": { "type": "array", "items": { "type": "number" } },
+                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                                "clear": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_draft_polyline",
+                        "description": "Add a manual 3D polyline to the live PointCloudCraft DXF draft layer, or undo/redo/clear drafted linework.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "layer": { "type": "string", "description": "R12 DXF layer name (e.g. CURB, EDGE_OF_PAVEMENT)" },
+                                "vertices": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                                "closed": { "type": "boolean" },
+                                "undo": { "type": "boolean" },
+                                "redo": { "type": "boolean" },
+                                "clear": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_save_workspace",
+                        "description": "Save the current PointCloudCraft workspace (camera, class visibility, grid, QA decisions, drafted polylines) to a .pcc.json file.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": {
+                                "path": { "type": "string", "description": "Destination .pcc.json file path" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_load_workspace",
+                        "description": "Restore a saved PointCloudCraft .pcc.json workspace file into the live desktop window.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": {
+                                "path": { "type": "string", "description": "Path to .pcc.json workspace file" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_review_feature",
+                        "description": "Punchcard Feature Review control: switch tab ('qa'|'features'), punch action ('accept'|'reject'|'next'|'prev'), jump to a specific feature ('focus_id'), list visible features ('list': true), add a human-verified 3D point ({layer, pos:[x,y,z]}), or pass {} to inspect per-layer punchcard progress.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "tab": { "type": "string", "description": "qa | features" },
+                                "action": { "type": "string", "description": "accept | reject | next | prev" },
+                                "focus_id": { "type": "string", "description": "Jump camera & halo directly to a specific feature_id" },
+                                "list": { "type": "boolean", "description": "Include up to 200 visible review features in the response" },
+                                "add_point": {
+                                    "type": "object",
+                                    "properties": {
+                                        "layer": { "type": "string" },
+                                        "pos": { "type": "array", "items": { "type": "number" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let Some(params) = req.get("params").and_then(|p| p.as_object()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: missing params object" }
+                }));
+            };
+            let Some(name) = params.get("name").and_then(|n| n.as_str()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: missing tool name" }
+                }));
+            };
+            let args_val = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: 'arguments' must be an object" }
+                    }));
+                }
+            };
+
+            let port = control_port_from_env();
+            match name {
+                "pcc_inspect_cloud" | "pcc_audit_scan" => {
+                    let path = match args_val.get("path") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(PathBuf::from(s)),
+                        Some(_) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'path' must be a string" }
+                            }));
+                        }
+                    };
+                    let cloud_res = match path {
+                        Some(p) => PointCloud::from_las_path(&p),
+                        None => Ok(PointCloud::demo_corridor()),
+                    };
+                    let out = cloud_res
+                        .map_err(|e| e.to_string())
+                        .and_then(|c| {
+                            if name == "pcc_audit_scan" {
+                                serde_json::to_value(audit_scan(&c)).map_err(|e| e.to_string())
+                            } else {
+                                serde_json::to_value(c.summary()).map_err(|e| e.to_string())
+                            }
+                        });
+                    mcp_tool_result(id, out)
+                }
+                "pcc_live_state" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.state", json!({})).map_err(|e| e.to_string()))
+                }
+                "pcc_live_audit" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.audit", json!({})).map_err(|e| e.to_string()))
+                }
+                "pcc_live_open" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_live_view" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_live_screenshot" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.screenshot", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_run_narrow_ai" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_batch_submit" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.batch_submit", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_batch_status" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.batch_status", json!({})).map_err(|e| e.to_string()))
+                }
+                "pcc_load_overlay" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.load_overlay", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_measure" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.measure", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_draft_polyline" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_save_workspace" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.save_workspace", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_load_workspace" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.load_workspace", args_val).map_err(|e| e.to_string()))
+                }
+                "pcc_review_feature" => {
+                    mcp_tool_result(id, send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()))
+                }
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Unknown tool: {}", name) }
+                }),
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+        }),
+    };
+    Some(resp)
+}
+
+fn run_mcp_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if let Some(resp) = handle_mcp_line(&line) {
+            writeln!(stdout, "{}", resp)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_notifications_produce_no_reply_and_bad_json_returns_32700() {
+        assert!(handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#).is_none());
+        assert!(handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+
+        let err = handle_mcp_line("{not valid json").unwrap();
+        assert_eq!(err["error"]["code"], -32700);
+        assert!(err["id"].is_null());
+
+        let invalid = handle_mcp_line("[]").unwrap();
+        assert_eq!(invalid["error"]["code"], -32600);
+        assert!(invalid["id"].is_null());
+
+        let list = handle_mcp_line(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#).unwrap();
+        assert_eq!(list["id"], 7);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 14);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"
+            && t["inputSchema"]["properties"]["force"]["type"] == "boolean"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_batch_status"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_measure"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_draft_polyline"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_save_workspace"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_review_feature"));
+
+        let bad_path = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_path["error"]["code"], -32602);
+
+        let no_params = handle_mcp_line(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call"}"#).unwrap();
+        assert_eq!(no_params["error"]["code"], -32602);
+
+        let bad_args = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
+
+        // Offline audit tool works cleanly on demo corridor.
+        let audit = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pcc_audit_scan","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert!(audit["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("meets_uav_15_spec"));
+    }
+}
