@@ -51,8 +51,8 @@ enum Commands {
         /// Narrow AI workflows to run (repeatable: roadway|corridor, canopy|trees)
         #[arg(short, long = "workflow", required = true)]
         workflows: Vec<String>,
-        /// Execution target (auto|local|cloud)
-        #[arg(long, default_value = "auto")]
+        /// Execution target (local|cloud|auto) — defaults strictly to local
+        #[arg(long, default_value = "local")]
         target: String,
         /// Input .las/.laz point cloud tiles
         #[arg(required = true)]
@@ -286,14 +286,27 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
-                        "name": "pcc_run_narrow_ai",
-                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud, force: bool to override domain mismatch pre-flight guard).",
+                        "name": "pcc_extract",
+                        "description": "Extract 3D CAD features ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the loaded cloud. Strictly local-only by default (127.0.0.1:8787, never silently uploads NDA files); pass target:'cloud' only with explicit opt-in.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["workflow"],
                             "properties": {
                                 "workflow": { "type": "string", "description": "corridor | canopy" },
-                                "target": { "type": "string", "description": "auto | local | cloud" },
+                                "target": { "type": "string", "description": "local (default) | cloud | auto" },
+                                "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_run_narrow_ai",
+                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target defaults strictly to local; pass target:'cloud' only for explicit opt-in).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["workflow"],
+                            "properties": {
+                                "workflow": { "type": "string", "description": "corridor | canopy" },
+                                "target": { "type": "string", "description": "local (default) | cloud | auto" },
                                 "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
                             }
                         }
@@ -475,6 +488,10 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     send_control_request(port, "pcc.screenshot", args_val)
                         .map_err(|e| e.to_string()),
                 ),
+                "pcc_extract" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.extract", args_val).map_err(|e| e.to_string()),
+                ),
                 "pcc_run_narrow_ai" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()),
@@ -571,6 +588,11 @@ mod tests {
         assert_eq!(list["id"], 7);
         let tools = list["result"]["tools"].as_array().unwrap();
         assert!(tools.len() >= 14);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_extract"
+            && t["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("local-only by default")));
         assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"
             && t["inputSchema"]["properties"]["force"]["type"] == "boolean"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));

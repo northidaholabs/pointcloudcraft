@@ -314,7 +314,28 @@ impl PccApp {
                     &["laz", "las", "ply", "LAZ", "LAS", "PLY"],
                 )
                 .pick_file();
-            let _ = tx.send(picked);
+            if tx.send(picked).is_err() {
+                // UI closed before dialog returned.
+            }
+        });
+    }
+
+    pub(crate) fn open_batch_files_dialog_async(&mut self) {
+        if self.pick_batch_files_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pick_batch_files_rx = Some(rx);
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter(
+                    "Point Clouds (.laz, .las, .ply)",
+                    &["las", "laz", "ply", "LAS", "LAZ", "PLY"],
+                )
+                .pick_files();
+            if tx.send(picked).is_err() {
+                // UI closed before batch dialog returned.
+            }
         });
     }
 

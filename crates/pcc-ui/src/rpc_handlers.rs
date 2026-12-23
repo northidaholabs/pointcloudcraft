@@ -92,7 +92,7 @@ impl PccApp {
                 ok(json!({ "loading": path_str }))
             }
             "pcc.view" => self.handle_rpc_view(id, params),
-            "pcc.run_ai" => {
+            "pcc.extract" | "pcc.run_ai" => {
                 let Some(wf_str) = params.get("workflow").and_then(|v| v.as_str()) else {
                     return err(
                         -32602,
@@ -102,11 +102,12 @@ impl PccApp {
                 let Some(workflow) = NarrowAiWorkflow::from_str_loose(wf_str) else {
                     return err(-32602, "Invalid workflow (expected corridor|canopy)");
                 };
+                // Strictly local-only by default: never silently upload NDA files to cloud.
                 let target = match params.get("target") {
-                    None | Some(Value::Null) => None,
+                    None | Some(Value::Null) => NarrowAiTarget::Local,
                     Some(Value::String(s)) => match NarrowAiTarget::from_str_loose(s) {
-                        Some(t) => Some(t),
-                        None => return err(-32602, "Invalid target (expected auto|local|cloud)"),
+                        Some(t) => t,
+                        None => return err(-32602, "Invalid target (expected local|cloud|auto)"),
                     },
                     Some(_) => return err(-32602, "Invalid target: expected string"),
                 };
@@ -129,11 +130,12 @@ impl PccApp {
                         );
                     }
                 }
-                self.trigger_narrow_ai(workflow, target);
+                self.trigger_narrow_ai(workflow, Some(target));
                 ok(json!({
                     "started": true,
                     "workflow": workflow.job_type(),
                     "display_name": workflow.display_name(),
+                    "target": target,
                     "warnings": preflight.warnings,
                 }))
             }
@@ -166,11 +168,12 @@ impl PccApp {
                         workflows.push(s);
                     }
                 }
+                // Strictly local-only by default for batch submissions as well.
                 let target = match params.get("target") {
-                    None | Some(Value::Null) => None,
+                    None | Some(Value::Null) => Some(NarrowAiTarget::Local),
                     Some(Value::String(s)) => match NarrowAiTarget::from_str_loose(s) {
                         Some(t) => Some(t),
-                        None => return err(-32602, "Invalid target (expected auto|local|cloud)"),
+                        None => return err(-32602, "Invalid target (expected local|cloud|auto)"),
                     },
                     Some(_) => return err(-32602, "Invalid target: expected string"),
                 };
@@ -517,6 +520,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Pre-flight mismatch"));
+        // pcc.extract defaults strictly to local-only even when cloud token is present.
+        app.narrow_ai_config.token = Some("nilc_test".into());
+        app.narrow_ai_config.target = NarrowAiTarget::Cloud;
+        let ext_local = app
+            .handle_control_rpc(
+                json!(91),
+                "pcc.extract",
+                &json!({"workflow": "corridor", "force": true}),
+            )
+            .unwrap();
+        assert_eq!(ext_local["result"]["started"], true);
+        assert_eq!(ext_local["result"]["target"], "local");
+        app.cancel_active_ai();
         app.cloud.source_path = None;
 
         // Batch RPC validation: reject invalid workflows/targets, accept valid batch, reject overlap.

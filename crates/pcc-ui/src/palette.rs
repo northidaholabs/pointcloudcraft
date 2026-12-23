@@ -30,6 +30,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "profile",
     "slice",
     "qa",
+    "extract",
     "guide",
     "view:top",
     "view:iso",
@@ -226,6 +227,9 @@ impl PccApp {
             self.show_profile = !self.show_profile;
         } else if c == "qa" {
             self.show_qa = !self.show_qa;
+        } else if c == "extract" {
+            self.show_narrow_ai = true;
+            self.refresh_narrow_ai_health();
         } else if c == "guide" {
             self.show_guide = !self.show_guide;
         } else if c == "view:top" {

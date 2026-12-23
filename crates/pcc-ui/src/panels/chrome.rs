@@ -26,8 +26,8 @@ impl PccApp {
                         self.show_palette = !self.show_palette;
                     }
                     if ui
-                        .toggle_value(&mut self.show_narrow_ai, "Run AI")
-                        .on_hover_text("Run Roadway Extraction AI or Canopy & Tree AI on the loaded cloud")
+                        .toggle_value(&mut self.show_narrow_ai, "Extract AI Features")
+                        .on_hover_text("Run Roadway Extraction AI or Canopy & Tree AI (local air-gapped or cloud test drive)")
                         .changed()
                         && self.show_narrow_ai
                     {

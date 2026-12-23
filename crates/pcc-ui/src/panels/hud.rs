@@ -33,11 +33,12 @@ impl PccApp {
                     true,
                 ))
             } else if let Some(t) = self.narrow_ai_started {
-                Some((
-                    format!("{} · Running…", self.narrow_ai_active_label),
-                    t,
-                    true,
-                ))
+                let label = if self.narrow_ai_progress_text.is_empty() {
+                    format!("{} · Running…", self.narrow_ai_active_label)
+                } else {
+                    self.narrow_ai_progress_text.clone()
+                };
+                Some((label, t, true))
             } else if let Some(t) = self.batch_started {
                 let done_cnt = self
                     .batch_items

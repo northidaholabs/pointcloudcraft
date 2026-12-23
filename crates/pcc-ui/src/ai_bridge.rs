@@ -1,8 +1,12 @@
+use crate::palette::GuideStep;
+use crate::workspace::ReviewTab;
 use crate::PccApp;
 use pcc_core::{
-    build_batch_items, probe_engine_health, run_batch_fifo, run_copilot_query,
-    submit_narrow_ai_job, BatchItemState, CameraViewArg, ColorModeArg, CopilotContext, CopilotPlan,
-    NarrowAiTarget, NarrowAiWorkflow, PccAction, QaStatus, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    build_batch_items, probe_engine_health, request_cloud_otp, run_batch_fifo, run_copilot_query,
+    run_narrow_ai_extraction, verify_cloud_otp, BatchItemState, CameraViewArg, ColorModeArg,
+    CopilotContext, CopilotPlan, DxfDocument, ExtractionArtifacts, ExtractionProgress,
+    NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome, OtpVerifyOutcome, PccAction, QaQueue,
+    QaStatus, Receipt, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::ColorMode;
 use std::path::PathBuf;
@@ -10,6 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(crate) enum NarrowAiWorkerEvent {
+    Progress(ExtractionProgress),
+    Finished(pcc_core::Result<ExtractionArtifacts>),
+}
+
+pub(crate) enum CloudOtpEvent {
+    Requested(pcc_core::Result<OtpRequestOutcome>),
+    Verified(pcc_core::Result<OtpVerifyOutcome>),
+}
 
 pub(crate) struct ExternalAgentActivity {
     pub(crate) label: String,
@@ -193,6 +207,41 @@ impl PccApp {
         });
     }
 
+    pub(crate) fn request_cloud_otp_async(&mut self) {
+        if self.cloud_otp_rx.is_some() {
+            return;
+        }
+        let email = self.cloud_otp_email.trim().to_string();
+        let cloud_url = self.narrow_ai_config.cloud_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cloud_otp_rx = Some(rx);
+        self.cloud_otp_status = "Sending 6-digit code…".into();
+        std::thread::spawn(move || {
+            let res = request_cloud_otp(&cloud_url, &email);
+            if tx.send(CloudOtpEvent::Requested(res)).is_err() {
+                // UI closed before OTP request returned.
+            }
+        });
+    }
+
+    pub(crate) fn verify_cloud_otp_async(&mut self) {
+        if self.cloud_otp_rx.is_some() {
+            return;
+        }
+        let email = self.cloud_otp_email.trim().to_string();
+        let code = self.cloud_otp_code.trim().to_string();
+        let cloud_url = self.narrow_ai_config.cloud_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cloud_otp_rx = Some(rx);
+        self.cloud_otp_status = "Verifying 6-digit code…".into();
+        std::thread::spawn(move || {
+            let res = verify_cloud_otp(&cloud_url, &email, &code);
+            if tx.send(CloudOtpEvent::Verified(res)).is_err() {
+                // UI closed before OTP verification returned.
+            }
+        });
+    }
+
     pub(crate) fn trigger_narrow_ai(
         &mut self,
         workflow: NarrowAiWorkflow,
@@ -215,15 +264,126 @@ impl PccApp {
         if let Some(t) = target_override {
             cfg.target = t;
         }
+        let out_dir = path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("pcc_extract"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         self.narrow_ai_rx = Some(rx);
+        self.narrow_ai_cancel = Some(cancel);
         self.narrow_ai_started = Some(Instant::now());
         self.narrow_ai_active_label = workflow.display_name().to_string();
-        self.narrow_ai_last_msg = format!("Submitting {}…", workflow.display_name());
+        self.narrow_ai_progress_text = format!("{} · Submitting…", workflow.display_name());
+        self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
         self.status_msg = format!("Running {}…", workflow.display_name());
         std::thread::spawn(move || {
-            let _ = tx.send(submit_narrow_ai_job(&cfg, workflow, &path));
+            let tx_prog = tx.clone();
+            let res = run_narrow_ai_extraction(
+                &cfg,
+                workflow,
+                &path,
+                &out_dir,
+                &cancel_worker,
+                Duration::from_millis(500),
+                |prog| {
+                    if tx_prog.send(NarrowAiWorkerEvent::Progress(prog)).is_err() {
+                        // UI closed during progress reporting.
+                    }
+                },
+            );
+            if tx.send(NarrowAiWorkerEvent::Finished(res)).is_err() {
+                // UI closed before extraction completed.
+            }
         });
+    }
+
+    pub(crate) fn apply_extraction_artifacts(&mut self, artifacts: ExtractionArtifacts) {
+        let mut loaded_dxf_counts: Option<(usize, usize)> = None;
+        if let Some(dxf_path) = &artifacts.dxf_path {
+            match DxfDocument::from_dxf_path(dxf_path) {
+                Ok(doc) => {
+                    loaded_dxf_counts = Some((doc.polylines.len(), doc.points.len()));
+                    self.overlay_dxf = Some(doc);
+                    self.overlay_hidden_layers.clear();
+                }
+                Err(e) => {
+                    let msg = format!("Extraction finished, but DXF load failed: {}", e);
+                    self.narrow_ai_last_msg = msg.clone();
+                    self.status_msg = msg;
+                    return;
+                }
+            }
+        }
+        if let Some(qa_path) = &artifacts.qa_json_path {
+            match QaQueue::from_corridor_qa_json(qa_path, self.cloud.origin_world) {
+                Ok(q) => {
+                    self.qa_queue = q;
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                }
+                Err(e) => {
+                    let msg = format!("Extraction finished, but QA JSON load failed: {}", e);
+                    self.narrow_ai_last_msg = msg.clone();
+                    self.status_msg = msg;
+                    return;
+                }
+            }
+        }
+        // Guarantee a verified receipt.json next to the output DXF on every completed run.
+        let mut receipt_note = String::new();
+        if let Some(dxf_path) = &artifacts.dxf_path {
+            let verified_receipt = match &artifacts.receipt_path {
+                Some(rp) if rp.is_file() => Ok(rp.clone()),
+                _ => {
+                    let fallback = dxf_path.with_extension("receipt.json");
+                    Receipt::build_and_write(&self.cloud, dxf_path, &self.qa_queue, &fallback)
+                        .map(|_| fallback)
+                }
+            };
+            match verified_receipt {
+                Ok(rp) => {
+                    let name = rp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("receipt.json");
+                    receipt_note = format!(" + {}", name);
+                }
+                Err(e) => {
+                    receipt_note = format!(" (receipt warning: {})", e);
+                }
+            }
+        }
+        // Switch focus straight to Punchcard Review (`A` Accept / `R` Reject).
+        self.show_qa = true;
+        self.review_tab = if !self.qa_queue.flags.is_empty() {
+            ReviewTab::QaFlags
+        } else {
+            ReviewTab::AllFeatures
+        };
+        self.guide_step = GuideStep::ReviewQa;
+        self.refresh_lines();
+        if !self.qa_queue.flags.is_empty() {
+            self.focus_active_qa();
+        }
+        let summary = match loaded_dxf_counts {
+            Some((lines, pts)) => format!(
+                "{} ({} lines, {} pts, {} QA pins{})",
+                artifacts.message,
+                lines,
+                pts,
+                self.qa_queue.flags.len(),
+                receipt_note
+            ),
+            None => format!("{}{}", artifacts.message, receipt_note),
+        };
+        self.narrow_ai_last_msg = summary.clone();
+        self.status_msg = summary;
+        self.agent_toast = Some((
+            format!("{} ready for QA review", artifacts.workflow.display_name()),
+            Instant::now(),
+        ));
     }
 
     pub(crate) fn start_batch_queue(
@@ -316,6 +476,37 @@ impl PccApp {
                 );
             }
         }
+        if let Some(rx) = &self.cloud_otp_rx {
+            match rx.try_recv() {
+                Ok(CloudOtpEvent::Requested(Ok(out))) => {
+                    self.cloud_otp_rx = None;
+                    self.cloud_otp_code_sent = true;
+                    self.cloud_otp_status = out.message;
+                }
+                Ok(CloudOtpEvent::Requested(Err(e))) => {
+                    self.cloud_otp_rx = None;
+                    self.cloud_otp_status = e.to_string();
+                }
+                Ok(CloudOtpEvent::Verified(Ok(out))) => {
+                    self.cloud_otp_rx = None;
+                    self.narrow_ai_config.token = Some(out.token);
+                    self.cloud_credits_remaining = out.credits_remaining;
+                    self.cloud_otp_code.clear();
+                    self.cloud_otp_code_sent = false;
+                    self.cloud_otp_status = out.message.clone();
+                    self.status_msg = out.message;
+                }
+                Ok(CloudOtpEvent::Verified(Err(e))) => {
+                    self.cloud_otp_rx = None;
+                    self.cloud_otp_status = e.to_string();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cloud_otp_rx = None;
+                    self.cloud_otp_status = "Cloud OTP worker disconnected".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = &self.narrow_ai_health_rx {
             match rx.try_recv() {
                 Ok(ready) => {
@@ -328,29 +519,57 @@ impl PccApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        let mut events = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = &self.narrow_ai_rx {
-            match rx.try_recv() {
-                Ok(Ok(outcome)) => {
-                    self.narrow_ai_rx = None;
-                    self.narrow_ai_started = None;
-                    self.narrow_ai_last_msg = outcome.message.clone();
-                    self.status_msg = outcome.message;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                Ok(Err(e)) => {
+            }
+        }
+        for ev in events {
+            match ev {
+                NarrowAiWorkerEvent::Progress(prog) => {
+                    let pct_str = prog
+                        .percent
+                        .map(|p| format!(" ({:.0}%)", p.clamp(0.0, 100.0)))
+                        .unwrap_or_default();
+                    self.narrow_ai_progress_text = format!("{}{}", prog.message, pct_str);
+                    self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
+                }
+                NarrowAiWorkerEvent::Finished(Ok(artifacts)) => {
                     self.narrow_ai_rx = None;
+                    self.narrow_ai_cancel = None;
                     self.narrow_ai_started = None;
+                    self.narrow_ai_progress_text.clear();
+                    self.apply_extraction_artifacts(artifacts);
+                    return;
+                }
+                NarrowAiWorkerEvent::Finished(Err(e)) => {
+                    self.narrow_ai_rx = None;
+                    self.narrow_ai_cancel = None;
+                    self.narrow_ai_started = None;
+                    self.narrow_ai_progress_text.clear();
                     let msg = e.to_string();
                     self.narrow_ai_last_msg = msg.clone();
                     self.status_msg = msg;
+                    return;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.narrow_ai_rx = None;
-                    self.narrow_ai_started = None;
-                    self.narrow_ai_last_msg = "Narrow AI worker disconnected".into();
-                    self.status_msg = self.narrow_ai_last_msg.clone();
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        if disconnected {
+            self.narrow_ai_rx = None;
+            self.narrow_ai_cancel = None;
+            self.narrow_ai_started = None;
+            self.narrow_ai_progress_text.clear();
+            self.narrow_ai_last_msg = "Narrow AI worker disconnected".into();
+            self.status_msg = self.narrow_ai_last_msg.clone();
         }
     }
 
@@ -384,10 +603,14 @@ impl PccApp {
             self.copilot_reply = "Cancelled.".into();
             self.status_msg = "Copilot request cancelled".into();
         }
+        if let Some(cancel) = self.narrow_ai_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if self.narrow_ai_rx.take().is_some() {
             self.narrow_ai_started = None;
+            self.narrow_ai_progress_text.clear();
             self.narrow_ai_last_msg = "Cancelled.".into();
-            self.status_msg = "Narrow AI submission cancelled".into();
+            self.status_msg = "Narrow AI extraction cancelled".into();
         }
         if let Some(cancel) = self.batch_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -506,5 +729,68 @@ mod tests {
         // Loading a new cloud must clear staged QA confirmations.
         app.apply_load_result(Ok(PointCloud::demo_corridor()), 5);
         assert!(app.pending_copilot_qa.is_empty());
+    }
+
+    #[test]
+    fn extraction_handoff_autoloads_dxf_qa_writes_receipt_and_focuses_punchcard() {
+        let mut app = test_app(false);
+        app.show_qa = false;
+        app.qa_queue = QaQueue::default();
+
+        let dir = std::env::temp_dir().join(format!("pcc_handoff_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dxf_path = dir.join("corridor_out.dxf");
+        let qa_path = dir.join("qa_flags.json");
+
+        let mut doc = DxfDocument::default();
+        let o = app.cloud.origin_world;
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+        std::fs::write(
+            &qa_path,
+            format!(
+                r#"{{"flagged":[{{"layer":"CURB","kind":"polyline","x":{},"y":{},"z":{},"confidence":0.62,"vertices":2}}]}}"#,
+                o.x + 5.0,
+                o.y,
+                o.z
+            ),
+        )
+        .unwrap();
+
+        let artifacts = ExtractionArtifacts {
+            job_id: "job_handoff_1".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: Some(qa_path),
+            receipt_path: None,
+            message: "Roadway Extraction AI completed".into(),
+        };
+        app.apply_extraction_artifacts(artifacts);
+
+        assert!(app.overlay_dxf.is_some());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
+        assert_eq!(app.qa_queue.flags.len(), 1);
+        assert!(app.show_qa);
+        assert_eq!(app.review_tab, ReviewTab::QaFlags);
+        assert_eq!(app.guide_step, GuideStep::ReviewQa);
+        // Verified receipt.json must be written next to the DXF.
+        let receipt_path = dxf_path.with_extension("receipt.json");
+        assert!(receipt_path.is_file());
+
+        // Cancel active AI sets narrow_ai_cancel and clears progress text.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel();
+        app.narrow_ai_cancel = Some(Arc::clone(&cancel));
+        app.narrow_ai_rx = Some(rx);
+        app.narrow_ai_progress_text = "Extracting curbs (50%)".into();
+        app.cancel_active_ai();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(app.narrow_ai_rx.is_none());
+        assert!(app.narrow_ai_progress_text.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,6 +6,7 @@ pub mod copilot;
 pub mod dxf;
 pub mod measure;
 pub mod nilabs;
+pub mod nilabs_batch;
 pub mod qa;
 
 pub use audit::{audit_scan, ScanAudit};
@@ -32,10 +33,12 @@ pub use measure::{
     PointMeasurement,
 };
 pub use nilabs::{
-    build_batch_items, preflight_narrow_ai, probe_engine_health, run_batch_fifo,
-    submit_narrow_ai_job, validate_engine_url, BatchItemState, BatchQueueItem, EngineHealth,
+    build_batch_items, preflight_narrow_ai, probe_engine_health, request_cloud_otp, run_batch_fifo,
+    run_narrow_ai_extraction, submit_narrow_ai_job, validate_engine_url, verify_cloud_otp,
+    BatchItemState, BatchQueueItem, EngineHealth, ExtractionArtifacts, ExtractionProgress,
     NarrowAiConfig, NarrowAiJobOutcome, NarrowAiPreflight, NarrowAiTarget, NarrowAiWorkflow,
-    DEFAULT_CLOUD_ENGINE_URL, DEFAULT_LOCAL_ENGINE_URL,
+    OtpRequestOutcome, OtpVerifyOutcome, CLOUD_PACKS_URL, DEFAULT_CLOUD_ENGINE_URL,
+    DEFAULT_LOCAL_ENGINE_URL, LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 
@@ -51,6 +54,10 @@ pub enum PccError {
     Json(#[from] serde_json::Error),
     #[error("Invalid spatial data: {0}")]
     InvalidData(String),
+    #[error("Narrow AI engine unavailable: {0}")]
+    EngineUnavailable(String),
+    #[error("Operation cancelled: {0}")]
+    Cancelled(String),
 }
 
 pub type Result<T> = std::result::Result<T, PccError>;

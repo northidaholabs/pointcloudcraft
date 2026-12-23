@@ -9,15 +9,15 @@ mod rpc_handlers;
 mod viewport;
 mod workspace;
 
-use ai_bridge::ExternalAgentActivity;
+use ai_bridge::{CloudOtpEvent, ExternalAgentActivity, NarrowAiWorkerEvent};
 use control_server::{spawn_control_server, ControlEnvelope};
 use eframe::egui;
 use loaders::InFlightLoad;
 use palette::GuideStep;
 use pcc_core::{
     control_port_from_env, BatchQueueItem, CloudPointGpu, CopilotConfig, CopilotPlan, DxfDocument,
-    DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, NarrowAiConfig, NarrowAiJobOutcome, PointCloud,
-    PointMeasurement, QaQueue, QaStatus,
+    DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, NarrowAiConfig, PointCloud, PointMeasurement,
+    QaQueue, QaStatus,
 };
 use pcc_render::{ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, SliceBox};
 use profile::{InFlightProfile, ProfileCacheKey, ProfileSample};
@@ -86,10 +86,19 @@ struct PccApp {
     narrow_ai_config: NarrowAiConfig,
     narrow_ai_local_ready: bool,
     narrow_ai_health_rx: Option<Receiver<bool>>,
-    narrow_ai_rx: Option<Receiver<pcc_core::Result<NarrowAiJobOutcome>>>,
+    narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
+    narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
     narrow_ai_active_label: String,
+    narrow_ai_progress_text: String,
     narrow_ai_last_msg: String,
+    cloud_otp_email: String,
+    cloud_otp_code: String,
+    cloud_otp_code_sent: bool,
+    cloud_otp_status: String,
+    cloud_otp_rx: Option<Receiver<CloudOtpEvent>>,
+    cloud_api_key_input: String,
+    cloud_credits_remaining: Option<u32>,
     batch_files: Vec<PathBuf>,
     batch_wf_corridor: bool,
     batch_wf_canopy: bool,
@@ -268,9 +277,18 @@ impl PccApp {
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
             narrow_ai_rx: None,
+            narrow_ai_cancel: None,
             narrow_ai_started: None,
             narrow_ai_active_label: String::new(),
+            narrow_ai_progress_text: String::new(),
             narrow_ai_last_msg: String::new(),
+            cloud_otp_email: String::new(),
+            cloud_otp_code: String::new(),
+            cloud_otp_code_sent: false,
+            cloud_otp_status: String::new(),
+            cloud_otp_rx: None,
+            cloud_api_key_input: String::new(),
+            cloud_credits_remaining: None,
             batch_files: Vec::new(),
             batch_wf_corridor: true,
             batch_wf_canopy: true,
@@ -498,6 +516,7 @@ impl eframe::App for PccApp {
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()
             || self.narrow_ai_health_rx.is_some()
+            || self.cloud_otp_rx.is_some()
             || self.batch_rx.is_some()
             || self.pick_batch_files_rx.is_some()
             || self.agent_toast.is_some()
@@ -607,9 +626,18 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         narrow_ai_local_ready: false,
         narrow_ai_health_rx: None,
         narrow_ai_rx: None,
+        narrow_ai_cancel: None,
         narrow_ai_started: None,
         narrow_ai_active_label: String::new(),
+        narrow_ai_progress_text: String::new(),
         narrow_ai_last_msg: String::new(),
+        cloud_otp_email: String::new(),
+        cloud_otp_code: String::new(),
+        cloud_otp_code_sent: false,
+        cloud_otp_status: String::new(),
+        cloud_otp_rx: None,
+        cloud_api_key_input: String::new(),
+        cloud_credits_remaining: None,
         batch_files: Vec::new(),
         batch_wf_corridor: true,
         batch_wf_canopy: true,

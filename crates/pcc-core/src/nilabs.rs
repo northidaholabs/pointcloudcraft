@@ -1,4 +1,8 @@
-use crate::{PccError, PointCloud, Result};
+pub use crate::nilabs_batch::{
+    build_batch_items, preflight_narrow_ai, run_batch_fifo, BatchItemState, BatchQueueItem,
+    NarrowAiPreflight,
+};
+use crate::{PccError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -8,7 +12,13 @@ use std::time::Duration;
 /// Default local air-gapped North Idaho Labs Workstation Engine endpoint (`python -m corridor.server`).
 pub const DEFAULT_LOCAL_ENGINE_URL: &str = "http://127.0.0.1:8787/api/corridor";
 /// Default hosted North Idaho Labs zero-idle Cloud GPU endpoint.
-pub const DEFAULT_CLOUD_ENGINE_URL: &str = "https://northidaholabs.com/api/corridor";
+pub const DEFAULT_CLOUD_ENGINE_URL: &str = "https://cad.northidaholabs.com/api/corridor";
+/// Direct purchase link for the one-time Local Workstation License (`$1,499`).
+pub const LOCAL_LICENSE_URL: &str = "https://cad.northidaholabs.com/#local-license";
+/// Hosted non-expiring cloud overflow packs (`$79 / 10` · `$199 / 40`).
+pub const CLOUD_PACKS_URL: &str = "https://cad.northidaholabs.com";
+/// One-line CLI command to install the offline Local Workstation Engine.
+pub const LOCAL_INSTALL_CMD: &str = "nilabs install-local";
 
 /// Customer-facing Narrow AI workflows offered inside PointCloudCraft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,9 +70,9 @@ impl NarrowAiWorkflow {
 pub enum NarrowAiTarget {
     /// Prefer local air-gapped Workstation Engine if healthy; otherwise use Cloud GPU.
     Auto,
-    /// Strictly local Workstation Engine (`127.0.0.1:8787` or `PCC_NILABS_URL`).
+    /// Strictly local Workstation Engine (`127.0.0.1:8787` or `PCC_NILABS_LOCAL_URL`); never falls back to cloud.
     Local,
-    /// Hosted North Idaho Labs Cloud GPU (`https://northidaholabs.com/api/corridor`).
+    /// Hosted North Idaho Labs Cloud GPU (`https://cad.northidaholabs.com/api/corridor`); explicit user opt-in only.
     Cloud,
 }
 
@@ -108,7 +118,7 @@ impl NarrowAiConfig {
             local_url,
             cloud_url,
             token,
-            target: NarrowAiTarget::Auto,
+            target: NarrowAiTarget::Local,
         }
     }
 
@@ -136,90 +146,6 @@ pub struct EngineHealth {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NarrowAiPreflight {
-    pub ok: bool,
-    pub warnings: Vec<String>,
-    pub blocking_reason: Option<String>,
-}
-
-/// Fast deterministic pre-flight check before submitting a cloud to a Narrow AI workflow,
-/// catching obvious workflow-vs-scan mismatches (e.g., running Roadway Extraction AI on a
-/// 28m forestry plot, or Canopy & Tree AI on a flat road-only scan).
-pub fn preflight_narrow_ai(cloud: &PointCloud, workflow: NarrowAiWorkflow) -> NarrowAiPreflight {
-    let mut warnings = Vec::new();
-    let mut blocking_reason = None;
-    let total = cloud.points.len();
-    if total == 0 {
-        return NarrowAiPreflight {
-            ok: false,
-            warnings,
-            blocking_reason: Some("Point cloud is empty".into()),
-        };
-    }
-
-    if cloud.crs.units.eq_ignore_ascii_case("unknown") {
-        warnings.push(
-            "CRS linear units are unknown — exported CAD coordinates will be unreferenced".into(),
-        );
-    }
-
-    let dx = (cloud.bounds.max_local[0] - cloud.bounds.min_local[0]).abs();
-    let dy = (cloud.bounds.max_local[1] - cloud.bounds.min_local[1]).abs();
-    let dz = (cloud.bounds.max_local[2] - cloud.bounds.min_local[2]).abs();
-    let xy_span = dx.max(dy);
-
-    let mut veg_count = 0usize;
-    let mut road_count = 0usize;
-    let mut building_count = 0usize;
-    if cloud.has_classifications {
-        for p in cloud.points.iter() {
-            match p.classification() {
-                3..=5 => veg_count += 1,
-                11 => road_count += 1,
-                6 => building_count += 1,
-                _ => {}
-            }
-        }
-    }
-
-    match workflow {
-        NarrowAiWorkflow::Corridor => {
-            if xy_span < 35.0 {
-                blocking_reason = Some(format!(
-                    "Cloud extent ({:.1} m) is too small for Roadway Extraction AI (expected >= 35 m corridor)",
-                    xy_span
-                ));
-            } else if cloud.has_classifications && veg_count * 4 > total * 3 && road_count == 0 {
-                blocking_reason = Some(
-                    "Cloud is >75% vegetation with 0 road points — looks like a forest stand rather than a roadway corridor".into(),
-                );
-            }
-        }
-        NarrowAiWorkflow::Canopy => {
-            if dz < 2.5 {
-                blocking_reason = Some(format!(
-                    "Vertical relief ({:.1} m) is too flat for Canopy & Tree AI (expected >= 2.5 m)",
-                    dz
-                ));
-            } else if cloud.has_classifications
-                && veg_count == 0
-                && (road_count + building_count) * 2 > total
-            {
-                blocking_reason = Some(
-                    "Classified cloud has 0 vegetation points and is mostly road/building — looks like a built roadway rather than canopy".into(),
-                );
-            }
-        }
-    }
-
-    NarrowAiPreflight {
-        ok: blocking_reason.is_none(),
-        warnings,
-        blocking_reason,
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NarrowAiJobOutcome {
     pub job_id: String,
     pub workflow: NarrowAiWorkflow,
@@ -227,81 +153,6 @@ pub struct NarrowAiJobOutcome {
     pub is_local: bool,
     pub endpoint: String,
     pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum BatchItemState {
-    Queued,
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchQueueItem {
-    pub id: usize,
-    pub file: PathBuf,
-    pub workflow: NarrowAiWorkflow,
-    pub state: BatchItemState,
-    pub detail: String,
-}
-
-/// Expand `(files × workflows)` into an ordered FIFO batch queue.
-pub fn build_batch_items(files: &[PathBuf], workflows: &[NarrowAiWorkflow]) -> Vec<BatchQueueItem> {
-    let mut items = Vec::with_capacity(files.len() * workflows.len());
-    let mut id = 1usize;
-    for file in files {
-        for &workflow in workflows {
-            items.push(BatchQueueItem {
-                id,
-                file: file.clone(),
-                workflow,
-                state: BatchItemState::Queued,
-                detail: "Queued".to_string(),
-            });
-            id += 1;
-        }
-    }
-    items
-}
-
-/// Execute a FIFO batch queue sequentially, isolating per-item errors so one failed tile
-/// never aborts the remaining tiles, and respecting `cancel` between items.
-pub fn run_batch_fifo<F>(
-    cfg: &NarrowAiConfig,
-    mut items: Vec<BatchQueueItem>,
-    cancel: &AtomicBool,
-    mut on_update: F,
-) -> Vec<BatchQueueItem>
-where
-    F: FnMut(&BatchQueueItem),
-{
-    for item in &mut items {
-        if cancel.load(Ordering::Relaxed) {
-            item.state = BatchItemState::Cancelled;
-            item.detail = "Cancelled".to_string();
-            on_update(item);
-            continue;
-        }
-        item.state = BatchItemState::Running;
-        item.detail = format!("Submitting {}…", item.workflow.display_name());
-        on_update(item);
-
-        match submit_narrow_ai_job(cfg, item.workflow, &item.file) {
-            Ok(out) => {
-                item.state = BatchItemState::Completed;
-                item.detail = out.message;
-            }
-            Err(err) => {
-                item.state = BatchItemState::Failed;
-                item.detail = err.to_string();
-            }
-        }
-        on_update(item);
-    }
-    items
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -337,13 +188,13 @@ pub fn validate_engine_url(url: &str, has_token: bool) -> Result<()> {
     Ok(())
 }
 
-/// Probe `/health` on an engine URL with a fast timeout so the UI can show Local GPU readiness
-/// without blocking.
+/// Probe `/health` on an engine URL with a fast (<300 ms) timeout so the UI can show
+/// Local Air-Gapped Engine readiness without blocking.
 pub fn probe_engine_health(base_url: &str, is_local: bool) -> EngineHealth {
     let endpoint = base_url.trim_end_matches('/').to_string();
     let health_url = format!("{}/health", endpoint);
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_millis(450)))
+        .timeout_global(Some(Duration::from_millis(300)))
         .build()
         .new_agent();
     match agent.get(&health_url).call() {
@@ -369,28 +220,145 @@ pub fn probe_engine_health(base_url: &str, is_local: bool) -> EngineHealth {
     }
 }
 
-/// Submit a narrow AI extraction job (`POST /jobs` -> `PUT <upload_url>` -> `POST /jobs/{id}/start`)
-/// using the exact North Idaho Labs Corridor/Canopy API contract.
-pub fn submit_narrow_ai_job(
-    cfg: &NarrowAiConfig,
-    workflow: NarrowAiWorkflow,
-    input_path: &Path,
-) -> Result<NarrowAiJobOutcome> {
-    if !input_path.is_file() {
-        return Err(PccError::InvalidData(format!(
-            "Cannot run {}: save or open a real .las/.laz file first ({})",
-            workflow.display_name(),
-            input_path.display()
-        )));
-    }
-    let meta = std::fs::metadata(input_path)?;
-    let size_bytes = meta.len();
-    let filename = input_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("scan.laz")
-        .to_string();
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtpRequestOutcome {
+    pub email: String,
+    pub message: String,
+}
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtpVerifyOutcome {
+    pub token: String,
+    pub credits_remaining: Option<u32>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionProgress {
+    pub job_id: String,
+    pub stage: String,
+    pub percent: Option<f32>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionArtifacts {
+    pub job_id: String,
+    pub workflow: NarrowAiWorkflow,
+    pub is_local: bool,
+    pub endpoint: String,
+    pub dxf_path: Option<PathBuf>,
+    pub qa_json_path: Option<PathBuf>,
+    pub receipt_path: Option<PathBuf>,
+    pub message: String,
+}
+
+fn validate_email(email: &str) -> Result<String> {
+    let trimmed = email.trim();
+    let mut parts = trimmed.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    if local.is_empty()
+        || domain.is_empty()
+        || parts.next().is_some()
+        || !domain.contains('.')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(PccError::InvalidData(
+            "Enter a valid email address for 6-digit OTP sign-in".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Request a 6-digit passwordless email OTP code for the 3-free-runs Cloud GPU test drive.
+pub fn request_cloud_otp(cloud_url: &str, email: &str) -> Result<OtpRequestOutcome> {
+    let clean_email = validate_email(email)?;
+    validate_engine_url(cloud_url, true)?;
+    let endpoint = cloud_url.trim_end_matches('/');
+    let url = format!("{}/auth/otp/request", endpoint);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .post(&url)
+        .header("User-Agent", "pointcloudcraft/0.6")
+        .send_json(json!({ "email": clean_email }))
+        .map_err(|e| PccError::InvalidData(format!("OTP request failed: {}", e)))?;
+    let body: Value = resp.body_mut().read_json().unwrap_or_else(|_| json!({}));
+    let message = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("Sent 6-digit code to {}", clean_email));
+    Ok(OtpRequestOutcome {
+        email: clean_email,
+        message,
+    })
+}
+
+/// Verify a 6-digit email OTP code and exchange it for a Cloud GPU bearer token / API key.
+pub fn verify_cloud_otp(cloud_url: &str, email: &str, code: &str) -> Result<OtpVerifyOutcome> {
+    let clean_email = validate_email(email)?;
+    let clean_code = code.trim();
+    if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PccError::InvalidData(
+            "Enter the 6-digit numeric verification code from your email".into(),
+        ));
+    }
+    validate_engine_url(cloud_url, true)?;
+    let endpoint = cloud_url.trim_end_matches('/');
+    let url = format!("{}/auth/otp/verify", endpoint);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .post(&url)
+        .header("User-Agent", "pointcloudcraft/0.6")
+        .send_json(json!({ "email": clean_email, "code": clean_code }))
+        .map_err(|e| PccError::InvalidData(format!("OTP verification failed: {}", e)))?;
+    let body: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| PccError::InvalidData(format!("Invalid OTP verification JSON: {}", e)))?;
+    let token = body
+        .get("token")
+        .or_else(|| body.get("api_key"))
+        .or_else(|| body.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PccError::InvalidData("OTP verification response did not include a token".into())
+        })?
+        .to_string();
+    let credits_remaining = body
+        .get("credits_remaining")
+        .or_else(|| body.get("free_runs_remaining"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let message = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| "Cloud sign-in active".to_string());
+    Ok(OtpVerifyOutcome {
+        token,
+        credits_remaining,
+        message,
+    })
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent()
+}
+
+fn resolve_target_endpoint(cfg: &NarrowAiConfig) -> Result<(&str, bool)> {
     let local_ok = match cfg.target {
         NarrowAiTarget::Cloud => false,
         NarrowAiTarget::Local | NarrowAiTarget::Auto => {
@@ -399,39 +367,70 @@ pub fn submit_narrow_ai_job(
     };
     let (base_url, is_local) = cfg.active_url(local_ok);
     if cfg.target == NarrowAiTarget::Local && !local_ok {
-        return Err(PccError::InvalidData(format!(
-            "Local Workstation Engine not reachable at {}. Start it with `python -m corridor.server` or switch to Cloud GPU.",
+        return Err(PccError::EngineUnavailable(format!(
+            "Local Air-Gapped Engine not reachable at {} (refusing cloud fallback). Start it with `nilabs install-local` or opt into Cloud runs.",
             base_url
         )));
     }
     if !is_local && cfg.token.is_none() {
-        return Err(PccError::InvalidData(
-            "Local Workstation Engine offline and PCC_NILABS_TOKEN not set for Cloud GPU. Start local engine or sign in at cad.northidaholabs.com.".into(),
+        return Err(PccError::EngineUnavailable(
+            "Cloud GPU sign-in required. Request a 6-digit email code or paste a nilc_... key at cad.northidaholabs.com.".into(),
         ));
     }
+    validate_engine_url(base_url, !is_local || cfg.token.is_some())?;
+    Ok((base_url, is_local))
+}
 
-    validate_engine_url(base_url, cfg.token.is_some())?;
+struct SubmittedJob {
+    endpoint: String,
+    is_local: bool,
+    filename: String,
+    stem: String,
+    body: Value,
+}
+
+fn post_narrow_ai_job(
+    agent: &ureq::Agent,
+    cfg: &NarrowAiConfig,
+    workflow: NarrowAiWorkflow,
+    input_path: &Path,
+) -> Result<SubmittedJob> {
+    if !input_path.is_file() {
+        return Err(PccError::InvalidData(format!(
+            "Cannot run {}: save or open a real .las/.laz file first ({})",
+            workflow.display_name(),
+            input_path.display()
+        )));
+    }
+    let size_bytes = std::fs::metadata(input_path)?.len();
+    let filename = input_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scan.laz")
+        .to_string();
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scan")
+        .to_string();
+    let (base_url, is_local) = resolve_target_endpoint(cfg)?;
     let endpoint = base_url.trim_end_matches('/').to_string();
-    let jobs_url = format!("{}/jobs", endpoint);
-
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .new_agent();
-
-    let payload = json!({
+    let mut payload = json!({
         "filename": filename,
         "size_bytes": size_bytes,
         "job_type": workflow.job_type(),
     });
-
+    if is_local {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("local_path".into(), json!(input_path.to_string_lossy()));
+        }
+    }
     let mut req = agent
-        .post(&jobs_url)
-        .header("User-Agent", "pointcloudcraft/0.1");
+        .post(format!("{}/jobs", endpoint))
+        .header("User-Agent", "pointcloudcraft/0.6");
     if let Some(tok) = &cfg.token {
         req = req.header("Authorization", format!("Bearer {}", tok));
     }
-
     let mut resp = req.send_json(payload).map_err(|e| {
         PccError::InvalidData(format!(
             "{} job request failed: {}",
@@ -443,32 +442,321 @@ pub fn submit_narrow_ai_job(
         .body_mut()
         .read_json()
         .map_err(|e| PccError::InvalidData(format!("Invalid JSON from Narrow AI engine: {}", e)))?;
+    Ok(SubmittedJob {
+        endpoint,
+        is_local,
+        filename,
+        stem,
+        body,
+    })
+}
 
-    let job_id = body
+fn resolve_or_download_artifact(
+    agent: &ureq::Agent,
+    body: &Value,
+    path_key: &str,
+    url_key: &str,
+    endpoint: &str,
+    token: Option<&str>,
+    dest: &Path,
+) -> Result<Option<PathBuf>> {
+    if let Some(pb) = body
+        .get(path_key)
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+    {
+        if pb.is_file() {
+            return Ok(Some(pb));
+        }
+    }
+    let Some(raw_url) = body
+        .get(url_key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let full_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            endpoint.trim_end_matches('/'),
+            raw_url.trim_start_matches('/')
+        )
+    };
+    validate_engine_url(&full_url, token.is_some())?;
+    let mut req = agent
+        .get(&full_url)
+        .header("User-Agent", "pointcloudcraft/0.6");
+    if let Some(tok) = token {
+        req = req.header("Authorization", format!("Bearer {}", tok));
+    }
+    let mut resp = req.call().map_err(|e| {
+        PccError::InvalidData(format!("Artifact download failed ({}): {}", full_url, e))
+    })?;
+    let bytes = resp.body_mut().read_to_vec().map_err(|e| {
+        PccError::InvalidData(format!("Artifact read failed ({}): {}", full_url, e))
+    })?;
+    std::fs::write(dest, bytes)?;
+    Ok(Some(dest.to_path_buf()))
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let step = Duration::from_millis(25);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let chunk = remaining.min(step);
+        std::thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+    cancel.load(Ordering::Relaxed)
+}
+
+fn send_cancel_best_effort(agent: &ureq::Agent, endpoint: &str, job_id: &str, token: Option<&str>) {
+    let mut req = agent
+        .post(format!("{}/jobs/{}/cancel", endpoint, job_id))
+        .header("User-Agent", "pointcloudcraft/0.6");
+    if let Some(tok) = token {
+        req = req.header("Authorization", format!("Bearer {}", tok));
+    }
+    if req.send_empty().is_err() {
+        // Best-effort cancellation; local cancel token already halted polling.
+    }
+}
+
+/// Submit a narrow AI extraction job (`POST /jobs`) using the North Idaho Labs Corridor/Canopy
+/// API contract. Strictly refuses cloud fallback when `cfg.target == NarrowAiTarget::Local`.
+pub fn submit_narrow_ai_job(
+    cfg: &NarrowAiConfig,
+    workflow: NarrowAiWorkflow,
+    input_path: &Path,
+) -> Result<NarrowAiJobOutcome> {
+    let agent = http_agent(Duration::from_secs(30));
+    let sub = post_narrow_ai_job(&agent, cfg, workflow, input_path)?;
+    let job_id = sub
+        .body
         .get("job_id")
-        .or_else(|| body.get("id"))
+        .or_else(|| sub.body.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("pending")
         .to_string();
-    let status = body
+    let status = sub
+        .body
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("queued")
         .to_string();
-
     Ok(NarrowAiJobOutcome {
         job_id: job_id.clone(),
         workflow,
         status: status.clone(),
-        is_local,
-        endpoint,
+        is_local: sub.is_local,
+        endpoint: sub.endpoint,
         message: format!(
             "{} submitted (job {}, status: {}) on {}",
             workflow.display_name(),
             job_id,
             status,
+            if sub.is_local {
+                "Local Air-Gapped Engine"
+            } else {
+                "North Idaho Labs Cloud GPU"
+            }
+        ),
+    })
+}
+
+/// Run a full extraction job end-to-end: submit -> optional cloud upload -> poll with live
+/// progress & mid-flight cancellation -> download/resolve DXF, QA flags, and `receipt.json`.
+pub fn run_narrow_ai_extraction<F>(
+    cfg: &NarrowAiConfig,
+    workflow: NarrowAiWorkflow,
+    input_path: &Path,
+    output_dir: &Path,
+    cancel: &AtomicBool,
+    poll_interval: Duration,
+    mut on_progress: F,
+) -> Result<ExtractionArtifacts>
+where
+    F: FnMut(ExtractionProgress),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PccError::Cancelled(
+            "Extraction cancelled before start".into(),
+        ));
+    }
+    let agent = http_agent(Duration::from_secs(60));
+    let sub = post_narrow_ai_job(&agent, cfg, workflow, input_path)?;
+    let endpoint = sub.endpoint;
+    let is_local = sub.is_local;
+    let token_ref = cfg.token.as_deref();
+    let mut body = sub.body;
+    let job_id = body
+        .get("job_id")
+        .or_else(|| body.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| PccError::InvalidData("Narrow AI engine response missing job_id".into()))?
+        .to_string();
+
+    on_progress(ExtractionProgress {
+        job_id: job_id.clone(),
+        stage: "submitted".into(),
+        percent: Some(5.0),
+        message: format!("Submitted {} (job {})", workflow.display_name(), job_id),
+    });
+
+    if !is_local {
+        if let Some(upload_url) = body
+            .get("upload_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if cancel.load(Ordering::Relaxed) {
+                send_cancel_best_effort(&agent, &endpoint, &job_id, token_ref);
+                return Err(PccError::Cancelled(format!("Job {} cancelled", job_id)));
+            }
+            validate_engine_url(upload_url, false)?;
+            on_progress(ExtractionProgress {
+                job_id: job_id.clone(),
+                stage: "uploading".into(),
+                percent: Some(15.0),
+                message: format!("Uploading {} to Cloud GPU…", sub.filename),
+            });
+            let bytes = std::fs::read(input_path)?;
+            agent
+                .put(upload_url)
+                .header("Content-Type", "application/octet-stream")
+                .send(bytes)
+                .map_err(|e| PccError::InvalidData(format!("Cloud upload failed: {}", e)))?;
+            if cancel.load(Ordering::Relaxed) {
+                send_cancel_best_effort(&agent, &endpoint, &job_id, token_ref);
+                return Err(PccError::Cancelled(format!("Job {} cancelled", job_id)));
+            }
+            let mut start_req = agent
+                .post(format!("{}/jobs/{}/start", endpoint, job_id))
+                .header("User-Agent", "pointcloudcraft/0.6");
+            if let Some(tok) = token_ref {
+                start_req = start_req.header("Authorization", format!("Bearer {}", tok));
+            }
+            start_req
+                .send_empty()
+                .map_err(|e| PccError::InvalidData(format!("Failed to start job: {}", e)))?;
+        }
+    }
+
+    let status_url = format!("{}/jobs/{}", endpoint, job_id);
+    loop {
+        let status = body
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("queued")
+            .to_ascii_lowercase();
+        let pct = body
+            .get("progress")
+            .or_else(|| body.get("percent"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let stage = body
+            .get("stage")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&status)
+            .to_string();
+        let detail = body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} · {}", workflow.display_name(), stage));
+
+        on_progress(ExtractionProgress {
+            job_id: job_id.clone(),
+            stage,
+            percent: pct,
+            message: detail,
+        });
+
+        match status.as_str() {
+            "completed" | "done" | "succeeded" => break,
+            "failed" | "error" => {
+                let reason = body
+                    .get("error")
+                    .or_else(|| body.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Extraction job failed");
+                return Err(PccError::InvalidData(reason.to_string()));
+            }
+            "cancelled" | "canceled" => {
+                return Err(PccError::Cancelled(format!("Job {} cancelled", job_id)));
+            }
+            _ => {}
+        }
+
+        if sleep_cancellable(poll_interval, cancel) {
+            send_cancel_best_effort(&agent, &endpoint, &job_id, token_ref);
+            return Err(PccError::Cancelled(format!("Job {} cancelled", job_id)));
+        }
+
+        let mut poll_req = agent
+            .get(&status_url)
+            .header("User-Agent", "pointcloudcraft/0.6");
+        if let Some(tok) = token_ref {
+            poll_req = poll_req.header("Authorization", format!("Bearer {}", tok));
+        }
+        let mut poll_resp = poll_req
+            .call()
+            .map_err(|e| PccError::InvalidData(format!("Job poll failed: {}", e)))?;
+        body = poll_resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| PccError::InvalidData(format!("Invalid poll JSON: {}", e)))?;
+    }
+
+    std::fs::create_dir_all(output_dir)?;
+    let dxf_dest = output_dir.join(format!("{}_{}.dxf", sub.stem, job_id));
+    let qa_dest = output_dir.join(format!("{}_{}_qa.json", sub.stem, job_id));
+    let receipt_dest = dxf_dest.with_extension("receipt.json");
+
+    let dxf_path = resolve_or_download_artifact(
+        &agent, &body, "dxf_path", "dxf_url", &endpoint, token_ref, &dxf_dest,
+    )?;
+    let qa_json_path = resolve_or_download_artifact(
+        &agent,
+        &body,
+        "qa_json_path",
+        "qa_url",
+        &endpoint,
+        token_ref,
+        &qa_dest,
+    )?;
+    let receipt_path = resolve_or_download_artifact(
+        &agent,
+        &body,
+        "receipt_path",
+        "receipt_url",
+        &endpoint,
+        token_ref,
+        &receipt_dest,
+    )?;
+
+    Ok(ExtractionArtifacts {
+        job_id: job_id.clone(),
+        workflow,
+        is_local,
+        endpoint,
+        dxf_path,
+        qa_json_path,
+        receipt_path,
+        message: format!(
+            "{} completed (job {}) on {} — drafting aid ready for licensed QA review",
+            workflow.display_name(),
+            job_id,
             if is_local {
-                "Local Workstation GPU"
+                "Local Air-Gapped Engine"
             } else {
                 "North Idaho Labs Cloud GPU"
             }
@@ -479,15 +767,244 @@ pub fn submit_narrow_ai_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PointCloud;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
     #[test]
-    fn transport_security_blocks_cleartext_remote_token_and_allows_local() {
+    fn canonical_cloud_url_and_transport_security() {
+        assert_eq!(
+            DEFAULT_CLOUD_ENGINE_URL,
+            "https://cad.northidaholabs.com/api/corridor"
+        );
+        assert_eq!(
+            LOCAL_LICENSE_URL,
+            "https://cad.northidaholabs.com/#local-license"
+        );
         assert!(validate_engine_url("http://127.0.0.1:8787/api/corridor", true).is_ok());
-        assert!(validate_engine_url("https://northidaholabs.com/api/corridor", true).is_ok());
-        assert!(validate_engine_url("http://northidaholabs.com/api/corridor", true).is_err());
-        assert!(validate_engine_url("ftp://northidaholabs.com/api", false).is_err());
+        assert!(validate_engine_url(DEFAULT_CLOUD_ENGINE_URL, true).is_ok());
+        assert!(validate_engine_url("http://cad.northidaholabs.com/api/corridor", true).is_err());
+        assert!(validate_engine_url("ftp://cad.northidaholabs.com/api", false).is_err());
+    }
+
+    #[test]
+    fn local_target_refuses_cloud_fallback_when_local_unreachable() {
+        let tmp = std::env::temp_dir().join("pcc_nilabs_local_refuse.laz");
+        std::fs::write(&tmp, b"LASF_LOCAL_NDA").unwrap();
+
+        // Bind a mock cloud server that would succeed if ever contacted.
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cloud_port = cloud_listener.local_addr().unwrap().port();
+        cloud_listener.set_nonblocking(true).unwrap();
+
+        let cfg = NarrowAiConfig {
+            local_url: "http://127.0.0.1:1/api/corridor".to_string(),
+            cloud_url: format!("http://127.0.0.1:{}/api/corridor", cloud_port),
+            token: Some("nilc_test_token".to_string()),
+            target: NarrowAiTarget::Local,
+        };
+        let err = submit_narrow_ai_job(&cfg, NarrowAiWorkflow::Corridor, &tmp).unwrap_err();
+        assert!(
+            matches!(err, PccError::EngineUnavailable(_)),
+            "expected EngineUnavailable, got: {:?}",
+            err
+        );
+        assert!(err.to_string().contains("refusing cloud fallback"));
+        // Verify cloud server was NEVER contacted.
+        assert!(cloud_listener.accept().is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mock_http_otp_extract_poll_download_and_midflight_cancel() {
+        fn read_http_req(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            }
+            (req_line, body)
+        }
+
+        fn send_http(stream: &mut std::net::TcpStream, content_type: &str, body: &[u8]) {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                content_type,
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}/api/corridor", port);
+        let base_srv = base.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut poll_count = 0usize;
+            let mut cancel_seen = false;
+            // Flow 1: OTP request -> OTP verify -> POST /jobs -> PUT /upload -> POST /start -> 2x GET /jobs/j1 -> GET dxf -> GET qa -> GET receipt
+            // Flow 2 (cancel): POST /jobs (j2) -> GET /jobs/j2 (running) -> POST /jobs/j2/cancel
+            for _ in 0..13 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (req_line, _body) = read_http_req(&mut stream);
+                if req_line.contains("/auth/otp/request") {
+                    send_http(
+                        &mut stream,
+                        "application/json",
+                        br#"{"message":"Code sent"}"#,
+                    );
+                } else if req_line.contains("/auth/otp/verify") {
+                    send_http(
+                        &mut stream,
+                        "application/json",
+                        br#"{"token":"nilc_otp_live_token","credits_remaining":3}"#,
+                    );
+                } else if req_line.starts_with("POST /api/corridor/jobs ") {
+                    if poll_count == 0 {
+                        let j = format!(
+                            r#"{{"job_id":"job_cloud_1","status":"queued","upload_url":"{}/upload/job_cloud_1"}}"#,
+                            base_srv
+                        );
+                        send_http(&mut stream, "application/json", j.as_bytes());
+                    } else {
+                        send_http(
+                            &mut stream,
+                            "application/json",
+                            br#"{"job_id":"job_cloud_2","status":"running","progress":25}"#,
+                        );
+                    }
+                } else if req_line.starts_with("PUT /api/corridor/upload/job_cloud_1") {
+                    send_http(&mut stream, "application/json", br#"{"ok":true}"#);
+                } else if req_line.contains("/jobs/job_cloud_1/start") {
+                    send_http(&mut stream, "application/json", br#"{"status":"running"}"#);
+                } else if req_line.starts_with("GET /api/corridor/jobs/job_cloud_1") {
+                    poll_count += 1;
+                    if poll_count == 1 {
+                        send_http(
+                            &mut stream,
+                            "application/json",
+                            br#"{"job_id":"job_cloud_1","status":"running","stage":"curbs","progress":60}"#,
+                        );
+                    } else {
+                        let j = format!(
+                            r#"{{"job_id":"job_cloud_1","status":"completed","progress":100,"dxf_url":"{}/artifacts/out.dxf","qa_url":"{}/artifacts/qa.json","receipt_url":"{}/artifacts/receipt.json"}}"#,
+                            base_srv, base_srv, base_srv
+                        );
+                        send_http(&mut stream, "application/json", j.as_bytes());
+                    }
+                } else if req_line.contains("/artifacts/out.dxf") {
+                    send_http(
+                        &mut stream,
+                        "application/octet-stream",
+                        b"0\nSECTION\n0\nEOF\n",
+                    );
+                } else if req_line.contains("/artifacts/qa.json") {
+                    send_http(&mut stream, "application/json", br#"{"flagged":[]}"#);
+                } else if req_line.contains("/artifacts/receipt.json") {
+                    send_http(
+                        &mut stream,
+                        "application/json",
+                        br#"{"tool":"nilabs","model_version":"v1"}"#,
+                    );
+                } else if req_line.contains("/jobs/job_cloud_2/cancel") {
+                    cancel_seen = true;
+                    send_http(
+                        &mut stream,
+                        "application/json",
+                        br#"{"status":"cancelled"}"#,
+                    );
+                    break;
+                } else if req_line.starts_with("GET /api/corridor/jobs/job_cloud_2") {
+                    send_http(
+                        &mut stream,
+                        "application/json",
+                        br#"{"job_id":"job_cloud_2","status":"running","progress":30}"#,
+                    );
+                }
+            }
+            cancel_seen
+        });
+
+        // 1. OTP request -> verify
+        let otp_req = request_cloud_otp(&base, "surveyor@example.com").unwrap();
+        assert_eq!(otp_req.email, "surveyor@example.com");
+        let otp_ver = verify_cloud_otp(&base, "surveyor@example.com", "123456").unwrap();
+        assert_eq!(otp_ver.token, "nilc_otp_live_token");
+        assert_eq!(otp_ver.credits_remaining, Some(3));
+
+        // 2. Submit -> upload -> start -> poll -> DXF + QA + receipt download
+        let tmp_in = std::env::temp_dir().join("pcc_mock_cloud_in.laz");
+        let out_dir = std::env::temp_dir().join(format!("pcc_mock_out_{}", std::process::id()));
+        std::fs::write(&tmp_in, b"LASF_CLOUD_TEST").unwrap();
+
+        let cfg = NarrowAiConfig {
+            local_url: "http://127.0.0.1:1/api/corridor".to_string(),
+            cloud_url: base,
+            token: Some(otp_ver.token),
+            target: NarrowAiTarget::Cloud,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut stages = Vec::new();
+        let artifacts = run_narrow_ai_extraction(
+            &cfg,
+            NarrowAiWorkflow::Corridor,
+            &tmp_in,
+            &out_dir,
+            &cancel,
+            Duration::from_millis(10),
+            |p| stages.push(p.stage),
+        )
+        .unwrap();
+        assert_eq!(artifacts.job_id, "job_cloud_1");
+        assert!(!artifacts.is_local);
+        assert!(artifacts.dxf_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(artifacts.qa_json_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(artifacts.receipt_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(stages.iter().any(|s| s == "uploading"));
+        assert!(stages.iter().any(|s| s == "curbs"));
+
+        // 3. Mid-flight cancel token aborts polling and notifies /cancel
+        let cancel2 = AtomicBool::new(false);
+        let cancel_err = run_narrow_ai_extraction(
+            &cfg,
+            NarrowAiWorkflow::Corridor,
+            &tmp_in,
+            &out_dir,
+            &cancel2,
+            Duration::from_millis(50),
+            |p| {
+                if p.stage == "running" {
+                    cancel2.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(cancel_err, PccError::Cancelled(_)));
+
+        let cancel_seen = server.join().unwrap();
+        assert!(
+            cancel_seen,
+            "server should receive POST /jobs/job_cloud_2/cancel"
+        );
+
+        let _ = std::fs::remove_file(&tmp_in);
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 
     #[test]
