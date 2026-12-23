@@ -232,9 +232,8 @@ pub fn parse_copilot_plan(raw: &str) -> Result<CopilotPlan> {
     let json_slice = extract_json_object(trimmed).ok_or_else(|| {
         PccError::InvalidData("Copilot response did not contain a JSON object".into())
     })?;
-    let plan: CopilotPlan = serde_json::from_str(json_slice).map_err(|e| {
-        PccError::InvalidData(format!("Invalid Copilot action JSON: {}", e))
-    })?;
+    let plan: CopilotPlan = serde_json::from_str(json_slice)
+        .map_err(|e| PccError::InvalidData(format!("Invalid Copilot action JSON: {}", e)))?;
     validate_plan(&plan)?;
     Ok(plan)
 }
@@ -285,7 +284,9 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
         let abs = start + pos;
         let end = abs + n.len();
         let left_ok = abs == 0
-            || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'-' && bytes[abs - 1] != b'_';
+            || !bytes[abs - 1].is_ascii_alphanumeric()
+                && bytes[abs - 1] != b'-'
+                && bytes[abs - 1] != b'_';
         let right_ok = end == bytes.len()
             || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'-' && bytes[end] != b'_';
         if left_ok && right_ok {
@@ -484,7 +485,10 @@ fn run_cli_copilot(config: &CopilotConfig, prompt: &str, ctx_json: &str) -> Resu
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(PccError::InvalidData(format!("CLI copilot error: {}", detail)));
+        return Err(PccError::InvalidData(format!(
+            "CLI copilot error: {}",
+            detail
+        )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_copilot_plan(&stdout)
@@ -539,9 +543,7 @@ pub fn run_copilot_query(
             let content = val["choices"][0]["message"]["content"]
                 .as_str()
                 .ok_or_else(|| {
-                    PccError::InvalidData(
-                        "LLM response missing choices[0].message.content".into(),
-                    )
+                    PccError::InvalidData("LLM response missing choices[0].message.content".into())
                 })?;
             parse_copilot_plan(content)
         }

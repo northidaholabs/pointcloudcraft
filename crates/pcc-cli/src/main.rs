@@ -40,7 +40,7 @@ enum Commands {
     },
     /// Send a live JSON-RPC command to a running PointCloudCraft desktop window (127.0.0.1)
     Ctl {
-        /// Method name (e.g. pcc.ping, pcc.state, pcc.audit, pcc.open, pcc.view, pcc.screenshot)
+        /// Method name (e.g. pcc.ping, pcc.state, pcc.audit, pcc.open, pcc.view, pcc.extract, pcc.screenshot)
         method: String,
         /// Optional JSON object parameters (defaults to "{}")
         #[arg(default_value = "{}")]
@@ -51,8 +51,8 @@ enum Commands {
         /// Narrow AI workflows to run (repeatable: roadway|corridor, canopy|trees)
         #[arg(short, long = "workflow", required = true)]
         workflows: Vec<String>,
-        /// Execution target (auto|local|cloud)
-        #[arg(long, default_value = "auto")]
+        /// Execution target (local|cloud|auto) — defaults strictly to local
+        #[arg(long, default_value = "local")]
         target: String,
         /// Input .las/.laz point cloud tiles
         #[arg(required = true)]
@@ -100,14 +100,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let mut parsed_wfs = Vec::new();
             for w in &workflows {
-                let wf = NarrowAiWorkflow::from_str_loose(w)
-                    .ok_or_else(|| format!("Unknown workflow '{}' (expected corridor|canopy)", w))?;
+                let wf = NarrowAiWorkflow::from_str_loose(w).ok_or_else(|| {
+                    format!("Unknown workflow '{}' (expected corridor|canopy)", w)
+                })?;
                 if !parsed_wfs.contains(&wf) {
                     parsed_wfs.push(wf);
                 }
             }
-            let tgt = NarrowAiTarget::from_str_loose(&target)
-                .ok_or_else(|| format!("Unknown target '{}' (expected auto|local|cloud)", target))?;
+            let tgt = NarrowAiTarget::from_str_loose(&target).ok_or_else(|| {
+                format!("Unknown target '{}' (expected local|cloud|auto)", target)
+            })?;
             let mut cfg = NarrowAiConfig::from_env();
             cfg.target = tgt;
             let items = build_batch_items(&files, &parsed_wfs);
@@ -284,14 +286,27 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
-                        "name": "pcc_run_narrow_ai",
-                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target: auto|local|cloud, force: bool to override domain mismatch pre-flight guard).",
+                        "name": "pcc_extract",
+                        "description": "Extract 3D CAD features ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the loaded cloud. Strictly local-only by default (127.0.0.1:8787, never silently uploads NDA files); pass target:'cloud' only with explicit opt-in.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["workflow"],
                             "properties": {
                                 "workflow": { "type": "string", "description": "corridor | canopy" },
-                                "target": { "type": "string", "description": "auto | local | cloud" },
+                                "target": { "type": "string", "description": "local (default) | cloud | auto" },
+                                "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_run_narrow_ai",
+                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target defaults strictly to local; pass target:'cloud' only for explicit opt-in).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["workflow"],
+                            "properties": {
+                                "workflow": { "type": "string", "description": "corridor | canopy" },
+                                "target": { "type": "string", "description": "local (default) | cloud | auto" },
                                 "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
                             }
                         }
@@ -305,7 +320,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "files": { "type": "array", "items": { "type": "string" } },
                                 "workflows": { "type": "array", "items": { "type": "string" } },
-                                "target": { "type": "string", "description": "auto | local | cloud" }
+                                "target": { "type": "string", "description": "local (default) | cloud | auto" }
                             }
                         }
                     },
@@ -443,59 +458,81 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         Some(p) => PointCloud::from_las_path(&p),
                         None => Ok(PointCloud::demo_corridor()),
                     };
-                    let out = cloud_res
-                        .map_err(|e| e.to_string())
-                        .and_then(|c| {
-                            if name == "pcc_audit_scan" {
-                                serde_json::to_value(audit_scan(&c)).map_err(|e| e.to_string())
-                            } else {
-                                serde_json::to_value(c.summary()).map_err(|e| e.to_string())
-                            }
-                        });
+                    let out = cloud_res.map_err(|e| e.to_string()).and_then(|c| {
+                        if name == "pcc_audit_scan" {
+                            serde_json::to_value(audit_scan(&c)).map_err(|e| e.to_string())
+                        } else {
+                            serde_json::to_value(c.summary()).map_err(|e| e.to_string())
+                        }
+                    });
                     mcp_tool_result(id, out)
                 }
-                "pcc_live_state" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.state", json!({})).map_err(|e| e.to_string()))
-                }
-                "pcc_live_audit" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.audit", json!({})).map_err(|e| e.to_string()))
-                }
-                "pcc_live_open" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_live_view" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_live_screenshot" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.screenshot", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_run_narrow_ai" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_batch_submit" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.batch_submit", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_batch_status" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.batch_status", json!({})).map_err(|e| e.to_string()))
-                }
-                "pcc_load_overlay" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.load_overlay", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_measure" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.measure", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_draft_polyline" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_save_workspace" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.save_workspace", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_load_workspace" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.load_workspace", args_val).map_err(|e| e.to_string()))
-                }
-                "pcc_review_feature" => {
-                    mcp_tool_result(id, send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()))
-                }
+                "pcc_live_state" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.state", json!({})).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_audit" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.audit", json!({})).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_open" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_view" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_live_screenshot" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.screenshot", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_extract" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.extract", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_run_narrow_ai" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.run_ai", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_batch_submit" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.batch_submit", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_batch_status" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.batch_status", json!({}))
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_load_overlay" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.load_overlay", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_measure" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.measure", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_draft_polyline" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_save_workspace" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.save_workspace", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_load_workspace" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.load_workspace", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_review_feature" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()),
+                ),
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -532,8 +569,12 @@ mod tests {
 
     #[test]
     fn mcp_notifications_produce_no_reply_and_bad_json_returns_32700() {
-        assert!(handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#).is_none());
-        assert!(handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(
+            handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#).is_none()
+        );
+        assert!(
+            handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none()
+        );
 
         let err = handle_mcp_line("{not valid json").unwrap();
         assert_eq!(err["error"]["code"], -32700);
@@ -547,6 +588,11 @@ mod tests {
         assert_eq!(list["id"], 7);
         let tools = list["result"]["tools"].as_array().unwrap();
         assert!(tools.len() >= 14);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_extract"
+            && t["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("local-only by default")));
         assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"
             && t["inputSchema"]["properties"]["force"]["type"] == "boolean"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));
@@ -563,7 +609,8 @@ mod tests {
         .unwrap();
         assert_eq!(bad_path["error"]["code"], -32602);
 
-        let no_params = handle_mcp_line(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call"}"#).unwrap();
+        let no_params =
+            handle_mcp_line(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call"}"#).unwrap();
         assert_eq!(no_params["error"]["code"], -32602);
 
         let bad_args = handle_mcp_line(

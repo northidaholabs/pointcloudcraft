@@ -1,0 +1,121 @@
+name: Release PointCloudCraft
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version label (uploads workflow artifacts only; no GitHub Release)"
+        required: false
+        default: "v0.1.0-dryrun"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            archive_ext: tar.gz
+            bin_ext: ""
+          - os: windows-latest
+            target_label: windows-x86_64
+            archive_ext: zip
+            bin_ext: ".exe"
+          - os: macos-14
+            target_label: macos-arm64
+            archive_ext: tar.gz
+            bin_ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI/Wayland/X11 system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libvulkan-dev
+
+      - name: Verify core + CLI tests before packaging
+        run: cargo test -p pcc-core -p pcc-cli
+
+      - name: Build release binaries (pointcloudcraft + pcc)
+        run: cargo build --release -p pcc-ui -p pcc-cli
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          STAGE="pointcloudcraft-${TAG}-${{ matrix.target_label }}"
+          mkdir -p "dist/${STAGE}"
+          cp target/release/pointcloudcraft "dist/${STAGE}/"
+          cp target/release/pcc "dist/${STAGE}/"
+          cp README.md LICENSE "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          }
+          $stage = "pointcloudcraft-$tag-${{ matrix.target_label }}"
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item "target/release/pointcloudcraft.exe" "dist/$stage/"
+          Copy-Item "target/release/pcc.exe" "dist/$stage/"
+          Copy-Item "README.md", "LICENSE" "dist/$stage/"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
+          Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Upload built archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcc-${{ matrix.target_label }}
+          path: dist/pointcloudcraft-*.${{ matrix.archive_ext }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum pointcloudcraft-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/pointcloudcraft-*
+            dist/SHA256SUMS.txt

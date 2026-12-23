@@ -1,0 +1,296 @@
+use crate::viewport::compute_class_counts;
+use crate::workspace::ReviewTab;
+use crate::PccApp;
+use eframe::egui;
+use pcc_core::{FeatureReviewStatus, PointCloud, QaQueue, QaStatus};
+use pcc_render::{ColorMode, SliceBox};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuideStep {
+    Inspect,
+    Profile,
+    ReviewQa,
+    Export,
+}
+
+/// Delay after camera orbit/strafe/zoom stops before automatically refining from
+pub(crate) const PALETTE_COMMANDS: &[&str] = &[
+    "open",
+    "demo",
+    "color:rgb",
+    "color:intensity",
+    "color:elevation",
+    "color:asprs",
+    "measure",
+    "draft",
+    "undo",
+    "redo",
+    "grid",
+    "profile",
+    "slice",
+    "qa",
+    "extract",
+    "guide",
+    "view:top",
+    "view:iso",
+    "view:front",
+    "fit",
+    "export dxf",
+];
+
+/// Return filtered palette commands in the exact order shown in the UI and executed by Enter:
+/// prefix matches first, then substring matches.
+pub(crate) fn filtered_palette_commands(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    let mut out: Vec<&'static str> = PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|cmd| cmd.starts_with(&q))
+        .collect();
+    for &cmd in PALETTE_COMMANDS {
+        if !cmd.starts_with(&q) && cmd.contains(&q) {
+            out.push(cmd);
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_palette_enter(query: &str) -> String {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return String::new();
+    }
+    filtered_palette_commands(&q)
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or(q)
+}
+
+impl PccApp {
+    /// Pure single-key shortcut handler (only fires when no modifier keys are held,
+    /// so reflexive Cmd/Ctrl+A or Cmd/Ctrl+R can NEVER silently record QA decisions).
+    pub(crate) fn handle_unmodified_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        if !modifiers.is_none() {
+            return;
+        }
+        let mut qa_changed = false;
+        match key {
+            egui::Key::Num1 => self.color_mode = ColorMode::Rgb,
+            egui::Key::Num2 => self.color_mode = ColorMode::Intensity,
+            egui::Key::Num3 => self.color_mode = ColorMode::Elevation,
+            egui::Key::Num4 => self.color_mode = ColorMode::AsprsClass,
+            egui::Key::OpenBracket => self.step_profile(-self.profile_step),
+            egui::Key::CloseBracket => self.step_profile(self.profile_step),
+            egui::Key::F => {
+                self.camera
+                    .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+            }
+            egui::Key::M => {
+                self.measure_mode = !self.measure_mode;
+                if self.measure_mode {
+                    self.draft_mode = false;
+                    self.drop_point_mode = false;
+                    self.status_msg =
+                        "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
+                            .into();
+                } else {
+                    self.status_msg = "Measure mode OFF".into();
+                }
+            }
+            egui::Key::D => {
+                self.draft_mode = !self.draft_mode;
+                if self.draft_mode {
+                    self.measure_mode = false;
+                    self.drop_point_mode = false;
+                    self.status_msg = format!(
+                        "Draft mode ON ({}) · Left-click points, Enter to finish polyline",
+                        self.draft_layer
+                    );
+                } else {
+                    self.status_msg = "Draft mode OFF".into();
+                }
+            }
+            egui::Key::P => {
+                self.drop_point_mode = !self.drop_point_mode;
+                if self.drop_point_mode {
+                    self.measure_mode = false;
+                    self.draft_mode = false;
+                    self.status_msg = format!(
+                        "Drop Point mode ON ({}) · Left-click cloud to add human-verified point",
+                        self.drop_point_layer
+                    );
+                } else {
+                    self.status_msg = "Drop Point mode OFF".into();
+                }
+            }
+            egui::Key::Enter if self.draft_mode => {
+                self.finish_active_draft();
+            }
+            egui::Key::Escape => {
+                if self.draft_mode && !self.draft_active.is_empty() {
+                    self.draft_active.clear();
+                    self.refresh_lines();
+                    self.status_msg = "Cleared active draft vertices".into();
+                } else if self.measure_mode && !self.measure_points.is_empty() {
+                    self.measure_points.clear();
+                    self.refresh_lines();
+                    self.status_msg = "Cleared measurement points".into();
+                }
+            }
+            egui::Key::Q => self.show_qa = !self.show_qa,
+            egui::Key::A if self.show_qa => match self.review_tab {
+                ReviewTab::QaFlags => {
+                    qa_changed = self.set_active_qa_status_with_undo(QaStatus::Accepted);
+                }
+                ReviewTab::AllFeatures => {
+                    self.punch_active_feature(FeatureReviewStatus::Verified);
+                }
+            },
+            egui::Key::R if self.show_qa => match self.review_tab {
+                ReviewTab::QaFlags => {
+                    qa_changed = self.set_active_qa_status_with_undo(QaStatus::Rejected);
+                }
+                ReviewTab::AllFeatures => {
+                    self.punch_active_feature(FeatureReviewStatus::Rejected);
+                }
+            },
+            egui::Key::Space if self.show_qa => {
+                self.step_visible_review(1);
+            }
+            egui::Key::Backspace if self.show_qa => {
+                self.step_visible_review(-1);
+            }
+            _ => {}
+        }
+        if qa_changed {
+            self.refresh_lines();
+            self.focus_active_qa();
+        }
+    }
+
+    pub(crate) fn execute_command(&mut self, cmd: &str) {
+        let c = cmd.trim().to_ascii_lowercase();
+        if c == "open" {
+            self.open_file_dialog_async();
+        } else if c == "demo" {
+            let demo = PointCloud::demo_corridor();
+            self.camera
+                .fit_bounds(demo.bounds.min_local, demo.bounds.max_local);
+            self.profile_center_x = 0.0;
+            self.profile_sync_3d = false;
+            self.slice = SliceBox {
+                enabled: self.show_slicer,
+                min: demo.bounds.min_local,
+                max: demo.bounds.max_local,
+            };
+            self.pending_gpu_upload = Some(Arc::clone(&demo.points));
+            self.qa_queue = QaQueue::demo_corridor_flags();
+            self.class_mask = u32::MAX;
+            self.class_counts = compute_class_counts(&demo.points);
+            self.cloud = demo;
+            self.refresh_lines();
+            self.status_msg = "Loaded built-in demo road corridor".into();
+        } else if c == "color:rgb" {
+            self.color_mode = ColorMode::Rgb;
+        } else if c == "color:intensity" {
+            self.color_mode = ColorMode::Intensity;
+        } else if c == "color:elevation" {
+            self.color_mode = ColorMode::Elevation;
+        } else if c == "color:asprs" {
+            self.color_mode = ColorMode::AsprsClass;
+        } else if c == "measure" {
+            self.measure_mode = !self.measure_mode;
+            if self.measure_mode {
+                self.draft_mode = false;
+            }
+        } else if c == "draft" {
+            self.draft_mode = !self.draft_mode;
+            if self.draft_mode {
+                self.measure_mode = false;
+            }
+        } else if c == "undo" {
+            self.undo();
+        } else if c == "redo" {
+            self.redo();
+        } else if c == "grid" {
+            self.show_grid = !self.show_grid;
+            self.refresh_lines();
+        } else if c == "slice" {
+            self.show_slicer = !self.show_slicer;
+            self.slice.enabled = self.show_slicer || self.profile_sync_3d;
+            self.refresh_lines();
+        } else if c == "profile" {
+            self.show_profile = !self.show_profile;
+        } else if c == "qa" {
+            self.show_qa = !self.show_qa;
+        } else if c == "extract" {
+            self.show_narrow_ai = true;
+            self.refresh_narrow_ai_health();
+        } else if c == "guide" {
+            self.show_guide = !self.show_guide;
+        } else if c == "view:top" {
+            self.camera.set_top_view();
+        } else if c == "view:front" {
+            self.camera.set_front_view();
+        } else if c == "view:iso" {
+            self.camera.set_iso_view();
+        } else if c == "reset view" || c == "fit" {
+            self.camera
+                .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+        } else if c == "export dxf" {
+            self.export_dxf_dialog();
+        } else if !c.is_empty() {
+            self.status_msg = format!("Unknown command: '{}'", c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+
+    #[test]
+    fn palette_enter_matches_first_displayed_command() {
+        for q in ["s", "exp", "color:elev"] {
+            let shown = filtered_palette_commands(q);
+            assert!(!shown.is_empty());
+            assert_eq!(resolve_palette_enter(q), shown[0]);
+        }
+        assert_eq!(resolve_palette_enter("s"), "slice");
+        assert_eq!(resolve_palette_enter("exp"), "export dxf");
+        assert_eq!(resolve_palette_enter("nonexistent"), "nonexistent");
+    }
+
+    #[test]
+    fn palette_slice_command_preserves_profile_sync_3d() {
+        let mut app = test_app(false);
+        app.profile_sync_3d = true;
+        app.sync_slice_to_profile();
+        assert!(app.slice.enabled);
+
+        app.execute_command("slice");
+        assert!(app.slice.enabled);
+        app.execute_command("slice");
+        assert!(app.slice.enabled);
+    }
+
+    #[test]
+    fn modifier_shortcuts_never_trigger_qa_decisions() {
+        let mut app = test_app(false);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+
+        // Reflexive Cmd+R or Ctrl+A must NOT reject or accept QA flags.
+        app.handle_unmodified_key(egui::Key::R, egui::Modifiers::COMMAND);
+        app.handle_unmodified_key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+
+        // Plain unmodified A accepts QA-001.
+        app.handle_unmodified_key(egui::Key::A, egui::Modifiers::NONE);
+        assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+    }
+}

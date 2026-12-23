@@ -1,0 +1,215 @@
+use crate::profile::{format_world_z_label, grid_start_aligned};
+use crate::PccApp;
+use eframe::egui;
+use pcc_core::{PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN};
+
+impl PccApp {
+    pub(crate) fn draw_profile_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_profile {
+            return;
+        }
+        egui::TopBottomPanel::bottom("pcc_profile_panel")
+            .resizable(true)
+            .default_height(215.0)
+            .min_height(140.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("2D Cross-Section Profile");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Station X = {:.1} {} · Depth {:.1} {}",
+                            self.profile_center_x,
+                            self.cloud.crs.units,
+                            self.profile_depth,
+                            self.cloud.crs.units
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(100, 200, 245)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Major grid: 10 {} · Minor grid: 1 {}",
+                                self.cloud.crs.units, self.cloud.crs.units
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    });
+                });
+                ui.separator();
+
+                ui.columns(4, |cols| {
+                    // Left 3 columns (75%): crisp 2D profile canvas with Major/Minor grid
+                    let canvas_rect = egui::Rect::from_min_max(
+                        cols[0].min_rect().min,
+                        egui::pos2(
+                            cols[2].max_rect().right(),
+                            cols[0].available_rect_before_wrap().bottom(),
+                        ),
+                    );
+                    let painter = cols[0].painter_at(canvas_rect);
+                    painter.rect_filled(canvas_rect, 4.0, egui::Color32::from_rgb(11, 14, 20));
+
+                    let sample = self.get_or_update_profile(4_500);
+                    let c_min = sample.cross_min - 1.0;
+                    let c_max = (sample.cross_max + 1.0).max(c_min + 2.0);
+                    let z_min = if self.slice.enabled {
+                        self.slice.min[2] - 0.5
+                    } else {
+                        self.cloud.bounds.min_local[2] - 0.5
+                    };
+                    let z_max = if self.slice.enabled {
+                        (self.slice.max[2] + 0.5).max(z_min + 2.0)
+                    } else {
+                        (self.cloud.bounds.max_local[2] + 0.5).max(z_min + 2.0)
+                    };
+
+                    let to_screen = |c: f32, z: f32| -> egui::Pos2 {
+                        let tx = (c - c_min) / (c_max - c_min).max(0.1);
+                        let ty = 1.0 - (z - z_min) / (z_max - z_min).max(0.1);
+                        egui::pos2(
+                            canvas_rect.left() + tx * canvas_rect.width(),
+                            canvas_rect.top() + ty * canvas_rect.height(),
+                        )
+                    };
+
+                    // Draw Major (every 5th step, or 10 units at step=1) and Minor grid lines,
+                    // clamped to <= 200 lines per axis so huge bounds can never hang the UI.
+                    let c_span = (c_max - c_min).max(1.0);
+                    let c_step = (c_span / 150.0).ceil().max(1.0) as i32;
+                    let c_major = if c_step == 1 { 10 } else { c_step * 5 };
+                    let c_start = grid_start_aligned(c_min, c_step);
+                    let c_end = c_max.ceil() as i32;
+                    let mut ci = c_start;
+                    let mut drawn = 0;
+                    while ci <= c_end && drawn < 200 {
+                        let p0 = to_screen(ci as f32, z_min);
+                        let p1 = to_screen(ci as f32, z_max);
+                        let col = if ci.rem_euclid(c_major) == 0 {
+                            egui::Color32::from_rgb(42, 54, 72)
+                        } else {
+                            egui::Color32::from_rgb(20, 25, 34)
+                        };
+                        painter.line_segment([p0, p1], egui::Stroke::new(1.0_f32, col));
+                        if ci.rem_euclid(c_major) == 0
+                            && p0.x > canvas_rect.left() + 42.0
+                            && p0.x < canvas_rect.right() - 18.0
+                        {
+                            painter.text(
+                                egui::pos2(p0.x + 2.0, canvas_rect.bottom() - 12.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("{}", ci),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_rgb(120, 134, 155),
+                            );
+                        }
+                        ci = ci.saturating_add(c_step);
+                        drawn += 1;
+                    }
+                    let z_span = (z_max - z_min).max(1.0);
+                    let z_step = (z_span / 150.0).ceil().max(1.0) as i32;
+                    let z_major = if z_step == 1 { 5 } else { z_step * 5 };
+                    let z_start = grid_start_aligned(z_min, z_step);
+                    let z_end = z_max.ceil() as i32;
+                    let mut zi = z_start;
+                    drawn = 0;
+                    while zi <= z_end && drawn < 200 {
+                        let p0 = to_screen(c_min, zi as f32);
+                        let p1 = to_screen(c_max, zi as f32);
+                        let col = if zi.rem_euclid(z_major) == 0 {
+                            egui::Color32::from_rgb(42, 54, 72)
+                        } else {
+                            egui::Color32::from_rgb(20, 25, 34)
+                        };
+                        painter.line_segment([p0, p1], egui::Stroke::new(1.0_f32, col));
+                        if zi.rem_euclid(z_major) == 0
+                            && p0.y > canvas_rect.top() + 8.0
+                            && p0.y < canvas_rect.bottom() - 14.0
+                        {
+                            painter.text(
+                                egui::pos2(canvas_rect.left() + 4.0, p0.y - 6.0),
+                                egui::Align2::LEFT_TOP,
+                                format_world_z_label(
+                                    self.cloud.origin_world.z,
+                                    zi,
+                                    &self.cloud.crs.units,
+                                ),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_rgb(120, 134, 155),
+                            );
+                        }
+                        zi = zi.saturating_add(z_step);
+                        drawn += 1;
+                    }
+
+                    // Plot sampled cross-section points
+                    for pt in sample.points {
+                        let sp = to_screen(pt.cross, pt.z);
+                        if canvas_rect.contains(sp) {
+                            painter.circle_filled(
+                                sp,
+                                1.6,
+                                egui::Color32::from_rgb(pt.rgba[0], pt.rgba[1], pt.rgba[2]),
+                            );
+                        }
+                    }
+
+                    // Border frame
+                    painter.rect_stroke(
+                        canvas_rect,
+                        4.0,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 54, 72)),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Right column (25%): Pix4Dsurvey-style Profile Controls
+                    let ctrl = &mut cols[3];
+                    let min_x = self.cloud.bounds.min_local[0];
+                    let max_x = self.cloud.bounds.max_local[0];
+                    if ctrl
+                        .add(
+                            egui::Slider::new(&mut self.profile_center_x, min_x..=max_x)
+                                .text("Station X"),
+                        )
+                        .changed()
+                    {
+                        self.sync_slice_to_profile();
+                    }
+                    if ctrl
+                        .add(
+                            egui::Slider::new(
+                                &mut self.profile_depth,
+                                PROFILE_DEPTH_MIN..=PROFILE_DEPTH_MAX,
+                            )
+                            .text("Depth"),
+                        )
+                        .changed()
+                    {
+                        self.sync_slice_to_profile();
+                    }
+                    ctrl.add(egui::Slider::new(&mut self.profile_step, 0.5..=25.0).text("Step"));
+                    if ctrl
+                        .checkbox(&mut self.profile_sync_3d, "Sync 3D Cyan Slice")
+                        .changed()
+                    {
+                        if self.profile_sync_3d {
+                            self.sync_slice_to_profile();
+                        } else {
+                            self.slice.enabled = self.show_slicer;
+                            self.refresh_lines();
+                        }
+                    }
+                    ctrl.add_space(4.0);
+                    ctrl.horizontal(|ui| {
+                        if ui.button("< Previous ([)").clicked() {
+                            self.step_profile(-self.profile_step);
+                        }
+                        if ui.button("Next (]) >").clicked() {
+                            self.step_profile(self.profile_step);
+                        }
+                    });
+                });
+            });
+    }
+}

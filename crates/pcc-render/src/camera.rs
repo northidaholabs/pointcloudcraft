@@ -55,7 +55,12 @@ impl OrbitCamera {
 
     /// Project a 3D local-space point into 2D screen coordinates inside `viewport_size`.
     /// Returns `None` if the point is behind the camera.
-    pub fn project_to_viewport(&self, point: [f32; 3], width: f32, height: f32) -> Option<[f32; 2]> {
+    pub fn project_to_viewport(
+        &self,
+        point: [f32; 3],
+        width: f32,
+        height: f32,
+    ) -> Option<[f32; 2]> {
         let aspect = (width / height.max(1.0)).max(0.1);
         let clip = self.view_proj(aspect) * glam::Vec4::new(point[0], point[1], point[2], 1.0);
         if clip.w <= 0.001 {
@@ -138,7 +143,9 @@ mod tests {
         assert!(vp.is_finite());
 
         // Camera target should project right to the center of the viewport.
-        let center = cam.project_to_viewport([10.0, 6.8, 1.5], 1000.0, 500.0).unwrap();
+        let center = cam
+            .project_to_viewport([10.0, 6.8, 1.5], 1000.0, 500.0)
+            .unwrap();
         assert!((center[0] - 500.0).abs() < 1.0);
         assert!((center[1] - 250.0).abs() < 1.0);
 

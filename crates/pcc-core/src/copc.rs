@@ -78,7 +78,13 @@ pub fn parse_copc_info_vlr(data: &[u8]) -> Result<CopcInfo> {
 }
 
 /// Compute world-space AABB and point spacing for a COPC octree voxel key `(level, x, y, z)`.
-pub fn copc_node_bounds(info: &CopcInfo, level: i32, x: i32, y: i32, z: i32) -> ([f64; 3], [f64; 3], f64) {
+pub fn copc_node_bounds(
+    info: &CopcInfo,
+    level: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> ([f64; 3], [f64; 3], f64) {
     let denom = 2.0f64.powi(level.max(0));
     let cell = (info.halfsize * 2.0) / denom;
     let origin = [
@@ -174,7 +180,8 @@ pub fn select_visible_copc_nodes(
     fov_y_rad: f32,
     max_points_budget: usize,
 ) -> Vec<usize> {
-    let focal_px = (viewport_height_px.max(1.0) as f64) / (2.0 * (fov_y_rad as f64 * 0.5).tan().max(1e-4));
+    let focal_px =
+        (viewport_height_px.max(1.0) as f64) / (2.0 * (fov_y_rad as f64 * 0.5).tan().max(1e-4));
     let mut scored: Vec<(usize, f64)> = nodes
         .iter()
         .enumerate()

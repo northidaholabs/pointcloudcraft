@@ -36,7 +36,12 @@ impl CloudPointGpu {
     }
 
     #[inline]
-    pub fn from_raw_intensity(pos: [f32; 3], raw_intensity: u16, rgba: [u8; 4], classification: u8) -> Self {
+    pub fn from_raw_intensity(
+        pos: [f32; 3],
+        raw_intensity: u16,
+        rgba: [u8; 4],
+        classification: u8,
+    ) -> Self {
         Self {
             pos,
             rgba,
@@ -209,10 +214,7 @@ impl PointCloud {
 
     /// Cancellable variant of `from_las_path` so overlapping UI drops immediately abort
     /// the superseded worker instead of decoding two full clouds in RAM simultaneously.
-    pub fn from_las_path_cancellable(
-        path: impl AsRef<Path>,
-        cancel: &AtomicBool,
-    ) -> Result<Self> {
+    pub fn from_las_path_cancellable(path: impl AsRef<Path>, cancel: &AtomicBool) -> Result<Self> {
         let path = path.as_ref();
         if path
             .extension()
@@ -336,11 +338,7 @@ impl PointCloud {
                             });
                     }
 
-                    let chunk_max_i = raw_chunk
-                        .par_iter()
-                        .map(|p| p.intensity)
-                        .max()
-                        .unwrap_or(0);
+                    let chunk_max_i = raw_chunk.par_iter().map(|p| p.intensity).max().unwrap_or(0);
                     max_intensity = max_intensity.max(chunk_max_i);
 
                     let converted: Vec<(CloudPointGpu, bool)> = raw_chunk
@@ -350,7 +348,10 @@ impl PointCloud {
                             let ly = (p.y - origin.y) as f32;
                             let lz = (p.z - origin.z) as f32;
                             let (rgba, had_color) = match p.color {
-                                Some(c) => (scale_las_color(c.red, c.green, c.blue, is_16bit_color), true),
+                                Some(c) => (
+                                    scale_las_color(c.red, c.green, c.blue, is_16bit_color),
+                                    true,
+                                ),
                                 None => ([128, 128, 128, 255], false),
                             };
                             let class_u8: u8 = p.classification.into();
@@ -378,10 +379,13 @@ impl PointCloud {
                     ));
                 };
 
-                let has_rgb = points
-                    .par_iter()
-                    .zip(has_color_flags.par_iter())
-                    .any(|(pt, &had)| had && (pt.rgba[0] != 0 || pt.rgba[1] != 0 || pt.rgba[2] != 0));
+                let has_rgb =
+                    points
+                        .par_iter()
+                        .zip(has_color_flags.par_iter())
+                        .any(|(pt, &had)| {
+                            had && (pt.rgba[0] != 0 || pt.rgba[1] != 0 || pt.rgba[2] != 0)
+                        });
                 let has_classifications = points.par_iter().any(|pt| pt.classification() > 1);
 
                 let raw_i_samples: Vec<u16> = {
@@ -798,10 +802,7 @@ impl PointCloud {
         Self::from_ply_path_cancellable(path, &never_cancel)
     }
 
-    pub fn from_ply_path_cancellable(
-        path: impl AsRef<Path>,
-        cancel: &AtomicBool,
-    ) -> Result<Self> {
+    pub fn from_ply_path_cancellable(path: impl AsRef<Path>, cancel: &AtomicBool) -> Result<Self> {
         use std::io::{BufRead, BufReader, Read};
         let path = path.as_ref();
         if cancel.load(Ordering::Relaxed) {
@@ -832,7 +833,9 @@ impl PointCloud {
             line.clear();
             let n = reader.read_line(&mut line)?;
             if n == 0 {
-                return Err(PccError::InvalidData("PLY header missing end_header".into()));
+                return Err(PccError::InvalidData(
+                    "PLY header missing end_header".into(),
+                ));
             }
             let t = line.trim();
             if t == "end_header" {
@@ -905,11 +908,14 @@ impl PointCloud {
             let ig = props.iter().position(|(_, n)| n == "green" || n == "g");
             let ib = props.iter().position(|(_, n)| n == "blue" || n == "b");
             let (Some(ix), Some(iy), Some(iz)) = (ix, iy, iz) else {
-                return Err(PccError::InvalidData("PLY missing x/y/z vertex properties".into()));
+                return Err(PccError::InvalidData(
+                    "PLY missing x/y/z vertex properties".into(),
+                ));
             };
             if let (Some(r), Some(g), Some(b)) = (ir, ig, ib) {
-                rgb_is_float =
-                    is_float_ty(&props[r].0) || is_float_ty(&props[g].0) || is_float_ty(&props[b].0);
+                rgb_is_float = is_float_ty(&props[r].0)
+                    || is_float_ty(&props[g].0)
+                    || is_float_ty(&props[b].0);
             }
             if rgb_is_float {
                 raw_rgb_f.reserve(cap);
@@ -985,7 +991,10 @@ impl PointCloud {
                     "short" | "ushort" | "int16" | "uint16" => Ok(2),
                     "int" | "uint" | "int32" | "uint32" | "float" | "float32" => Ok(4),
                     "double" | "float64" => Ok(8),
-                    _ => Err(PccError::InvalidData(format!("Unsupported PLY property type: {}", ty))),
+                    _ => Err(PccError::InvalidData(format!(
+                        "Unsupported PLY property type: {}",
+                        ty
+                    ))),
                 }
             };
             let mut stride = 0usize;
@@ -995,7 +1004,9 @@ impl PointCloud {
                 offsets.push((ty.clone(), name.clone(), stride));
                 stride += sz;
             }
-            if stride == 0 || (vertex_count as u128).saturating_mul(stride as u128) > file_len as u128 {
+            if stride == 0
+                || (vertex_count as u128).saturating_mul(stride as u128) > file_len as u128
+            {
                 return Err(PccError::InvalidData(format!(
                     "PLY declares {} vertices ({} bytes/vertex) exceeding file size ({} bytes)",
                     vertex_count, stride, file_len
@@ -1031,14 +1042,27 @@ impl PointCloud {
             let x_prop = offsets.iter().find(|(_, n, _)| n == "x").cloned();
             let y_prop = offsets.iter().find(|(_, n, _)| n == "y").cloned();
             let z_prop = offsets.iter().find(|(_, n, _)| n == "z").cloned();
-            let r_prop = offsets.iter().find(|(_, n, _)| n == "red" || n == "r").cloned();
-            let g_prop = offsets.iter().find(|(_, n, _)| n == "green" || n == "g").cloned();
-            let b_prop = offsets.iter().find(|(_, n, _)| n == "blue" || n == "b").cloned();
-            let (Some((xt, _, xo)), Some((yt, _, yo)), Some((zt, _, zo))) = (x_prop, y_prop, z_prop)
+            let r_prop = offsets
+                .iter()
+                .find(|(_, n, _)| n == "red" || n == "r")
+                .cloned();
+            let g_prop = offsets
+                .iter()
+                .find(|(_, n, _)| n == "green" || n == "g")
+                .cloned();
+            let b_prop = offsets
+                .iter()
+                .find(|(_, n, _)| n == "blue" || n == "b")
+                .cloned();
+            let (Some((xt, _, xo)), Some((yt, _, yo)), Some((zt, _, zo))) =
+                (x_prop, y_prop, z_prop)
             else {
-                return Err(PccError::InvalidData("PLY missing x/y/z vertex properties".into()));
+                return Err(PccError::InvalidData(
+                    "PLY missing x/y/z vertex properties".into(),
+                ));
             };
-            if let (Some((rt, _, _)), Some((gt, _, _)), Some((bt, _, _))) = (&r_prop, &g_prop, &b_prop)
+            if let (Some((rt, _, _)), Some((gt, _, _)), Some((bt, _, _))) =
+                (&r_prop, &g_prop, &b_prop)
             {
                 rgb_is_float = is_float_ty(rt) || is_float_ty(gt) || is_float_ty(bt);
             }
@@ -1276,7 +1300,12 @@ impl PointCloud {
         }
 
         // 4. Roadside vegetation / trees
-        let tree_centers = [(-22.0f32, 10.5f32), (2.0, -10.2), (22.0, 10.8), (-6.0, 11.0)];
+        let tree_centers = [
+            (-22.0f32, 10.5f32),
+            (2.0, -10.2),
+            (22.0, 10.8),
+            (-6.0, 11.0),
+        ];
         for &(tx, ty) in &tree_centers {
             for _ in 0..3_200 {
                 let u = next_f32() * 2.0 - 1.0;
@@ -1407,9 +1436,7 @@ pub fn parse_geokeys(data: &[u8]) -> Option<CrsInfo> {
     if data.len() < 8 {
         return None;
     }
-    let read_u16 = |offset: usize| -> u16 {
-        u16::from_le_bytes([data[offset], data[offset + 1]])
-    };
+    let read_u16 = |offset: usize| -> u16 { u16::from_le_bytes([data[offset], data[offset + 1]]) };
     let num_keys = read_u16(6) as usize;
     let mut epsg: Option<u16> = None;
     let mut units = "unknown".to_string();
@@ -1690,7 +1717,9 @@ mod tests {
         let mut saw_finished = false;
         for ev in rx {
             match ev {
-                LoadStreamEvent::Header { expected_points, .. } => {
+                LoadStreamEvent::Header {
+                    expected_points, ..
+                } => {
                     assert!(!saw_header);
                     assert_eq!(expected_points, 120);
                     saw_header = true;
@@ -1849,10 +1878,19 @@ mod tests {
         let mut samples: Vec<u16> = (0..980).map(|i| 5 + (i % 31) as u16).collect();
         samples.extend(std::iter::repeat_n(65535u16, 15));
         let (lo, hi) = intensity_percentile_range(&samples);
-        assert!(lo <= 10 && hi <= 50, "expected road window, got ({}, {})", lo, hi);
+        assert!(
+            lo <= 10 && hi <= 50,
+            "expected road window, got ({}, {})",
+            lo,
+            hi
+        );
         // Mid-road intensity (20) should map near ~0.5 instead of ~0.0003.
         let mid = normalize_intensity_range(20, lo, hi);
-        assert!(mid > 0.35 && mid < 0.75, "expected readable mid-tone, got {}", mid);
+        assert!(
+            mid > 0.35 && mid < 0.75,
+            "expected readable mid-tone, got {}",
+            mid
+        );
         // Retroreflective sign clamps cleanly to 1.0.
         assert_eq!(normalize_intensity_range(65535, lo, hi), 1.0);
     }
