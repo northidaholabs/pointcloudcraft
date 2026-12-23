@@ -2107,6 +2107,47 @@ mod tests {
                 use_compute,
                 kept_wall_px
             );
+
+            // 6. GPU point_size scaling check: increasing point_size (2.0 -> 8.0) must
+            // monotonically expand rendered pixel coverage on sparse points in BOTH pipelines.
+            let sparse = vec![
+                CloudPointGpu::new([-4.0, 0.0, 0.0], 0.8, [255, 220, 40, 255], 2),
+                CloudPointGpu::new([0.0, 0.0, 0.0], 0.8, [255, 220, 40, 255], 2),
+                CloudPointGpu::new([4.0, 0.0, 0.0], 0.8, [255, 220, 40, 255], 2),
+            ];
+            renderer.upload_points(&device, &sparse);
+            let mut small_p = params;
+            small_p.use_compute_raster = use_compute;
+            small_p.point_size = 2.0;
+            small_p.class_mask = u32::MAX;
+            let mut es = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut es, &small_p);
+            queue.submit(Some(es.finish()));
+            let (_, _, small_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+            let small_cnt = small_px
+                .chunks_exact(4)
+                .filter(|px| px[0] > 120 && px[1] > 100)
+                .count();
+
+            let mut big_p = small_p;
+            big_p.point_size = 8.0;
+            let mut eb = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut eb, &big_p);
+            queue.submit(Some(eb.finish()));
+            let (_, _, big_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+            let big_cnt = big_px
+                .chunks_exact(4)
+                .filter(|px| px[0] > 120 && px[1] > 100)
+                .count();
+            assert!(
+                small_cnt > 0 && big_cnt > small_cnt * 3,
+                "point_size 8.0 must cover >3x more pixels than 2.0 (compute={}, small={}, big={})",
+                use_compute,
+                small_cnt,
+                big_cnt
+            );
+            // Restore full wall cloud for next loop iteration.
+            renderer.upload_points(&device, &pts);
         }
     }
 }

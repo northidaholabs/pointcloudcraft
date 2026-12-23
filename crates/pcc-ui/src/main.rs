@@ -285,28 +285,29 @@ fn is_interactive_lod_active(last_interaction: Option<Instant>, now: Instant) ->
 }
 
 /// Compute effective logical point size in pixels.
-/// When `auto_enabled` is true, smoothly grows splats as the camera zooms in (preventing
-/// sparse gaps on close inspection) and shrinks them when zoomed out (keeping overviews crisp).
+/// When `auto_enabled` is true, projects the cloud's estimated world-space point spacing
+/// (`sqrt(footprint_area / point_count)`) at `cam_distance` so dense 200 m+ corridors stay
+/// crisp at close-up pole inspection while sparse scans smoothly close gaps on zoom-in.
 fn effective_point_size(
     base_px: f32,
     auto_enabled: bool,
     cam_distance: f32,
     cloud_min: [f32; 3],
     cloud_max: [f32; 3],
+    point_count: usize,
 ) -> f32 {
     if !auto_enabled {
         return base_px;
     }
-    let dx = cloud_max[0] - cloud_min[0];
-    let dy = cloud_max[1] - cloud_min[1];
-    let dz = cloud_max[2] - cloud_min[2];
-    let extent = (dx * dx + dy * dy + dz * dz).sqrt().max(5.0);
-    let ref_dist = extent * 0.75;
+    let dx = (cloud_max[0] - cloud_min[0]).abs().max(1.0);
+    let dy = (cloud_max[1] - cloud_min[1]).abs().max(1.0);
+    let area = (dx * dy).max(1.0);
+    let n = (point_count as f32).max(1.0);
+    let spacing_m = (area / n).sqrt().clamp(0.02, 1.5);
     let dist = cam_distance.max(0.5);
-    // Grow splats strongly as the camera zooms in so front-surface points close inter-point
-    // gaps instead of letting rear walls bleed through (apparent alpha/see-through artifact).
-    let factor = (ref_dist / dist).powf(0.75).clamp(0.45, 6.0);
-    (base_px * factor).clamp(1.0, 22.0)
+    let proj_px = (spacing_m / dist) * 965.0;
+    let user_scale = (base_px / 2.6).clamp(0.35, 3.2);
+    (proj_px * user_scale).clamp(1.4, 14.0)
 }
 
 /// Pick the zero-friction default lens for a newly loaded cloud so colorized scans
@@ -5784,6 +5785,7 @@ impl eframe::App for PccApp {
                     self.camera.distance,
                     self.cloud.bounds.min_local,
                     self.cloud.bounds.max_local,
+                    self.cloud.points.len(),
                 );
                 if response.clicked_by(egui::PointerButton::Primary)
                     && (self.measure_mode || self.draft_mode || self.drop_point_mode)
@@ -6526,15 +6528,31 @@ mod tests {
     fn auto_point_size_scales_with_zoom_and_respects_toggle() {
         let min = [-40.0, -13.5, 0.0];
         let max = [40.0, 13.5, 7.5];
-        let far = effective_point_size(2.6, true, 200.0, min, max);
-        let mid = effective_point_size(2.6, true, 63.0, min, max);
-        let near = effective_point_size(2.6, true, 12.0, min, max);
+        let far = effective_point_size(2.6, true, 120.0, min, max, 135_000);
+        let mid = effective_point_size(2.6, true, 40.0, min, max, 135_000);
+        let near = effective_point_size(2.6, true, 12.0, min, max, 135_000);
         assert!(far < mid && mid < near);
-        assert!(far >= 1.0 && near <= 22.0);
+        assert!(far >= 1.4 && near <= 14.0);
+
+        // Dense 200m Boreas mobile-LiDAR corridor (19.65M pts) at 12 m pole inspection must stay
+        // crisp (< 5.0 px), NOT blow up into 15+ px polka-dot blobs!
+        let boreas_close = effective_point_size(
+            2.6,
+            true,
+            12.0,
+            [-155.0, -36.5, -0.5],
+            [48.4, 169.6, 16.1],
+            19_653_820,
+        );
+        assert!(
+            boreas_close >= 2.0 && boreas_close <= 5.0,
+            "dense 200m corridor at 12 m should stay crisp, got {}",
+            boreas_close
+        );
 
         // Disabled auto mode returns the exact manual slider value.
-        assert_eq!(effective_point_size(3.5, false, 12.0, min, max), 3.5);
-        assert_eq!(effective_point_size(3.5, false, 200.0, min, max), 3.5);
+        assert_eq!(effective_point_size(3.5, false, 12.0, min, max, 135_000), 3.5);
+        assert_eq!(effective_point_size(3.5, false, 200.0, min, max, 135_000), 3.5);
     }
 
     #[test]
