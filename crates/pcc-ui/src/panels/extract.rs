@@ -128,38 +128,45 @@ impl PccApp {
         );
         ui.add_space(6.0);
         for wf in NarrowAiWorkflow::ALL {
-            let out = theme::card_frame(Some(theme::BORDER_SUBTLE)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(wf.display_name())
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            egui::RichText::new(wf.subtitle())
-                                .small()
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                theme::accent_button(
-                                    "Run Locally",
-                                    theme::EMERALD_SOLID,
-                                    theme::TEXT_PRIMARY,
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.trigger_narrow_ai(wf, Some(NarrowAiTarget::Local));
-                        }
+            let out = theme::card_frame(Some(theme::BORDER_SUBTLE))
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 11,
+                    top: 10,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(wf.display_name())
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(wf.subtitle())
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    theme::accent_button(
+                                        "Run Locally",
+                                        theme::EMERALD_SOLID,
+                                        theme::TEXT_PRIMARY,
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.trigger_narrow_ai(wf, Some(NarrowAiTarget::Local));
+                            }
+                        });
                     });
                 });
-            });
             theme::paint_card_stripe(ui, out.response.rect, theme::ACCENT_EMERALD);
             ui.add_space(6.0);
         }

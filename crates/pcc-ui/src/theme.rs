@@ -2,6 +2,7 @@ use eframe::egui::{self, Button, Color32, CornerRadius, Frame, Margin, Rect, Ric
 
 // 2027 Spatial CAD Studio — Obsidian-Graphite & Electric Ice-Cyan Palette
 
+// Gamma-space integer premultiplication yields subtle CSS-like borders under egui-wgpu.
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(
         ((r as u16 * a as u16 + 127) / 255) as u8,
@@ -11,9 +12,10 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     )
 }
 
-/// Return `c` with a dynamic runtime alpha (0..=255).
+/// Return `c` with a dynamic runtime alpha (0..=255), preserving RGB for translucent inputs.
 pub fn with_alpha(c: Color32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 // Surfaces (#0a0c10 void -> #12151c panels -> #161a23 cards -> #1a1f29 hover)
@@ -43,7 +45,7 @@ pub const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
 pub const CYAN_TINT: Color32 = rgba(56, 189, 248, 30);
 pub const EMERALD_TINT: Color32 = rgba(52, 211, 153, 30);
 pub const AMBER_TINT: Color32 = rgba(251, 191, 36, 30);
-pub const EMERALD_SOLID: Color32 = Color32::from_rgb(16, 130, 88);
+pub const EMERALD_SOLID: Color32 = Color32::from_rgb(13, 118, 79);
 pub const ROSE_SOLID: Color32 = Color32::from_rgb(142, 38, 58);
 
 // Typography hierarchy
@@ -166,8 +168,8 @@ pub fn card_frame(accent: Option<Color32>) -> Frame {
 /// Paint a crisp 3 px left-edge status accent stripe inside a rounded card rect.
 pub fn paint_card_stripe(ui: &egui::Ui, rect: Rect, accent: Color32) {
     let stripe = Rect::from_min_max(
-        egui::pos2(rect.left() + 1.0, rect.top() + 5.0),
-        egui::pos2(rect.left() + 4.0, rect.bottom() - 5.0),
+        egui::pos2(rect.left() + 1.5, rect.top() + 7.0),
+        egui::pos2(rect.left() + 4.5, rect.bottom() - 7.0),
     );
     ui.painter().rect_filled(stripe, 2.0, accent);
 }
@@ -222,15 +224,20 @@ pub fn status_badge(ui: &mut egui::Ui, label: &str, accent: Color32, tint: Color
         });
 }
 
-/// Slim rounded progress track with crisp caption above it.
-pub fn progress_track(ui: &mut egui::Ui, fraction: f32, accent: Color32, caption: &str) {
+/// Slim rounded progress track with explicit width (safe inside unconstrained `egui::Area`).
+pub fn progress_track_width(
+    ui: &mut egui::Ui,
+    width: f32,
+    fraction: f32,
+    accent: Color32,
+    caption: &str,
+) {
     let clamped = fraction.clamp(0.0, 1.0);
     if !caption.is_empty() {
         ui.label(RichText::new(caption).small().color(TEXT_SECONDARY));
         ui.add_space(2.0);
     }
-    let width = ui.available_width().max(40.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(40.0), 6.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 3.0, INTERACTIVE_HOVER);
     if clamped > 0.0 {
@@ -238,6 +245,11 @@ pub fn progress_track(ui: &mut egui::Ui, fraction: f32, accent: Color32, caption
         let fill_rect = Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
         painter.rect_filled(fill_rect, 3.0, accent);
     }
+}
+
+/// Slim rounded progress track filling available panel width.
+pub fn progress_track(ui: &mut egui::Ui, fraction: f32, accent: Color32, caption: &str) {
+    progress_track_width(ui, ui.available_width(), fraction, accent, caption);
 }
 
 #[cfg(test)]
@@ -306,6 +318,16 @@ mod tests {
         // Dark ink on electric cyan pills must meet WCAG AAA (>= 7.0:1)
         assert!(contrast_ratio(INK_ON_CYAN, ACCENT_CYAN) >= 7.0);
         assert!(contrast_ratio(INK_ON_CYAN, ACCENT_CYAN_HOVER) >= 7.0);
+        // Solid action fills (emerald/rose) with primary text must meet WCAG AA (>= 4.5:1)
+        for fill in [EMERALD_SOLID, ROSE_SOLID] {
+            let ratio = contrast_ratio(TEXT_PRIMARY, fill);
+            assert!(
+                ratio >= 4.5,
+                "TEXT_PRIMARY contrast on {:?} was {:.2}, expected >= 4.5",
+                fill,
+                ratio
+            );
+        }
         // Semantic accents on panel & card surfaces must be clearly legible (>= 4.5:1)
         for accent in [ACCENT_CYAN, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE] {
             let ratio = contrast_ratio(accent, CARD_SURFACE);

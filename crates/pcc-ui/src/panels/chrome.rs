@@ -30,7 +30,7 @@ impl PccApp {
                                 .color(theme::TEXT_PRIMARY),
                         );
 
-                        // Cloud name + compact point count / CRS chip
+                        // Cloud name (truncated to prevent top-bar collision) + compact point count / CRS chip
                         egui::Frame::NONE
                             .fill(theme::CARD_SURFACE)
                             .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
@@ -39,12 +39,17 @@ impl PccApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(
-                                        egui::RichText::new(&self.cloud.name)
-                                            .small()
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
+                                    ui.add_sized(
+                                        [130.0_f32.min(self.cloud.name.len() as f32 * 7.5 + 8.0), 16.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(&self.cloud.name)
+                                                .small()
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&self.cloud.name);
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "{} pts · {} {}",

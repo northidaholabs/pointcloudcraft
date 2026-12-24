@@ -123,7 +123,7 @@ impl PccApp {
             .show(ctx, |ui| {
                 theme::glass_pill_frame(Some(glow_rgb)).show(ui, |ui| {
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
+                        let row = ui.horizontal(|ui| {
                             if let Some((label, started, cancellable, _, col)) = &active_in_flight {
                                 ui.add(egui::Spinner::new().size(13.0).color(*col));
                                 let secs = now.saturating_duration_since(*started).as_secs_f32();
@@ -155,8 +155,9 @@ impl PccApp {
                         });
                         if let Some((_, _, _, progress_opt, col)) = &active_in_flight {
                             let frac = progress_opt.unwrap_or(0.25 + phase * 0.55);
+                            let track_w = row.response.rect.width().clamp(140.0, 340.0);
                             ui.add_space(3.0);
-                            theme::progress_track(ui, frac, *col, "");
+                            theme::progress_track_width(ui, track_w, frac, *col, "");
                         }
                     });
                 });
@@ -187,7 +188,7 @@ impl PccApp {
                     theme::BORDER_HAIRLINE,
                 )
             };
-            let prefix = if done { "✓" } else { num };
+            let prefix = if done { "[OK]" } else { num };
             let btn = egui::Button::new(
                 egui::RichText::new(format!("{} {}", prefix, label))
                     .small()

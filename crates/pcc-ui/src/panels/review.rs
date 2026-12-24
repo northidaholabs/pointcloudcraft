@@ -322,7 +322,7 @@ impl PccApp {
                     ui.horizontal(|ui| {
                         if ui
                             .add(theme::accent_button(
-                                "✓ Accept (A)",
+                                "+ Accept (A)",
                                 theme::EMERALD_SOLID,
                                 theme::TEXT_PRIMARY,
                             ))
@@ -334,7 +334,7 @@ impl PccApp {
                         }
                         if ui
                             .add(theme::accent_button(
-                                "✕ Reject (R)",
+                                "x Reject (R)",
                                 theme::ROSE_SOLID,
                                 theme::TEXT_PRIMARY,
                             ))
@@ -651,7 +651,7 @@ impl PccApp {
                     ui.horizontal(|ui| {
                         if ui
                             .add(theme::accent_button(
-                                "✓ Verify (A)",
+                                "+ Verify (A)",
                                 theme::EMERALD_SOLID,
                                 theme::TEXT_PRIMARY,
                             ))
@@ -661,7 +661,7 @@ impl PccApp {
                         }
                         if ui
                             .add(theme::accent_button(
-                                "✕ Reject (R)",
+                                "x Reject (R)",
                                 theme::ROSE_SOLID,
                                 theme::TEXT_PRIMARY,
                             ))
