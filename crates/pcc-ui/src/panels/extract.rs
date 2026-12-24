@@ -19,6 +19,7 @@ impl PccApp {
             return;
         }
         egui::Window::new("Extract AI Features — North Idaho Labs")
+            .order(theme::DIALOG_ORDER)
             .collapsible(false)
             .resizable(false)
             .frame(theme::glass_frame())

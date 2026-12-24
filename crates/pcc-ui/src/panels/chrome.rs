@@ -575,6 +575,7 @@ impl PccApp {
     pub(crate) fn draw_command_palette(&mut self, ctx: &egui::Context) {
         if self.show_palette {
             egui::Window::new("Command Palette & AI Copilot (Cmd/Ctrl+K)")
+                .order(theme::DIALOG_ORDER)
                 .collapsible(false)
                 .resizable(false)
                 .frame(theme::glass_frame())
