@@ -134,6 +134,7 @@ impl PccApp {
                             {
                                 self.show_narrow_ai = !self.show_narrow_ai;
                                 if self.show_narrow_ai {
+                                    self.refresh_inventory();
                                     self.refresh_narrow_ai_health();
                                 }
                             }
@@ -159,6 +160,7 @@ impl PccApp {
                             ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
                             if dot_resp.on_hover_text(dot_tip).clicked() {
                                 self.show_narrow_ai = true;
+                                self.refresh_inventory();
                                 self.refresh_narrow_ai_health();
                             }
                         });
@@ -219,6 +221,7 @@ impl PccApp {
                                 .clicked()
                             {
                                 self.show_narrow_ai = true;
+                                self.refresh_inventory();
                                 self.refresh_narrow_ai_health();
                                 ui.close_menu();
                             }

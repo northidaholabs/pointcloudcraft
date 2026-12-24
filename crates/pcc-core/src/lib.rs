@@ -6,6 +6,7 @@ pub mod copc;
 pub mod copilot;
 pub mod dxf;
 pub mod edit;
+pub mod inventory;
 pub mod measure;
 pub mod nilabs;
 pub mod nilabs_batch;
@@ -37,6 +38,10 @@ pub use dxf::{
 pub use edit::{
     delete_polyline_vertex, find_nearest_same_layer_polyline, join_polylines, move_polyline_vertex,
     reassign_polyline_layer, split_polyline_at_vertex,
+};
+pub use inventory::{
+    default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,
+    ProcessedInventory, ProcessedRunRecord,
 };
 pub use measure::{
     measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,

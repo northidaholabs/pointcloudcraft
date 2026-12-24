@@ -3,11 +3,12 @@ use crate::viewport::compute_class_counts;
 use crate::workspace::ReviewTab;
 use crate::PccApp;
 use pcc_core::{
-    apply_asprs_grid_to_cloud, build_batch_items, probe_engine_health, request_cloud_otp,
-    run_batch_fifo, run_copilot_query, run_narrow_ai_extraction, verify_cloud_otp, AsprsGrid,
-    BatchItemState, CameraViewArg, ColorModeArg, CopilotContext, CopilotPlan, DxfDocument,
-    ExtractionArtifacts, ExtractionProgress, NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome,
-    OtpVerifyOutcome, PccAction, QaQueue, QaStatus, Receipt, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    apply_asprs_grid_to_cloud, build_batch_items, input_sha256_mismatches, probe_engine_health,
+    request_cloud_otp, run_batch_fifo, run_copilot_query, run_narrow_ai_extraction,
+    verify_cloud_otp, AsprsGrid, BatchItemState, CameraViewArg, ColorModeArg, CopilotContext,
+    CopilotPlan, DxfDocument, ExtractionArtifacts, ExtractionProgress, NarrowAiTarget,
+    NarrowAiWorkflow, OtpRequestOutcome, OtpVerifyOutcome, PccAction, QaQueue, QaStatus, Receipt,
+    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::ColorMode;
 use std::path::PathBuf;
@@ -276,6 +277,7 @@ impl PccApp {
         self.narrow_ai_rx = Some(rx);
         self.narrow_ai_cancel = Some(cancel);
         self.narrow_ai_started = Some(Instant::now());
+        self.narrow_ai_started_sha256 = self.cloud.input_sha256.clone();
         self.narrow_ai_active_label = workflow.display_name().to_string();
         self.narrow_ai_progress_text = format!("{} · Submitting…", workflow.display_name());
         self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
@@ -303,7 +305,15 @@ impl PccApp {
     }
 
     pub(crate) fn apply_extraction_artifacts(&mut self, artifacts: ExtractionArtifacts) {
-        // Guard against stale-cloud race: never overlay artifacts onto a different scan.
+        self.apply_extraction_artifacts_with_sha(artifacts, None);
+    }
+
+    pub(crate) fn apply_extraction_artifacts_with_sha(
+        &mut self,
+        artifacts: ExtractionArtifacts,
+        submitted_input_sha256: Option<String>,
+    ) {
+        // Guard against stale-cloud race: never overlay artifacts onto a different scan or modified bytes.
         if !artifacts.source_path.as_os_str().is_empty()
             && self.cloud.source_path.as_deref() != Some(artifacts.source_path.as_path())
         {
@@ -315,8 +325,55 @@ impl PccApp {
             self.status_msg = msg;
             return;
         }
+        if artifacts.job_id != "local-reload"
+            && input_sha256_mismatches(
+                submitted_input_sha256.as_deref(),
+                self.cloud.input_sha256.as_deref(),
+            )
+        {
+            let msg = format!(
+                "Extraction completed for {}, but cloud changed on disk (input SHA-256 mismatch) — results saved on disk",
+                artifacts.source_path.display()
+            );
+            self.narrow_ai_last_msg = msg.clone();
+            self.status_msg = msg;
+            return;
+        }
 
-        // Phase 1: Parse DXF, QA JSON, and optional ASPRS grid before mutating state (atomic on failure).
+        // Phase 1: Verify local-reload receipt (hard-refuse tampered DXF) & parse artifacts before mutating state.
+        let verified_local_receipt = if artifacts.job_id == "local-reload" {
+            if let Some(dxf_path) = &artifacts.dxf_path {
+                let candidate = artifacts
+                    .receipt_path
+                    .as_ref()
+                    .filter(|p| p.is_file())
+                    .cloned()
+                    .or_else(|| {
+                        let fb = dxf_path.with_extension("receipt.json");
+                        fb.is_file().then_some(fb)
+                    });
+                match candidate {
+                    Some(rp) => match Receipt::verify_file_for_dxf(&rp, dxf_path) {
+                        Ok(_) => Some(rp),
+                        Err(e) => {
+                            let msg = format!(
+                                "Refused local reload: receipt verification failed ({})",
+                                e
+                            );
+                            self.narrow_ai_last_msg = msg.clone();
+                            self.status_msg = msg;
+                            return;
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let loaded_dxf = match &artifacts.dxf_path {
             Some(dxf_path) => match DxfDocument::from_dxf_path(dxf_path) {
                 Ok(doc) => Some(doc),
@@ -356,6 +413,7 @@ impl PccApp {
         };
 
         // Phase 2: Commit validated DXF + QA + ASPRS segmentation state atomically.
+        self.pending_prior_artifacts = None;
         let loaded_dxf_counts = loaded_dxf
             .as_ref()
             .map(|d| (d.polylines.len(), d.points.len()));
@@ -378,57 +436,50 @@ impl PccApp {
             String::new()
         };
 
-        // Phase 3: Guarantee a verified receipt.json next to the output DXF on every run.
+        // Phase 3: Use pre-verified receipt on local-reload (never re-sign), or guarantee one on fresh runs.
         let mut receipt_note = String::new();
+        let mut final_receipt_path: Option<PathBuf> = None;
         if let Some(dxf_path) = &artifacts.dxf_path {
-            let expected_dir = dxf_path.parent();
-            let server_receipt_ok = artifacts
-                .receipt_path
-                .as_ref()
-                .filter(|rp| rp.is_file() && rp.parent() == expected_dir)
-                .and_then(|rp| Receipt::verify_file(rp).ok().map(|_| rp.clone()));
-            let verified_receipt = match server_receipt_ok {
-                Some(rp) => Ok(rp),
-                None => {
-                    let fallback = dxf_path.with_extension("receipt.json");
-                    let server_model = artifacts
-                        .receipt_path
-                        .as_ref()
-                        .and_then(|rp| std::fs::read_to_string(rp).ok())
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                        .filter(|v| {
-                            v.get("schema").and_then(|s| s.as_str()) == Some("nilabs-receipt/v1")
-                        })
-                        .and_then(|v| {
-                            v.get("model")
-                                .and_then(|m| m.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(String::from)
-                        });
-                    let model_ver = server_model
-                        .unwrap_or_else(|| format!("nilabs-{}", artifacts.workflow.job_type()));
-                    Receipt::build_and_write_with_model(
-                        &self.cloud,
-                        dxf_path,
-                        &self.qa_queue,
-                        &fallback,
-                        &model_ver,
-                    )
-                    .map(|_| fallback)
+            let verified_receipt = if artifacts.job_id == "local-reload" {
+                Ok(verified_local_receipt)
+            } else {
+                let expected_dir = dxf_path.parent();
+                let server_receipt_ok = artifacts
+                    .receipt_path
+                    .as_ref()
+                    .filter(|rp| rp.is_file() && rp.parent() == expected_dir)
+                    .and_then(|rp| Receipt::verify_file(rp).ok().map(|_| rp.clone()));
+                match server_receipt_ok {
+                    Some(rp) => Ok(Some(rp)),
+                    None => {
+                        let fallback = dxf_path.with_extension("receipt.json");
+                        let model_ver = artifacts
+                            .receipt_path
+                            .as_ref()
+                            .and_then(|rp| Receipt::peek_nilabs_v1_model(rp))
+                            .unwrap_or_else(|| format!("nilabs-{}", artifacts.workflow.job_type()));
+                        Receipt::build_and_write_with_model(
+                            &self.cloud,
+                            dxf_path,
+                            &self.qa_queue,
+                            &fallback,
+                            &model_ver,
+                        )
+                        .map(|_| Some(fallback))
+                    }
                 }
             };
             match verified_receipt {
-                Ok(rp) => {
+                Ok(Some(rp)) => {
                     let name = rp
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("receipt.json");
                     receipt_note = format!(" + {}", name);
+                    final_receipt_path = Some(rp);
                 }
-                Err(e) => {
-                    receipt_note = format!(" (receipt warning: {})", e);
-                }
+                Ok(None) => receipt_note = " (unverified local reload)".to_string(),
+                Err(e) => receipt_note = format!(" (receipt warning: {})", e),
             }
         }
 
@@ -457,11 +508,21 @@ impl PccApp {
             None => format!("{}{}{}", artifacts.message, asprs_note, receipt_note),
         };
         self.narrow_ai_last_msg = summary.clone();
-        self.status_msg = summary;
+        self.status_msg = summary.clone();
         self.agent_toast = Some((
             format!("{} ready for QA review", artifacts.workflow.display_name()),
             Instant::now(),
         ));
+
+        if artifacts.job_id != "local-reload" && !artifacts.source_path.as_os_str().is_empty() {
+            let attested_sha = submitted_input_sha256.or_else(|| self.cloud.input_sha256.clone());
+            self.record_extraction_in_inventory(
+                &artifacts,
+                final_receipt_path,
+                attested_sha,
+                summary,
+            );
+        }
     }
 
     pub(crate) fn start_batch_queue(
@@ -626,14 +687,16 @@ impl PccApp {
                     self.narrow_ai_rx = None;
                     self.narrow_ai_cancel = None;
                     self.narrow_ai_started = None;
+                    let submitted_sha = self.narrow_ai_started_sha256.take();
                     self.narrow_ai_progress_text.clear();
-                    self.apply_extraction_artifacts(artifacts);
+                    self.apply_extraction_artifacts_with_sha(artifacts, submitted_sha);
                     return;
                 }
                 NarrowAiWorkerEvent::Finished(Err(e)) => {
                     self.narrow_ai_rx = None;
                     self.narrow_ai_cancel = None;
                     self.narrow_ai_started = None;
+                    self.narrow_ai_started_sha256 = None;
                     self.narrow_ai_progress_text.clear();
                     let msg = e.to_string();
                     self.narrow_ai_last_msg = msg.clone();
@@ -646,6 +709,7 @@ impl PccApp {
             self.narrow_ai_rx = None;
             self.narrow_ai_cancel = None;
             self.narrow_ai_started = None;
+            self.narrow_ai_started_sha256 = None;
             self.narrow_ai_progress_text.clear();
             self.narrow_ai_last_msg = "Narrow AI worker disconnected".into();
             self.status_msg = self.narrow_ai_last_msg.clone();
@@ -711,7 +775,7 @@ impl PccApp {
 mod tests {
     use super::*;
     use crate::test_app;
-    use pcc_core::PointCloud;
+    use pcc_core::{PointCloud, ProcessedRunRecord};
 
     #[test]
     fn apply_copilot_plan_executes_validated_actions_deterministically() {
@@ -815,6 +879,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("pcc_handoff_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        app.inventory_path = Some(dir.join("handoff_inventory.json"));
         let src_scan = dir.join("scan.laz");
         app.cloud.source_path = Some(src_scan.clone());
         app.cloud.input_sha256 = Some("deadbeef".into());
@@ -1000,5 +1065,338 @@ mod tests {
         if let Some(cancel) = app.batch_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn prior_artifacts_auto_detected_and_inventory_recorded_on_apply() {
+        let dir = std::env::temp_dir().join(format!("pcc_prior_inv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inv_path = dir.join("inventory.json");
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(inv_path.clone());
+        app.show_qa = false;
+        app.qa_queue = QaQueue::default();
+
+        let scan_path = dir.join("corridor_tile.laz");
+        let dxf_path = dir.join("corridor_tile.dxf");
+        let qa_path = dir.join("corridor_tile-qa.json");
+        let grid_path = dir.join("corridor_tile-asprs-grid.bin");
+        std::fs::write(&scan_path, b"laz").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 8.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+        std::fs::write(
+            &qa_path,
+            format!(
+                r#"{{"flagged":[{{"layer":"CURB","kind":"polyline","x":{},"y":{},"z":{},"confidence":0.55,"vertices":2}}]}}"#,
+                o.x + 4.0,
+                o.y,
+                o.z
+            ),
+        )
+        .unwrap();
+
+        let min_x = app.cloud.bounds.min_local[0] as f64;
+        let min_y = app.cloud.bounds.min_local[1] as f64;
+        let min_z = app.cloud.bounds.min_local[2] as f64;
+        let mut grid_bytes = Vec::new();
+        grid_bytes.extend_from_slice(b"PCCASPR1");
+        grid_bytes.extend_from_slice(&1000.0f32.to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.x + min_x - 1.0).to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.y + min_y - 1.0).to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.z + min_z).to_le_bytes());
+        grid_bytes.extend_from_slice(&1u32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0i32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0i32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        grid_bytes.push(11u8);
+        grid_bytes.push(5u8);
+        std::fs::write(&grid_path, &grid_bytes).unwrap();
+
+        // 1. check_prior_artifacts_for_open_cloud detects sibling DXF + QA + ASPRS.
+        for pt in Arc::make_mut(&mut app.cloud.points).iter_mut() {
+            pt.set_classification(0);
+        }
+        app.cloud.has_classifications = false;
+        app.cloud.source_path = Some(scan_path.clone());
+        app.cloud.input_sha256 = Some("feedface1234".into());
+        app.check_prior_artifacts_for_open_cloud();
+        let pending = app
+            .pending_prior_artifacts
+            .as_ref()
+            .expect("should discover sibling DXF + QA + ASPRS");
+        assert_eq!(pending.job_id, "local-reload");
+        assert_eq!(pending.dxf_path.as_deref(), Some(dxf_path.as_path()));
+        assert_eq!(pending.qa_json_path.as_deref(), Some(qa_path.as_path()));
+        assert_eq!(
+            pending.asprs_grid_path.as_deref(),
+            Some(grid_path.as_path())
+        );
+
+        // 2. load_pending_prior_artifacts applies them cleanly without GPU re-run or duplicate inventory write.
+        app.load_pending_prior_artifacts();
+        assert!(app.pending_prior_artifacts.is_none());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
+        assert_eq!(app.qa_queue.flags.len(), 1);
+        assert!(app.cloud.has_classifications);
+        assert!(!inv_path.exists());
+
+        // 3. apply_extraction_artifacts from a real run persists to PCC_INVENTORY_PATH and refreshes inventory_runs.
+        let real_artifacts = ExtractionArtifacts {
+            job_id: "job_real_42".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: scan_path.clone(),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: Some(qa_path.clone()),
+            receipt_path: None,
+            asprs_grid_path: Some(grid_path.clone()),
+            message: "Roadway Extraction AI completed".into(),
+        };
+        app.apply_extraction_artifacts(real_artifacts);
+        assert!(inv_path.is_file());
+        assert_eq!(app.inventory_runs.len(), 1);
+        assert_eq!(app.inventory_runs[0].job_id, "job_real_42");
+        assert_eq!(app.inventory_runs[0].cloud_path, scan_path);
+        assert_eq!(
+            app.inventory_runs[0].input_sha256.as_deref(),
+            Some("feedface1234")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_reload_never_resigns_tampered_dxf_receipt() {
+        let dir = std::env::temp_dir().join(format!("pcc_tamper_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(dir.join("inventory.json"));
+        let scan_path = dir.join("corridor_tamper.laz");
+        let dxf_path = dir.join("corridor_tamper.dxf");
+        std::fs::write(&scan_path, b"laz").unwrap();
+        app.cloud.source_path = Some(scan_path.clone());
+        app.cloud.input_sha256 = Some("1111222233334444".into());
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 8.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        // 1. Real extraction run writes a valid verified receipt.
+        let real_artifacts = ExtractionArtifacts {
+            job_id: "job_orig_1".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: scan_path.clone(),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: None,
+            receipt_path: None,
+            asprs_grid_path: None,
+            message: "Roadway Extraction AI completed".into(),
+        };
+        app.apply_extraction_artifacts(real_artifacts);
+        let receipt_path = dxf_path.with_extension("receipt.json");
+        let original_receipt_bytes = std::fs::read(&receipt_path).unwrap();
+        Receipt::verify_file_for_dxf(&receipt_path, &dxf_path).unwrap();
+
+        // 2. Tamper with DXF bytes on disk (still valid DXF, different bytes/hash).
+        let mut tampered_doc = DxfDocument::default();
+        tampered_doc
+            .add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 12.0, o.y, o.z]], false)
+            .unwrap();
+        tampered_doc.write_dxf(&dxf_path).unwrap();
+
+        // 3. Reload via pending prior artifacts: hard-refuse tampered DXF without mutating state or receipt.
+        app.overlay_dxf = None;
+        app.check_prior_artifacts_for_open_cloud();
+        assert!(app.pending_prior_artifacts.is_some());
+        app.load_pending_prior_artifacts();
+
+        assert!(
+            app.overlay_dxf.is_none(),
+            "tampered DXF must be refused before committing overlay_dxf"
+        );
+        assert_eq!(
+            std::fs::read(&receipt_path).unwrap(),
+            original_receipt_bytes,
+            "local-reload must never re-sign or overwrite receipt.json"
+        );
+        assert!(
+            app.status_msg.contains("Refused") && app.status_msg.contains("verification failed"),
+            "status_msg should report refusal/verification failure, got: {}",
+            app.status_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_inventory_run_refuses_mismatched_input_sha256() {
+        let dir = std::env::temp_dir().join(format!("pcc_sha_mismatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(dir.join("inventory.json"));
+        let scan_path = dir.join("scan_changed.laz");
+        let dxf_path = dir.join("scan_changed.dxf");
+        std::fs::write(&scan_path, b"laz").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        app.cloud.source_path = Some(scan_path.clone());
+        app.cloud.input_sha256 = Some("bbbbbbbbbbbbbbbb".into());
+        app.overlay_dxf = None;
+
+        let rec = ProcessedRunRecord {
+            timestamp_unix: 1_700_000_000,
+            workflow: "corridor".into(),
+            workflow_label: "Roadway Extraction AI".into(),
+            is_local: true,
+            job_id: "job_old".into(),
+            cloud_path: scan_path,
+            input_sha256: Some("aaaaaaaaaaaaaaaa".into()),
+            dxf_path: Some(dxf_path),
+            qa_json_path: None,
+            asprs_grid_path: None,
+            receipt_path: None,
+            summary: "Prior run".into(),
+        };
+
+        app.open_inventory_run(rec);
+        assert!(app.overlay_dxf.is_none());
+        assert!(
+            app.status_msg.to_ascii_lowercase().contains("mismatch"),
+            "status_msg should mention mismatch, got: {}",
+            app.status_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_inventory_run_refused_when_cloud_sha_absent_but_record_sha_present() {
+        let dir =
+            std::env::temp_dir().join(format!("pcc_queued_sha_absent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(dir.join("inventory.json"));
+        let scan_path = dir.join("unhashed_scan.laz");
+        let dxf_path = dir.join("unhashed_scan.dxf");
+        std::fs::write(&scan_path, b"laz").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        let rec = ProcessedRunRecord {
+            timestamp_unix: 1_700_000_000,
+            workflow: "corridor".into(),
+            workflow_label: "Roadway Extraction AI".into(),
+            is_local: true,
+            job_id: "job_sha_bound".into(),
+            cloud_path: scan_path.clone(),
+            input_sha256: Some("aaaaaaaaaaaaaaaa".into()),
+            dxf_path: Some(dxf_path),
+            qa_json_path: None,
+            asprs_grid_path: None,
+            receipt_path: None,
+            summary: "Prior run".into(),
+        };
+
+        // Queue artifacts as if open_inventory_run triggered an async load, then open the cloud
+        // with input_sha256 = None and drain queued_artifacts_for_cloud.
+        app.queued_artifacts_for_cloud = Some((
+            scan_path.clone(),
+            rec.input_sha256.clone(),
+            rec.to_extraction_artifacts(),
+        ));
+        app.cloud.source_path = Some(scan_path);
+        app.cloud.input_sha256 = None;
+        app.overlay_dxf = None;
+
+        app.check_prior_artifacts_for_open_cloud();
+        assert!(app.overlay_dxf.is_none());
+        assert!(app.queued_artifacts_for_cloud.is_none());
+        assert!(
+            app.status_msg.to_ascii_lowercase().contains("mismatch"),
+            "status_msg should mention mismatch, got: {}",
+            app.status_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraction_finished_after_same_path_reload_with_new_sha_is_refused() {
+        let dir = std::env::temp_dir().join(format!("pcc_stale_sha_finish_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(dir.join("inventory.json"));
+        let scan_path = dir.join("corridor_reload.laz");
+        let dxf_path = dir.join("corridor_reload.dxf");
+        std::fs::write(&scan_path, b"laz").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 6.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        // Simulate kickoff with SHA "aaaa...", then same-path reload with new SHA "bbbb..."
+        // before the worker finishes.
+        app.cloud.source_path = Some(scan_path.clone());
+        app.cloud.input_sha256 = Some("bbbbbbbbbbbbbbbb".into());
+        app.overlay_dxf = None;
+
+        let (tx, rx) = mpsc::channel();
+        app.narrow_ai_rx = Some(rx);
+        app.narrow_ai_started_sha256 = Some("aaaaaaaaaaaaaaaa".into());
+        let artifacts = ExtractionArtifacts {
+            job_id: "job_stale_sha".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: scan_path,
+            dxf_path: Some(dxf_path),
+            qa_json_path: None,
+            receipt_path: None,
+            asprs_grid_path: None,
+            message: "Roadway Extraction AI completed".into(),
+        };
+        tx.send(NarrowAiWorkerEvent::Finished(Ok(artifacts)))
+            .unwrap();
+
+        app.poll_background_narrow_ai();
+        assert!(app.overlay_dxf.is_none());
+        assert!(app.narrow_ai_started_sha256.is_none());
+        assert!(
+            app.status_msg.to_ascii_lowercase().contains("mismatch"),
+            "status_msg should report stale SHA mismatch, got: {}",
+            app.status_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

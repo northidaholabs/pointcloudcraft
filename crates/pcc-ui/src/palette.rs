@@ -1,3 +1,4 @@
+use crate::panels::extract::ExtractTab;
 use crate::viewport::compute_class_counts;
 use crate::workspace::ReviewTab;
 use crate::PccApp;
@@ -31,6 +32,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "slice",
     "qa",
     "extract",
+    "Processed History (Recent AI Runs)",
     "guide",
     "view:top",
     "view:iso",
@@ -49,10 +51,11 @@ pub(crate) fn filtered_palette_commands(query: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = PALETTE_COMMANDS
         .iter()
         .copied()
-        .filter(|cmd| cmd.starts_with(&q))
+        .filter(|cmd| cmd.to_ascii_lowercase().starts_with(&q))
         .collect();
     for &cmd in PALETTE_COMMANDS {
-        if !cmd.starts_with(&q) && cmd.contains(&q) {
+        let lower = cmd.to_ascii_lowercase();
+        if !lower.starts_with(&q) && lower.contains(&q) {
             out.push(cmd);
         }
     }
@@ -229,6 +232,12 @@ impl PccApp {
             self.show_qa = !self.show_qa;
         } else if c == "extract" {
             self.show_narrow_ai = true;
+            self.refresh_inventory();
+            self.refresh_narrow_ai_health();
+        } else if c == "processed history (recent ai runs)" || c == "history" {
+            self.show_narrow_ai = true;
+            self.extract_tab = ExtractTab::History;
+            self.refresh_inventory();
             self.refresh_narrow_ai_health();
         } else if c == "guide" {
             self.show_guide = !self.show_guide;

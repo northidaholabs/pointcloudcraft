@@ -1,5 +1,6 @@
 mod ai_bridge;
 mod control_server;
+mod inventory_bridge;
 mod loaders;
 mod palette;
 mod panels;
@@ -15,10 +16,11 @@ use control_server::{spawn_control_server, ControlEnvelope};
 use eframe::egui;
 use loaders::InFlightLoad;
 use palette::GuideStep;
+use panels::extract::ExtractTab;
 use pcc_core::{
     control_port_from_env, BatchQueueItem, CloudPointGpu, CopilotConfig, CopilotPlan, DxfDocument,
-    DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, NarrowAiConfig, PointCloud, PointMeasurement,
-    QaQueue, QaStatus,
+    DxfPoint3d, DxfPolyline3d, ExtractionArtifacts, FeatureReviewStatus, NarrowAiConfig,
+    PointCloud, PointMeasurement, ProcessedRunRecord, QaQueue, QaStatus,
 };
 use pcc_render::{ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, SliceBox};
 use profile::{InFlightProfile, ProfileCacheKey, ProfileSample};
@@ -83,13 +85,18 @@ struct PccApp {
     palette_query: String,
     show_copilot: bool,
     show_narrow_ai: bool,
-    narrow_ai_batch_tab: bool,
+    extract_tab: ExtractTab,
+    pending_prior_artifacts: Option<ExtractionArtifacts>,
+    queued_artifacts_for_cloud: Option<(PathBuf, Option<String>, ExtractionArtifacts)>,
+    pub(crate) inventory_path: Option<PathBuf>,
+    inventory_runs: Vec<ProcessedRunRecord>,
     narrow_ai_config: NarrowAiConfig,
     narrow_ai_local_ready: bool,
     narrow_ai_health_rx: Option<Receiver<bool>>,
     narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
     narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
+    narrow_ai_started_sha256: Option<String>,
     narrow_ai_active_label: String,
     narrow_ai_progress_text: String,
     narrow_ai_last_msg: String,
@@ -267,13 +274,18 @@ impl PccApp {
             palette_query: String::new(),
             show_copilot: false,
             show_narrow_ai: false,
-            narrow_ai_batch_tab: false,
+            extract_tab: ExtractTab::Single,
+            pending_prior_artifacts: None,
+            queued_artifacts_for_cloud: None,
+            inventory_path: pcc_core::default_inventory_path().ok(),
+            inventory_runs: Vec::new(),
             narrow_ai_config: NarrowAiConfig::from_env(),
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
             narrow_ai_rx: None,
             narrow_ai_cancel: None,
             narrow_ai_started: None,
+            narrow_ai_started_sha256: None,
             narrow_ai_active_label: String::new(),
             narrow_ai_progress_text: String::new(),
             narrow_ai_last_msg: String::new(),
@@ -323,6 +335,7 @@ impl PccApp {
             last_camera_interaction: None,
             fps_ema: 60.0,
         };
+        app.refresh_inventory();
         if let Some(path) = initial_path {
             app.load_cloud_path(path);
         }
@@ -563,6 +576,13 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn test_app(startup_pending: bool) -> PccApp {
+    static TEST_INV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let inv_seq = TEST_INV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let test_inventory_path = std::env::temp_dir().join(format!(
+        "pcc_test_inv_{}_{}.json",
+        std::process::id(),
+        inv_seq
+    ));
     let cloud = PointCloud::demo_corridor();
     let class_counts = compute_class_counts(&cloud.points);
     PccApp {
@@ -616,13 +636,18 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         palette_query: String::new(),
         show_copilot: false,
         show_narrow_ai: false,
-        narrow_ai_batch_tab: false,
+        extract_tab: ExtractTab::Single,
+        pending_prior_artifacts: None,
+        queued_artifacts_for_cloud: None,
+        inventory_path: Some(test_inventory_path),
+        inventory_runs: Vec::new(),
         narrow_ai_config: NarrowAiConfig::from_env(),
         narrow_ai_local_ready: false,
         narrow_ai_health_rx: None,
         narrow_ai_rx: None,
         narrow_ai_cancel: None,
         narrow_ai_started: None,
+        narrow_ai_started_sha256: None,
         narrow_ai_active_label: String::new(),
         narrow_ai_progress_text: String::new(),
         narrow_ai_last_msg: String::new(),

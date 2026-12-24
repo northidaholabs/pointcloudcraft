@@ -89,6 +89,7 @@ impl PccApp {
                 self.qa_queue = QaQueue::default();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
+                self.pending_prior_artifacts = None;
                 self.pending_copilot_qa.clear();
                 self.exported_once = false;
                 self.status_msg = format!(
@@ -99,8 +100,12 @@ impl PccApp {
                 );
                 self.cloud = c;
                 self.refresh_lines();
+                if !self.cloud.is_demo && self.cloud.source_path.is_some() {
+                    self.check_prior_artifacts_for_open_cloud();
+                }
             }
             Err(err) => {
+                self.queued_artifacts_for_cloud = None;
                 // Only restore demo GPU upload & QA flags when the initial CLI startup load fails.
                 // A failed drag/drop or File->Open later must NEVER wipe existing QA progress.
                 if was_startup && self.cloud.is_demo {
@@ -166,6 +171,7 @@ impl PccApp {
                     self.qa_queue = QaQueue::default();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
+                    self.pending_prior_artifacts = None;
                     self.pending_copilot_qa.clear();
                     self.exported_once = false;
                     self.pending_gpu_upload = None;
@@ -253,10 +259,12 @@ impl PccApp {
                             elapsed_ms
                         );
                         self.refresh_lines();
+                        self.check_prior_artifacts_for_open_cloud();
                     }
                     return;
                 }
                 LoadStreamEvent::Error(err) => {
+                    self.queued_artifacts_for_cloud = None;
                     if let Some(load) = self.loading.take() {
                         self.apply_load_result(Err(err), load.started.elapsed().as_millis());
                     }
@@ -266,6 +274,7 @@ impl PccApp {
         }
 
         if disconnected {
+            self.queued_artifacts_for_cloud = None;
             if let Some(load) = self.loading.take() {
                 self.apply_load_result(
                     Err(pcc_core::PccError::InvalidData(
@@ -601,5 +610,34 @@ mod tests {
         raw_cloud.has_classifications = false;
         app.apply_load_result(Ok(raw_cloud), 5);
         assert_eq!(app.color_mode, ColorMode::Elevation);
+    }
+
+    #[test]
+    fn queued_inventory_run_cleared_when_cloud_load_fails() {
+        let mut app = test_app(false);
+        let path = PathBuf::from("/tmp/pcc_missing_queued_cloud.laz");
+        app.queued_artifacts_for_cloud = Some((
+            path.clone(),
+            Some("deadbeef".into()),
+            pcc_core::ExtractionArtifacts {
+                job_id: "local-reload".into(),
+                workflow: pcc_core::NarrowAiWorkflow::Corridor,
+                is_local: true,
+                endpoint: String::new(),
+                source_path: path,
+                dxf_path: None,
+                qa_json_path: None,
+                receipt_path: None,
+                asprs_grid_path: None,
+                message: "Prior".into(),
+            },
+        ));
+
+        app.apply_load_result(
+            Err(pcc_core::PccError::InvalidData("missing file".into())),
+            2,
+        );
+        assert!(app.queued_artifacts_for_cloud.is_none());
+        assert!(app.status_msg.contains("Load error"));
     }
 }

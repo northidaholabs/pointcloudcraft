@@ -1,5 +1,6 @@
 use crate::ai_bridge::ExternalAgentActivity;
 use crate::control_server::RPC_SCREENSHOT_TIMEOUT;
+use crate::panels::extract::ExtractTab;
 use crate::workspace::PolylineEditTarget;
 use crate::PccApp;
 use eframe::egui;
@@ -182,7 +183,7 @@ impl PccApp {
                 match self.start_batch_queue(files, workflows, target) {
                     Ok(total) => {
                         self.show_narrow_ai = true;
-                        self.narrow_ai_batch_tab = true;
+                        self.extract_tab = ExtractTab::Batch;
                         self.agent_toast =
                             Some((format!("Started batch ({} jobs)", total), Instant::now()));
                         ok(json!({ "started": true, "total_jobs": total }))

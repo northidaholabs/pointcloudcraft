@@ -310,6 +310,32 @@ impl Receipt {
         }
         Ok(receipt)
     }
+
+    /// Verify a `receipt.json` file AND confirm its `output_sha256` matches `dxf_path` on disk.
+    pub fn verify_file_for_dxf(receipt_path: &Path, dxf_path: &Path) -> Result<Self> {
+        let receipt = Self::verify_file(receipt_path)?;
+        let actual_sha = sha256_file(dxf_path)?;
+        if !actual_sha.eq_ignore_ascii_case(receipt.output_sha256.trim()) {
+            return Err(PccError::InvalidData(
+                "DXF output SHA-256 does not match receipt.json".into(),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// Extract the `model` field from a server `nilabs-receipt/v1` JSON file, if present.
+    pub fn peek_nilabs_v1_model(receipt_path: &Path) -> Option<String> {
+        let raw = std::fs::read_to_string(receipt_path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if val.get("schema").and_then(|s| s.as_str()) != Some("nilabs-receipt/v1") {
+            return None;
+        }
+        val.get("model")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
 }
 
 #[cfg(test)]
