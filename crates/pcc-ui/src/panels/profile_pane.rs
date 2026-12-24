@@ -1,4 +1,5 @@
 use crate::profile::{format_world_z_label, grid_start_aligned};
+use crate::theme;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN};
@@ -8,13 +9,23 @@ impl PccApp {
         if !self.show_profile {
             return;
         }
+        let panel_frame = egui::Frame::NONE
+            .fill(theme::PANEL_SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
+            .inner_margin(egui::Margin::symmetric(12, 8));
         egui::TopBottomPanel::bottom("pcc_profile_panel")
             .resizable(true)
             .default_height(215.0)
             .min_height(140.0)
+            .frame(panel_frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("2D Cross-Section Profile");
+                    ui.label(
+                        egui::RichText::new("2D CROSS-SECTION PROFILE")
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
                     ui.label(
                         egui::RichText::new(format!(
                             "Station X = {:.1} {} · Depth {:.1} {}",
@@ -24,7 +35,7 @@ impl PccApp {
                             self.cloud.crs.units
                         ))
                         .small()
-                        .color(egui::Color32::from_rgb(100, 200, 245)),
+                        .color(theme::ACCENT_CYAN),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -33,7 +44,7 @@ impl PccApp {
                                 self.cloud.crs.units, self.cloud.crs.units
                             ))
                             .small()
-                            .weak(),
+                            .color(theme::TEXT_MUTED),
                         );
                     });
                 });
@@ -49,7 +60,7 @@ impl PccApp {
                         ),
                     );
                     let painter = cols[0].painter_at(canvas_rect);
-                    painter.rect_filled(canvas_rect, 4.0, egui::Color32::from_rgb(11, 14, 20));
+                    painter.rect_filled(canvas_rect, 6.0, theme::VOID_CANVAS);
 
                     let sample = self.get_or_update_profile(4_500);
                     let c_min = sample.cross_min - 1.0;
@@ -87,9 +98,9 @@ impl PccApp {
                         let p0 = to_screen(ci as f32, z_min);
                         let p1 = to_screen(ci as f32, z_max);
                         let col = if ci.rem_euclid(c_major) == 0 {
-                            egui::Color32::from_rgb(42, 54, 72)
+                            theme::BORDER_SUBTLE
                         } else {
-                            egui::Color32::from_rgb(20, 25, 34)
+                            theme::CARD_SURFACE
                         };
                         painter.line_segment([p0, p1], egui::Stroke::new(1.0_f32, col));
                         if ci.rem_euclid(c_major) == 0
@@ -101,7 +112,7 @@ impl PccApp {
                                 egui::Align2::LEFT_TOP,
                                 format!("{}", ci),
                                 egui::FontId::proportional(10.0),
-                                egui::Color32::from_rgb(120, 134, 155),
+                                theme::TEXT_MUTED,
                             );
                         }
                         ci = ci.saturating_add(c_step);
@@ -118,9 +129,9 @@ impl PccApp {
                         let p0 = to_screen(c_min, zi as f32);
                         let p1 = to_screen(c_max, zi as f32);
                         let col = if zi.rem_euclid(z_major) == 0 {
-                            egui::Color32::from_rgb(42, 54, 72)
+                            theme::BORDER_SUBTLE
                         } else {
-                            egui::Color32::from_rgb(20, 25, 34)
+                            theme::CARD_SURFACE
                         };
                         painter.line_segment([p0, p1], egui::Stroke::new(1.0_f32, col));
                         if zi.rem_euclid(z_major) == 0
@@ -136,7 +147,7 @@ impl PccApp {
                                     &self.cloud.crs.units,
                                 ),
                                 egui::FontId::proportional(10.0),
-                                egui::Color32::from_rgb(120, 134, 155),
+                                theme::TEXT_MUTED,
                             );
                         }
                         zi = zi.saturating_add(z_step);
@@ -158,8 +169,8 @@ impl PccApp {
                     // Border frame
                     painter.rect_stroke(
                         canvas_rect,
-                        4.0,
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 54, 72)),
+                        6.0,
+                        egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE),
                         egui::StrokeKind::Inside,
                     );
 

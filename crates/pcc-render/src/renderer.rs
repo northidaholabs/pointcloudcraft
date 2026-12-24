@@ -1420,9 +1420,9 @@ impl PointCloudRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.018,
-                            g: 0.022,
-                            b: 0.030,
+                            r: 0.003035,
+                            g: 0.003677,
+                            b: 0.005182,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -1462,9 +1462,9 @@ impl PointCloudRenderer {
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.018,
-                        g: 0.022,
-                        b: 0.030,
+                        r: 0.003035,
+                        g: 0.003677,
+                        b: 0.005182,
                         a: 1.0,
                     }),
                     store: wgpu::StoreOp::Store,
