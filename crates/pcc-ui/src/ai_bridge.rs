@@ -280,6 +280,7 @@ impl PccApp {
         self.narrow_ai_progress_text = format!("{} · Submitting…", workflow.display_name());
         self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
         self.status_msg = format!("Running {}…", workflow.display_name());
+        self.show_narrow_ai = false;
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let res = run_narrow_ai_extraction(
@@ -489,6 +490,7 @@ impl PccApp {
         self.batch_rx = Some(rx);
         self.batch_started = Some(Instant::now());
         self.status_msg = format!("Batch queue started ({} jobs)…", total);
+        self.show_narrow_ai = false;
         std::thread::spawn(move || {
             let _ = run_batch_fifo(&cfg, items, &cancel_worker, |it| {
                 let _ = tx.send(it.clone());
@@ -965,5 +967,38 @@ mod tests {
         assert!(app.narrow_ai_progress_text.contains("Cancelling"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_window_auto_closes_on_kickoff_and_stays_open_on_error() {
+        let mut app = test_app(false);
+        app.show_narrow_ai = true;
+
+        // Demo cloud has no source_path -> error stays visible, window stays open.
+        app.trigger_narrow_ai(NarrowAiWorkflow::Corridor, Some(NarrowAiTarget::Local));
+        assert!(app.show_narrow_ai);
+        assert!(app.narrow_ai_rx.is_none());
+
+        // Empty batch fails validation -> window stays open.
+        assert!(app
+            .start_batch_queue(
+                Vec::new(),
+                vec![NarrowAiWorkflow::Corridor],
+                Some(NarrowAiTarget::Local)
+            )
+            .is_err());
+        assert!(app.show_narrow_ai);
+
+        // Valid batch kickoff auto-closes the Extract window immediately.
+        let started = app.start_batch_queue(
+            vec![PathBuf::from("/tmp/pcc_nonexistent_autoclose_test.laz")],
+            vec![NarrowAiWorkflow::Corridor],
+            Some(NarrowAiTarget::Local),
+        );
+        assert_eq!(started, Ok(1));
+        assert!(!app.show_narrow_ai);
+        if let Some(cancel) = app.batch_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
