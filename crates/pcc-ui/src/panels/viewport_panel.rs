@@ -1,3 +1,4 @@
+use crate::theme;
 use crate::viewport::{
     effective_point_size, is_interactive_lod_active, visible_points_for_mask, ViewportCallback,
 };
@@ -208,15 +209,11 @@ impl PccApp {
 
                 if hovering_files {
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(
-                        rect,
-                        0.0,
-                        egui::Color32::from_rgba_unmultiplied(15, 32, 60, 175),
-                    );
+                    painter.rect_filled(rect, 0.0, theme::GLASS_SURFACE);
                     painter.rect_stroke(
                         rect.shrink(12.0),
-                        12.0,
-                        egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(90, 175, 255)),
+                        theme::RADIUS_WINDOW,
+                        egui::Stroke::new(2.0_f32, theme::ACCENT_CYAN),
                         egui::StrokeKind::Inside,
                     );
                     painter.text(
@@ -224,7 +221,7 @@ impl PccApp {
                         egui::Align2::CENTER_CENTER,
                         "Drop .las, .laz, or .ply point cloud to load instantly",
                         egui::FontId::proportional(20.0),
-                        egui::Color32::WHITE,
+                        theme::TEXT_PRIMARY,
                     );
                 }
 
@@ -241,14 +238,8 @@ impl PccApp {
                         .fixed_pos(rect.center())
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 32, 240))
-                                .stroke(egui::Stroke::new(
-                                    1.2_f32,
-                                    egui::Color32::from_rgb(245, 185, 66),
-                                ))
-                                .corner_radius(10.0)
-                                .inner_margin(egui::Margin::same(12))
+                            theme::glass_frame()
+                                .stroke(egui::Stroke::new(1.2_f32, theme::ACCENT_AMBER))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -256,9 +247,12 @@ impl PccApp {
                                                 "All points are hidden by the Classes filter",
                                             )
                                             .strong()
-                                            .color(egui::Color32::from_rgb(255, 220, 140)),
+                                            .color(theme::ACCENT_AMBER),
                                         );
-                                        if ui.button("Show All Classes").clicked() {
+                                        if ui
+                                            .add(theme::pill_button("Show All Classes", true))
+                                            .clicked()
+                                        {
                                             self.class_mask = u32::MAX;
                                         }
                                     });

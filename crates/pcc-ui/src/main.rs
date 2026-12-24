@@ -6,6 +6,7 @@ mod panels;
 mod profile;
 mod rpc_actions;
 mod rpc_handlers;
+mod theme;
 mod viewport;
 mod workspace;
 
@@ -151,13 +152,7 @@ impl PccApp {
         initial_path: Option<PathBuf>,
         screenshot_out: Option<PathBuf>,
     ) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(15, 18, 24);
-        visuals.window_fill = egui::Color32::from_rgb(20, 24, 33);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(38, 114, 214);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 33, 44);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 48, 64);
-        cc.egui_ctx.set_visuals(visuals);
+        theme::apply_spatial_studio_theme(&cc.egui_ctx);
 
         if let Some(render_state) = &cc.wgpu_render_state {
             let renderer =
