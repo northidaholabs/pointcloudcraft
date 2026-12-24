@@ -49,6 +49,7 @@ pub(crate) struct UndoSnapshot {
     pub(crate) added_points: Vec<DxfPoint3d>,
     pub(crate) qa_flags: Vec<QaFlag>,
     pub(crate) feature_reviews: BTreeMap<String, FeatureReviewStatus>,
+    pub(crate) active_feature_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,11 +410,43 @@ impl PccApp {
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            active_feature_id: self.active_feature_id.clone(),
         });
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+    }
+
+    pub(crate) fn reconcile_polyline_edit_metadata(
+        &mut self,
+        old_ids: &[String],
+        new_ids: &[String],
+    ) {
+        let mut preserved_status: Option<FeatureReviewStatus> = None;
+        let mut active_matched = false;
+        for old_id in old_ids {
+            if self.active_feature_id.as_deref() == Some(old_id.as_str()) {
+                active_matched = true;
+            }
+            if let Some(st) = self.feature_reviews.remove(old_id) {
+                preserved_status = match (preserved_status, st) {
+                    (Some(FeatureReviewStatus::Rejected), _)
+                    | (_, FeatureReviewStatus::Rejected) => Some(FeatureReviewStatus::Rejected),
+                    (Some(FeatureReviewStatus::Verified), _)
+                    | (_, FeatureReviewStatus::Verified) => Some(FeatureReviewStatus::Verified),
+                    _ => Some(st),
+                };
+            }
+        }
+        if let Some(st) = preserved_status {
+            for new_id in new_ids {
+                self.feature_reviews.insert(new_id.clone(), st);
+            }
+        }
+        if active_matched {
+            self.active_feature_id = new_ids.first().cloned();
+        }
     }
 
     fn restore_overlay_polylines(&mut self, overlay_polylines: Option<Vec<DxfPolyline3d>>) {
@@ -555,12 +588,14 @@ impl PccApp {
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            active_feature_id: self.active_feature_id.clone(),
         });
         self.restore_overlay_polylines(prev.overlay_polylines);
         self.drafted_polylines = prev.drafted_polylines;
         self.added_points = prev.added_points;
         self.qa_queue.flags = prev.qa_flags;
         self.feature_reviews = prev.feature_reviews;
+        self.active_feature_id = prev.active_feature_id;
         self.refresh_lines();
         self.status_msg = "Undo applied".into();
         true
@@ -576,12 +611,14 @@ impl PccApp {
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            active_feature_id: self.active_feature_id.clone(),
         });
         self.restore_overlay_polylines(next.overlay_polylines);
         self.drafted_polylines = next.drafted_polylines;
         self.added_points = next.added_points;
         self.qa_queue.flags = next.qa_flags;
         self.feature_reviews = next.feature_reviews;
+        self.active_feature_id = next.active_feature_id;
         self.refresh_lines();
         self.status_msg = "Redo applied".into();
         true

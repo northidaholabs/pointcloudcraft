@@ -227,6 +227,9 @@ impl PccApp {
                             point_count = doc.points.len();
                             self.overlay_dxf = Some(doc);
                             self.overlay_hidden_layers.clear();
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            self.active_feature_id = None;
                         }
                         Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
                     }
@@ -429,10 +432,16 @@ impl PccApp {
                 ) else {
                     return err(-32602, "Invalid params: 'pos' coordinates must be numbers");
                 };
+                let old_id = self.polyline_id_at(target, poly_idx);
                 match self.apply_polyline_edit(target, |doc| {
                     move_polyline_vertex(doc, poly_idx, vertex_idx, [x, y, z])
                 }) {
                     Ok(()) => {
+                        let new_id = self.polyline_id_at(target, poly_idx);
+                        if let (Some(old), Some(new)) = (old_id, new_id.clone()) {
+                            self.reconcile_polyline_edit_metadata(&[old], &[new]);
+                            self.refresh_lines();
+                        }
                         self.status_msg =
                             format!("Moved vertex {} on polyline {}", vertex_idx, poly_idx);
                         self.agent_toast = Some(("Edited polyline vertex".into(), Instant::now()));
@@ -443,6 +452,7 @@ impl PccApp {
                             "poly_idx": poly_idx,
                             "vertex_idx": vertex_idx,
                             "pos": [x, y, z],
+                            "feature_id": new_id,
                             "polyline_count": self.polyline_count_for(target),
                             "undo_depth": self.undo_stack.len(),
                         }))
@@ -459,10 +469,21 @@ impl PccApp {
                     Ok(v) => v,
                     Err(m) => return err(-32602, &m),
                 };
+                let old_id = self.polyline_id_at(target, poly_idx);
                 match self.apply_polyline_edit(target, |doc| {
                     delete_polyline_vertex(doc, poly_idx, vertex_idx)
                 }) {
                     Ok(removed_polyline) => {
+                        let new_id = if removed_polyline {
+                            None
+                        } else {
+                            self.polyline_id_at(target, poly_idx)
+                        };
+                        if let Some(old) = old_id {
+                            let new_slice: Vec<String> = new_id.iter().cloned().collect();
+                            self.reconcile_polyline_edit_metadata(&[old], &new_slice);
+                            self.refresh_lines();
+                        }
                         self.status_msg = if removed_polyline {
                             format!("Removed degenerate polyline {}", poly_idx)
                         } else {
@@ -476,6 +497,7 @@ impl PccApp {
                             "poly_idx": poly_idx,
                             "vertex_idx": vertex_idx,
                             "removed_polyline": removed_polyline,
+                            "feature_id": new_id,
                             "polyline_count": self.polyline_count_for(target),
                             "undo_depth": self.undo_stack.len(),
                         }))
@@ -492,10 +514,19 @@ impl PccApp {
                     Ok(v) => v,
                     Err(m) => return err(-32602, &m),
                 };
+                let old_id = self.polyline_id_at(target, poly_idx);
                 match self.apply_polyline_edit(target, |doc| {
                     split_polyline_at_vertex(doc, poly_idx, vertex_idx)
                 }) {
                     Ok((first_idx, second_idx)) => {
+                        let id_a = self.polyline_id_at(target, first_idx);
+                        let id_b = self.polyline_id_at(target, second_idx);
+                        if let Some(old) = old_id {
+                            let new_ids: Vec<String> =
+                                [id_a.clone(), id_b.clone()].into_iter().flatten().collect();
+                            self.reconcile_polyline_edit_metadata(&[old], &new_ids);
+                            self.refresh_lines();
+                        }
                         self.status_msg =
                             format!("Split polyline {} at vertex {}", poly_idx, vertex_idx);
                         self.agent_toast = Some(("Split polyline".into(), Instant::now()));
@@ -505,6 +536,7 @@ impl PccApp {
                             "target": target_str,
                             "first_idx": first_idx,
                             "second_idx": second_idx,
+                            "feature_ids": [id_a, id_b],
                             "polyline_count": self.polyline_count_for(target),
                             "undo_depth": self.undo_stack.len(),
                         }))
@@ -521,8 +553,21 @@ impl PccApp {
                     Ok(v) => v,
                     Err(m) => return err(-32602, &m),
                 };
+                let old_ids: Vec<String> = [
+                    self.polyline_id_at(target, poly_a),
+                    self.polyline_id_at(target, poly_b),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 match self.apply_polyline_edit(target, |doc| join_polylines(doc, poly_a, poly_b)) {
                     Ok(merged_idx) => {
+                        let new_id = self.polyline_id_at(target, merged_idx);
+                        if !old_ids.is_empty() {
+                            let new_slice: Vec<String> = new_id.iter().cloned().collect();
+                            self.reconcile_polyline_edit_metadata(&old_ids, &new_slice);
+                            self.refresh_lines();
+                        }
                         self.status_msg = format!("Joined polylines {} + {}", poly_a, poly_b);
                         self.agent_toast = Some(("Joined polylines".into(), Instant::now()));
                         ok(json!({
@@ -530,6 +575,7 @@ impl PccApp {
                             "action": "join",
                             "target": target_str,
                             "merged_idx": merged_idx,
+                            "feature_id": new_id,
                             "polyline_count": self.polyline_count_for(target),
                             "undo_depth": self.undo_stack.len(),
                         }))
@@ -549,10 +595,16 @@ impl PccApp {
                 else {
                     return err(-32602, "Invalid params: expected string 'layer'");
                 };
+                let old_id = self.polyline_id_at(target, poly_idx);
                 match self.apply_polyline_edit(target, |doc| {
                     reassign_polyline_layer(doc, poly_idx, new_layer)
                 }) {
                     Ok(()) => {
+                        let new_id = self.polyline_id_at(target, poly_idx);
+                        if let (Some(old), Some(new)) = (old_id, new_id.clone()) {
+                            self.reconcile_polyline_edit_metadata(&[old], &[new]);
+                            self.refresh_lines();
+                        }
                         self.status_msg =
                             format!("Reassigned polyline {} to layer {}", poly_idx, new_layer);
                         self.agent_toast =
@@ -563,6 +615,7 @@ impl PccApp {
                             "target": target_str,
                             "poly_idx": poly_idx,
                             "layer": new_layer,
+                            "feature_id": new_id,
                             "polyline_count": self.polyline_count_for(target),
                             "undo_depth": self.undo_stack.len(),
                         }))
@@ -1200,7 +1253,13 @@ mod tests {
         .unwrap();
         app.overlay_dxf = Some(ov);
 
-        // 1. move_vertex -> undo -> redo restores exact f64 coordinates.
+        // Mark polyline 0 as active & Rejected so we verify metadata migration across edits + undo/redo.
+        let orig_id = app.polyline_id_at(PolylineEditTarget::Overlay, 0).unwrap();
+        app.active_feature_id = Some(orig_id.clone());
+        app.feature_reviews
+            .insert(orig_id.clone(), pcc_core::FeatureReviewStatus::Rejected);
+
+        // 1. move_vertex -> undo -> redo restores exact f64 coordinates, active_feature_id, and review status.
         let moved_v1 = [o.x + 10.25, o.y + 0.75, o.z + 1.625];
         let mv = app
             .handle_control_rpc(
@@ -1226,6 +1285,7 @@ mod tests {
             app.overlay_dxf.as_ref().unwrap().polylines[0].vertices[1],
             orig_v1
         );
+        assert_eq!(app.active_feature_id.as_deref(), Some(orig_id.as_str()));
         assert!(app.redo());
         assert_eq!(
             app.overlay_dxf.as_ref().unwrap().polylines[0].vertices[1],
@@ -1243,6 +1303,16 @@ mod tests {
         assert_eq!(sp["result"]["first_idx"], 0);
         assert_eq!(sp["result"]["second_idx"], 1);
         assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 3);
+        let split_id_a = app.polyline_id_at(PolylineEditTarget::Overlay, 0).unwrap();
+        assert_eq!(app.active_feature_id.as_deref(), Some(split_id_a.as_str()));
+        assert_eq!(
+            app.feature_reviews.get(&split_id_a),
+            Some(&pcc_core::FeatureReviewStatus::Rejected)
+        );
+        assert!(app.undo());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 2);
+        assert!(app.redo());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 3);
 
         // 3. join the two split halves back -> deduplicates seam vertex cleanly.
         let jn = app
@@ -1259,7 +1329,7 @@ mod tests {
             vec![orig_v0, moved_v1, orig_v2]
         );
 
-        // 4. reassign_layer validates R12 and updates layer.
+        // 4. reassign_layer validates R12, updates layer, and preserves Rejected review verdict.
         let bad_lyr = app
             .handle_control_rpc(
                 json!(604),
@@ -1280,6 +1350,15 @@ mod tests {
         assert_eq!(
             app.overlay_dxf.as_ref().unwrap().polylines[0].layer,
             "BREAKLINE"
+        );
+        let reassigned_id = app.polyline_id_at(PolylineEditTarget::Overlay, 0).unwrap();
+        assert_eq!(
+            app.active_feature_id.as_deref(),
+            Some(reassigned_id.as_str())
+        );
+        assert_eq!(
+            app.feature_reviews.get(&reassigned_id),
+            Some(&pcc_core::FeatureReviewStatus::Rejected)
         );
 
         // 5. delete_vertex removes vertex, and deleting again removes degenerate <2-vertex polyline.
@@ -1307,6 +1386,7 @@ mod tests {
             .unwrap();
         assert_eq!(dv2["result"]["removed_polyline"], true);
         assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
+        assert!(app.active_feature_id.is_none());
 
         // Undo restores the deleted polyline with exact vertices & layer, and redo removes it again.
         assert!(app.undo());
@@ -1322,12 +1402,71 @@ mod tests {
         assert!(app.redo());
         assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
 
-        // Invalid action / cross-layer join / endpoint split return -32602 without pushing undo.
+        // Invalid action, u64::MAX split overflow, endpoint split, and cross-layer join return -32602 without pushing undo.
         let undo_before = app.undo_stack.len();
         let bad_act = app
             .handle_control_rpc(json!(608), "pcc.edit", &json!({"action": "warp"}))
             .unwrap();
         assert_eq!(bad_act["error"]["code"], -32602);
+        let overflow_split = app
+            .handle_control_rpc(
+                json!(609),
+                "pcc.edit",
+                &json!({"action": "split", "poly_idx": 0, "vertex_idx": u64::MAX}),
+            )
+            .unwrap();
+        assert_eq!(overflow_split["error"]["code"], -32602);
+        let end_split = app
+            .handle_control_rpc(
+                json!(610),
+                "pcc.edit",
+                &json!({"action": "split", "poly_idx": 0, "vertex_idx": 0}),
+            )
+            .unwrap();
+        assert_eq!(end_split["error"]["code"], -32602);
         assert_eq!(app.undo_stack.len(), undo_before);
+
+        // Drafted target edit + undo works independently of overlay_dxf.
+        let _ = app
+            .handle_control_rpc(
+                json!(611),
+                "pcc.draft",
+                &json!({"layer": "CURB", "vertices": [[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]]}),
+            )
+            .unwrap();
+        let dr_re = app
+            .handle_control_rpc(
+                json!(612),
+                "pcc.edit",
+                &json!({"target": "drafted", "action": "reassign_layer", "poly_idx": 0, "layer": "SHOULDER"}),
+            )
+            .unwrap();
+        assert_eq!(dr_re["result"]["target"], "drafted");
+        assert_eq!(app.drafted_polylines[0].layer, "SHOULDER");
+        assert!(app.undo());
+        assert_eq!(app.drafted_polylines[0].layer, "CURB");
+
+        // Loading a new DXF overlay clears undo/redo so Undo cannot resurrect old overlay polylines.
+        let dxf_path =
+            std::env::temp_dir().join(format!("pcc_edit_replace_{}.dxf", std::process::id()));
+        let mut fresh_doc = DxfDocument::default();
+        fresh_doc
+            .add_polyline("FENCE", vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]], false)
+            .unwrap();
+        fresh_doc.write_dxf(&dxf_path).unwrap();
+        let load_res = app
+            .handle_control_rpc(
+                json!(613),
+                "pcc.load_overlay",
+                &json!({"dxf_path": dxf_path.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(load_res["result"]["loaded"], true);
+        assert!(!app.undo());
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].layer,
+            "FENCE"
+        );
+        let _ = std::fs::remove_file(&dxf_path);
     }
 }

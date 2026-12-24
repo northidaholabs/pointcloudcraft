@@ -127,6 +127,9 @@ impl PccApp {
                         if clear_dxf {
                             self.overlay_dxf = None;
                             self.overlay_hidden_layers.clear();
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            self.active_feature_id = None;
                             self.status_msg = "Cleared CAD DXF overlay".into();
                             self.refresh_lines();
                         }
@@ -445,12 +448,20 @@ impl PccApp {
                                         });
                                 });
                                 if let Some(new_lyr) = chosen_layer {
+                                    let old_id = sel.id.clone();
                                     match self.apply_polyline_edit(target, |doc| {
                                         reassign_polyline_layer(doc, poly_idx, &new_lyr)
                                     }) {
                                         Ok(()) => {
-                                            self.active_feature_id =
-                                                self.polyline_id_at(target, poly_idx);
+                                            if let Some(new_id) =
+                                                self.polyline_id_at(target, poly_idx)
+                                            {
+                                                self.reconcile_polyline_edit_metadata(
+                                                    &[old_id],
+                                                    &[new_id],
+                                                );
+                                                self.refresh_lines();
+                                            }
                                             self.status_msg =
                                                 format!("Reassigned polyline to {}", new_lyr);
                                         }
@@ -468,15 +479,23 @@ impl PccApp {
                                         .clicked()
                                     {
                                         let v_idx = sel.vertex_count / 2;
+                                        let old_id = sel.id.clone();
                                         match self.apply_polyline_edit(target, |doc| {
                                             delete_polyline_vertex(doc, poly_idx, v_idx)
                                         }) {
                                             Ok(removed) => {
-                                                self.active_feature_id = if removed {
-                                                    None
+                                                let new_ids: Vec<String> = if removed {
+                                                    Vec::new()
                                                 } else {
                                                     self.polyline_id_at(target, poly_idx)
+                                                        .into_iter()
+                                                        .collect()
                                                 };
+                                                self.reconcile_polyline_edit_metadata(
+                                                    &[old_id],
+                                                    &new_ids,
+                                                );
+                                                self.refresh_lines();
                                                 self.status_msg = if removed {
                                                     "Removed degenerate polyline".into()
                                                 } else {
@@ -497,12 +516,23 @@ impl PccApp {
                                         .clicked()
                                     {
                                         let v_idx = sel.vertex_count / 2;
+                                        let old_id = sel.id.clone();
                                         match self.apply_polyline_edit(target, |doc| {
                                             split_polyline_at_vertex(doc, poly_idx, v_idx)
                                         }) {
-                                            Ok((first_idx, _)) => {
-                                                self.active_feature_id =
-                                                    self.polyline_id_at(target, first_idx);
+                                            Ok((first_idx, second_idx)) => {
+                                                let new_ids: Vec<String> = [
+                                                    self.polyline_id_at(target, first_idx),
+                                                    self.polyline_id_at(target, second_idx),
+                                                ]
+                                                .into_iter()
+                                                .flatten()
+                                                .collect();
+                                                self.reconcile_polyline_edit_metadata(
+                                                    &[old_id],
+                                                    &new_ids,
+                                                );
+                                                self.refresh_lines();
                                                 self.status_msg =
                                                     format!("Split polyline at vertex {}", v_idx);
                                             }
@@ -520,12 +550,26 @@ impl PccApp {
                                         .clicked()
                                     {
                                         if let Some(partner_idx) = join_partner {
+                                            let old_ids: Vec<String> = [
+                                                Some(sel.id.clone()),
+                                                self.polyline_id_at(target, partner_idx),
+                                            ]
+                                            .into_iter()
+                                            .flatten()
+                                            .collect();
                                             match self.apply_polyline_edit(target, |doc| {
                                                 join_polylines(doc, poly_idx, partner_idx)
                                             }) {
                                                 Ok(merged_idx) => {
-                                                    self.active_feature_id =
-                                                        self.polyline_id_at(target, merged_idx);
+                                                    let new_ids: Vec<String> = self
+                                                        .polyline_id_at(target, merged_idx)
+                                                        .into_iter()
+                                                        .collect();
+                                                    self.reconcile_polyline_edit_metadata(
+                                                        &old_ids,
+                                                        &new_ids,
+                                                    );
+                                                    self.refresh_lines();
                                                     self.status_msg =
                                                         "Joined nearest same-layer polyline".into();
                                                 }

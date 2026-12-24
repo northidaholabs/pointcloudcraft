@@ -19,6 +19,13 @@ fn closest_endpoint_dist_sq(a: &[[f64; 3]], b: &[[f64; 3]]) -> Option<(usize, f6
     let a_end = *a.last()?;
     let b_start = *b.first()?;
     let b_end = *b.last()?;
+    if !is_finite_xyz(a_start)
+        || !is_finite_xyz(a_end)
+        || !is_finite_xyz(b_start)
+        || !is_finite_xyz(b_end)
+    {
+        return None;
+    }
 
     let candidates = [
         dist_sq_3d(a_end, b_start),
@@ -100,6 +107,9 @@ pub fn delete_polyline_vertex(
         doc.polylines.remove(poly_idx);
         Ok(true)
     } else {
+        if pl.vertices.len() < 3 {
+            pl.closed = false;
+        }
         Ok(false)
     }
 }
@@ -120,8 +130,14 @@ pub fn split_polyline_at_vertex(
             poly_idx, poly_len
         ))
     })?;
+    if pl.closed {
+        return Err(PccError::InvalidData(format!(
+            "Cannot split closed polyline {} without losing closure",
+            poly_idx
+        )));
+    }
     let v_len = pl.vertices.len();
-    if vertex_idx == 0 || vertex_idx + 1 >= v_len {
+    if vertex_idx == 0 || vertex_idx >= v_len.saturating_sub(1) {
         return Err(PccError::InvalidData(format!(
             "Cannot split polyline {} at vertex {} (must be an interior vertex in 1..{})",
             poly_idx,
@@ -180,6 +196,11 @@ pub fn join_polylines(doc: &mut DxfDocument, poly_a: usize, poly_b: usize) -> Re
             "Cannot join polylines on different layers ({:?} vs {:?})",
             a.layer, b.layer
         )));
+    }
+    if a.closed || b.closed {
+        return Err(PccError::InvalidData(
+            "Cannot join closed polylines without losing closure".into(),
+        ));
     }
     if a.vertices.len() < 2 || b.vertices.len() < 2 {
         return Err(PccError::InvalidData(
@@ -252,12 +273,16 @@ pub fn reassign_polyline_layer(
 /// 3D distance) as a deterministic candidate for `join_polylines`.
 pub fn find_nearest_same_layer_polyline(doc: &DxfDocument, poly_idx: usize) -> Option<usize> {
     let target = doc.polylines.get(poly_idx)?;
-    if target.vertices.len() < 2 {
+    if target.closed || target.vertices.len() < 2 {
         return None;
     }
     let mut best: Option<(usize, f64)> = None;
     for (idx, other) in doc.polylines.iter().enumerate() {
-        if idx == poly_idx || other.layer != target.layer || other.vertices.len() < 2 {
+        if idx == poly_idx
+            || other.closed
+            || other.layer != target.layer
+            || other.vertices.len() < 2
+        {
             continue;
         }
         if let Some((_, d_sq)) = closest_endpoint_dist_sq(&target.vertices, &other.vertices) {
@@ -343,11 +368,26 @@ mod tests {
     #[test]
     fn split_polyline_at_interior_vertex_and_rejects_endpoints() {
         let mut doc = sample_doc();
-        // Endpoint 0 and len-1 must be rejected
+        // Endpoint 0, len-1, and usize::MAX (overflow guard) must be rejected
         assert!(split_polyline_at_vertex(&mut doc, 0, 0).is_err());
         assert!(split_polyline_at_vertex(&mut doc, 0, 2).is_err());
         assert!(split_polyline_at_vertex(&mut doc, 0, 10).is_err());
+        assert!(split_polyline_at_vertex(&mut doc, 0, usize::MAX).is_err());
         assert!(split_polyline_at_vertex(&mut doc, 99, 1).is_err());
+        // Closed polyline split rejected cleanly
+        let mut closed_doc = DxfDocument::default();
+        closed_doc
+            .add_polyline(
+                "CURB",
+                vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+                true,
+            )
+            .unwrap();
+        assert!(split_polyline_at_vertex(&mut closed_doc, 0, 1).is_err());
+        // Deleting a vertex from a 3-vertex closed polyline opens it (closed=false)
+        assert!(!delete_polyline_vertex(&mut closed_doc, 0, 2).unwrap());
+        assert!(!closed_doc.polylines[0].closed);
+        assert_eq!(closed_doc.polylines[0].vertices.len(), 2);
         // 2-vertex polyline has no interior vertex
         assert!(split_polyline_at_vertex(&mut doc, 1, 0).is_err());
         assert!(split_polyline_at_vertex(&mut doc, 1, 1).is_err());
@@ -433,23 +473,42 @@ mod tests {
             ]
         );
 
-        // Case 3: a_start (10) closest to b_start (8) -> reversed b followed by a
+        // Case 3: a_start (10) closest to b_start (8) -> reversed b followed by a (and test poly_a > poly_b)
         let mut d_ss = DxfDocument::default();
         d_ss.add_polyline("CURB", vec![[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]], false)
             .unwrap();
         d_ss.add_polyline("CURB", vec![[8.0, 0.0, 0.0], [0.0, 0.0, 0.0]], false)
             .unwrap();
-        let kept3 = join_polylines(&mut d_ss, 0, 1).unwrap();
+        let kept3 = join_polylines(&mut d_ss, 1, 0).unwrap();
         assert_eq!(kept3, 0);
         assert_eq!(
             d_ss.polylines[0].vertices,
             vec![
-                [0.0, 0.0, 0.0],
-                [8.0, 0.0, 0.0],
+                [20.0, 0.0, 0.0],
                 [10.0, 0.0, 0.0],
-                [20.0, 0.0, 0.0]
+                [8.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0]
             ]
         );
+
+        // Reject closed polylines, degenerate <2-vertex polylines, and partial NaN endpoints
+        let mut d_bad = DxfDocument::default();
+        d_bad
+            .add_polyline(
+                "CURB",
+                vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0]],
+                true,
+            )
+            .unwrap();
+        d_bad
+            .add_polyline("CURB", vec![[6.0, 0.0, 0.0], [10.0, 0.0, 0.0]], false)
+            .unwrap();
+        assert!(join_polylines(&mut d_bad, 0, 1).is_err());
+        d_bad.polylines[0].closed = false;
+        d_bad.polylines[0].vertices.truncate(1);
+        assert!(join_polylines(&mut d_bad, 0, 1).is_err());
+        d_bad.polylines[0].vertices = vec![[f64::NAN, 0.0, 0.0], [5.0, 0.0, 0.0]];
+        assert!(join_polylines(&mut d_bad, 0, 1).is_err());
     }
 
     #[test]

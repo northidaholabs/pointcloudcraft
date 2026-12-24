@@ -419,7 +419,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "required": ["action"],
                             "properties": {
                                 "action": { "type": "string", "description": "move_vertex | delete_vertex | split | join | reassign_layer" },
-                                "target": { "type": "string", "description": "overlay | drafted (optional; defaults to overlay if present, else drafted)" },
+                                "target": { "type": "string", "description": "overlay | drafted (optional; defaults to overlay if overlay has polylines, else drafted)" },
                                 "poly_idx": { "type": "integer", "description": "Polyline index (for move_vertex, delete_vertex, split, reassign_layer)" },
                                 "vertex_idx": { "type": "integer", "description": "Vertex index (for move_vertex, delete_vertex, split)" },
                                 "pos": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (for move_vertex)" },
