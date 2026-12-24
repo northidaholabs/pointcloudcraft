@@ -41,7 +41,7 @@ enum Commands {
     },
     /// Send a live JSON-RPC command to a running PointCloudCraft desktop window (127.0.0.1)
     Ctl {
-        /// Method name (e.g. ping, state, audit, open, view, extract, screenshot — with or without `pcc.` prefix)
+        /// Method name (e.g. ping, state, audit, open, view, ui, extract, screenshot — with or without `pcc.` prefix)
         method: String,
         /// Optional JSON object parameters (defaults to "{}"), or a bare path for open/screenshot/workspace
         #[arg(default_value = "{}")]
@@ -688,5 +688,30 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("meets_uav_15_spec"));
+    }
+
+    #[test]
+    fn ctl_shorthand_normalization_supports_screenshot_and_ui() {
+        assert_eq!(normalize_control_method("screenshot"), "pcc.screenshot");
+        assert_eq!(normalize_control_method("pcc.screenshot"), "pcc.screenshot");
+        assert_eq!(normalize_control_method("ui"), "pcc.ui");
+        assert_eq!(normalize_control_method("pcc.ui"), "pcc.ui");
+
+        let shot = parse_ctl_params("pcc.screenshot", "/tmp/ux_walkthrough.png").unwrap();
+        assert_eq!(
+            shot.get("path")
+                .or_else(|| shot.get("out"))
+                .and_then(|v| v.as_str()),
+            Some("/tmp/ux_walkthrough.png")
+        );
+        let shot_json =
+            parse_ctl_params("pcc.screenshot", r#"{"path":"/tmp/ux_walkthrough.png"}"#).unwrap();
+        assert_eq!(shot_json["path"], "/tmp/ux_walkthrough.png");
+
+        assert_eq!(parse_ctl_params("pcc.ui", "{}").unwrap(), json!({}));
+        let ui_params =
+            parse_ctl_params("pcc.ui", r#"{"show_extract":true,"extract_tab":"batch"}"#).unwrap();
+        assert_eq!(ui_params["show_extract"], true);
+        assert_eq!(ui_params["extract_tab"], "batch");
     }
 }
