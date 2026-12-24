@@ -335,6 +335,22 @@ pub(crate) fn visible_points_for_mask(counts: &[usize; 32], mask: u32) -> usize 
         .sum()
 }
 
+pub(crate) fn toggle_class_bits(mask: u32, bits: u32) -> u32 {
+    if (mask & bits) != 0 {
+        mask & !bits
+    } else {
+        mask | bits
+    }
+}
+
+pub(crate) fn solo_class_bits(mask: u32, bits: u32) -> u32 {
+    if mask == bits {
+        u32::MAX
+    } else {
+        bits
+    }
+}
+
 pub(crate) const DRAFT_LAYERS: &[&str] =
     &["CURB", "EDGE_OF_PAVEMENT", "CENTERLINE", "FENCE", "UTILITY"];
 
@@ -409,5 +425,22 @@ mod tests {
         counts[2] = 1_000;
         assert!(!cloud_is_unclassified_only(&counts));
         assert_eq!(visible_points_for_mask(&counts, 1u32 << 2), 1_000);
+    }
+
+    #[test]
+    fn asprs_legend_toggle_and_solo_mask_transitions() {
+        let ground = 1u32 << 2;
+        let low_med_veg = (1u32 << 3) | (1u32 << 4);
+        let mask = toggle_class_bits(u32::MAX, ground);
+        assert_eq!(mask & ground, 0);
+        assert_eq!(toggle_class_bits(mask, ground), u32::MAX);
+
+        let no_veg = toggle_class_bits(u32::MAX, low_med_veg);
+        assert_eq!(no_veg & low_med_veg, 0);
+        assert_eq!(toggle_class_bits(no_veg, low_med_veg), u32::MAX);
+
+        let solo_g = solo_class_bits(u32::MAX, ground);
+        assert_eq!(solo_g, ground);
+        assert_eq!(solo_class_bits(solo_g, ground), u32::MAX);
     }
 }
