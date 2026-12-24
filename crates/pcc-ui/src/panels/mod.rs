@@ -1,5 +1,5 @@
 mod chrome;
-mod extract;
+pub(crate) mod extract;
 mod hud;
 mod lens;
 mod profile_pane;

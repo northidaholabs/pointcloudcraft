@@ -1,10 +1,9 @@
 use crate::ai_bridge::format_external_activity_label;
 use crate::palette::GuideStep;
 use crate::theme;
-use crate::workspace::{qa_flag_is_visible, ReviewTab};
 use crate::PccApp;
 use eframe::egui;
-use pcc_core::{measure_distance, polygon_area_2d, BatchItemState, QaStatus, DXF_FORMAT_LABEL};
+use pcc_core::{measure_distance, polygon_area_2d, BatchItemState, DXF_FORMAT_LABEL};
 use pcc_render::ColorMode;
 use std::time::{Duration, Instant};
 
@@ -612,128 +611,58 @@ impl PccApp {
             });
     }
 
-    pub(crate) fn draw_3d_qa_pins(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        if !self.show_qa {
+    /// Sleek top-center banner when prior AI results exist on disk for the opened cloud.
+    pub(crate) fn draw_prior_results_banner(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+    ) {
+        if self.pending_prior_artifacts.is_none()
+            || self.narrow_ai_rx.is_some()
+            || self.batch_rx.is_some()
+            || self.copilot_rx.is_some()
+            || self.external_agent_activity.is_some()
+            || self.agent_toast.is_some()
+        {
             return;
         }
-        let painter = ui.painter_at(rect);
-        let mut clicked_idx: Option<usize> = None;
-
-        for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
-            if !qa_flag_is_visible(flag, &self.overlay_hidden_layers, self.qa_status_filter) {
-                continue;
-            }
-            let Some([sx, sy]) =
-                self.camera
-                    .project_to_viewport(flag.pos_local, rect.width(), rect.height())
-            else {
-                continue;
-            };
-            let screen_pos = egui::pos2(rect.left() + sx, rect.top() + sy);
-            if !rect.contains(screen_pos) {
-                continue;
-            }
-
-            let is_active = idx == self.qa_queue.active_index;
-            let color = match flag.status {
-                QaStatus::Pending => theme::ACCENT_AMBER,
-                QaStatus::Accepted => theme::ACCENT_EMERALD,
-                QaStatus::Rejected => theme::ACCENT_ROSE,
-            };
-
-            if is_active {
-                painter.circle_stroke(
-                    screen_pos,
-                    12.0,
-                    egui::Stroke::new(2.0_f32, theme::ACCENT_CYAN_HOVER),
-                );
-            }
-            painter.circle_filled(screen_pos, if is_active { 6.5 } else { 5.0 }, color);
-            painter.circle_stroke(
-                screen_pos,
-                if is_active { 6.5 } else { 5.0 },
-                egui::Stroke::new(1.5_f32, theme::VOID_CANVAS),
-            );
-
-            let hit_rect = if is_active || self.qa_queue.flags.len() <= 12 {
-                let label = format!("{} · {}", flag.id, flag.layer);
-                let galley = painter.layout_no_wrap(
-                    label,
-                    egui::FontId::proportional(11.5),
-                    theme::TEXT_PRIMARY,
-                );
-                let tag_pos = egui::pos2(screen_pos.x + 11.0, screen_pos.y - galley.size().y * 0.5);
-                let tag_rect = egui::Rect::from_min_size(
-                    tag_pos - egui::vec2(6.0, 2.5),
-                    galley.size() + egui::vec2(12.0, 5.0),
-                );
-                painter.rect_filled(
-                    tag_rect,
-                    6.0,
-                    if is_active {
-                        theme::GLASS_STRONG
-                    } else {
-                        theme::GLASS_SURFACE
-                    },
-                );
-                painter.rect_stroke(
-                    tag_rect,
-                    6.0,
-                    egui::Stroke::new(1.0_f32, color),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(tag_pos, galley, theme::TEXT_PRIMARY);
-                tag_rect.union(egui::Rect::from_center_size(
-                    screen_pos,
-                    egui::vec2(24.0, 24.0),
-                ))
-            } else {
-                egui::Rect::from_center_size(screen_pos, egui::vec2(16.0, 16.0))
-            };
-            let resp = ui.interact(
-                hit_rect,
-                egui::Id::new(("qa_pin", idx)),
-                egui::Sense::click(),
-            );
-            if resp.clicked() {
-                clicked_idx = Some(idx);
-            }
-        }
-
-        if let Some(idx) = clicked_idx {
-            self.qa_queue.active_index = idx;
-            self.focus_active_qa();
-        }
-
-        // Draw a glowing cyan/white 3D halo around the active feature in `All Features` punchcard mode.
-        if self.review_tab == ReviewTab::AllFeatures {
-            if let Some(active_id) = &self.active_feature_id {
-                if let Some(item) = self
-                    .all_review_features()
-                    .into_iter()
-                    .find(|it| &it.id == active_id)
-                {
-                    if let Some([sx, sy]) = self.camera.project_to_viewport(
-                        item.center_local,
-                        rect.width(),
-                        rect.height(),
-                    ) {
-                        let sp = egui::pos2(rect.left() + sx, rect.top() + sy);
-                        if rect.contains(sp) {
-                            painter.circle_stroke(
-                                sp,
-                                15.0,
-                                egui::Stroke::new(2.5_f32, theme::TEXT_PRIMARY),
-                            );
-                            painter.circle_stroke(
-                                sp,
-                                19.0,
-                                egui::Stroke::new(1.2_f32, theme::BORDER_CYAN_ACTIVE),
-                            );
+        let top_center = egui::pos2(viewport_rect.center().x, viewport_rect.top() + 14.0);
+        let mut load_clicked = false;
+        let mut dismiss_clicked = false;
+        egui::Area::new(egui::Id::new("pcc_prior_results_banner"))
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(top_center)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme::glass_pill_frame(Some(theme::ACCENT_EMERALD)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new("Previous AI results found —")
+                                .small()
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if ui
+                            .add(theme::accent_button(
+                                "Load Results",
+                                theme::EMERALD_SOLID,
+                                theme::TEXT_PRIMARY,
+                            ))
+                            .clicked()
+                        {
+                            load_clicked = true;
                         }
-                    }
-                }
-            }
+                        if ui.add(theme::pill_button("Dismiss", false)).clicked() {
+                            dismiss_clicked = true;
+                        }
+                    });
+                });
+            });
+        if load_clicked {
+            self.load_pending_prior_artifacts();
+        } else if dismiss_clicked {
+            self.pending_prior_artifacts = None;
         }
     }
 }

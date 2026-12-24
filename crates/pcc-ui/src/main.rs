@@ -15,10 +15,11 @@ use control_server::{spawn_control_server, ControlEnvelope};
 use eframe::egui;
 use loaders::InFlightLoad;
 use palette::GuideStep;
+use panels::extract::ExtractTab;
 use pcc_core::{
     control_port_from_env, BatchQueueItem, CloudPointGpu, CopilotConfig, CopilotPlan, DxfDocument,
-    DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, NarrowAiConfig, PointCloud, PointMeasurement,
-    QaQueue, QaStatus,
+    DxfPoint3d, DxfPolyline3d, ExtractionArtifacts, FeatureReviewStatus, NarrowAiConfig,
+    PointCloud, PointMeasurement, ProcessedRunRecord, QaQueue, QaStatus,
 };
 use pcc_render::{ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, SliceBox};
 use profile::{InFlightProfile, ProfileCacheKey, ProfileSample};
@@ -83,7 +84,10 @@ struct PccApp {
     palette_query: String,
     show_copilot: bool,
     show_narrow_ai: bool,
-    narrow_ai_batch_tab: bool,
+    extract_tab: ExtractTab,
+    pending_prior_artifacts: Option<ExtractionArtifacts>,
+    queued_artifacts_for_cloud: Option<(PathBuf, ExtractionArtifacts)>,
+    inventory_runs: Vec<ProcessedRunRecord>,
     narrow_ai_config: NarrowAiConfig,
     narrow_ai_local_ready: bool,
     narrow_ai_health_rx: Option<Receiver<bool>>,
@@ -267,7 +271,10 @@ impl PccApp {
             palette_query: String::new(),
             show_copilot: false,
             show_narrow_ai: false,
-            narrow_ai_batch_tab: false,
+            extract_tab: ExtractTab::Single,
+            pending_prior_artifacts: None,
+            queued_artifacts_for_cloud: None,
+            inventory_runs: Vec::new(),
             narrow_ai_config: NarrowAiConfig::from_env(),
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
@@ -323,6 +330,7 @@ impl PccApp {
             last_camera_interaction: None,
             fps_ema: 60.0,
         };
+        app.refresh_inventory();
         if let Some(path) = initial_path {
             app.load_cloud_path(path);
         }
@@ -616,7 +624,10 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         palette_query: String::new(),
         show_copilot: false,
         show_narrow_ai: false,
-        narrow_ai_batch_tab: false,
+        extract_tab: ExtractTab::Single,
+        pending_prior_artifacts: None,
+        queued_artifacts_for_cloud: None,
+        inventory_runs: Vec::new(),
         narrow_ai_config: NarrowAiConfig::from_env(),
         narrow_ai_local_ready: false,
         narrow_ai_health_rx: None,

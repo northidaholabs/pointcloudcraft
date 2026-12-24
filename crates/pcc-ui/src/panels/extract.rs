@@ -2,9 +2,16 @@ use crate::theme;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    BatchItemState, NarrowAiTarget, NarrowAiWorkflow, CLOUD_PACKS_URL, LOCAL_INSTALL_CMD,
-    LOCAL_LICENSE_URL,
+    BatchItemState, NarrowAiTarget, NarrowAiWorkflow, ProcessedRunRecord, CLOUD_PACKS_URL,
+    LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractTab {
+    Single,
+    Batch,
+    History,
+}
 
 impl PccApp {
     pub(crate) fn draw_extract_window(&mut self, ctx: &egui::Context) {
@@ -68,32 +75,48 @@ impl PccApp {
                     if ui
                         .add(theme::pill_button(
                             "Single Cloud",
-                            !self.narrow_ai_batch_tab,
+                            self.extract_tab == ExtractTab::Single,
                         ))
                         .clicked()
                     {
-                        self.narrow_ai_batch_tab = false;
+                        self.extract_tab = ExtractTab::Single;
                     }
                     if ui
                         .add(theme::pill_button(
                             format!("Batch Queue ({})", self.batch_files.len()),
-                            self.narrow_ai_batch_tab,
+                            self.extract_tab == ExtractTab::Batch,
                         ))
                         .clicked()
                     {
-                        self.narrow_ai_batch_tab = true;
+                        self.extract_tab = ExtractTab::Batch;
+                    }
+                    if ui
+                        .add(theme::pill_button(
+                            format!("History ({})", self.inventory_runs.len()),
+                            self.extract_tab == ExtractTab::History,
+                        ))
+                        .clicked()
+                    {
+                        self.extract_tab = ExtractTab::History;
+                        self.refresh_inventory();
                     }
                 });
                 ui.separator();
 
-                if !self.narrow_ai_batch_tab {
-                    if self.narrow_ai_local_ready {
-                        self.draw_local_extract_cards(ui);
-                    } else {
-                        self.draw_dual_onboarding_choices(ctx, ui);
+                match self.extract_tab {
+                    ExtractTab::Single => {
+                        if self.narrow_ai_local_ready {
+                            self.draw_local_extract_cards(ui);
+                        } else {
+                            self.draw_dual_onboarding_choices(ctx, ui);
+                        }
                     }
-                } else {
-                    self.draw_batch_queue_tab(ui);
+                    ExtractTab::Batch => {
+                        self.draw_batch_queue_tab(ui);
+                    }
+                    ExtractTab::History => {
+                        self.draw_history_tab(ui);
+                    }
                 }
 
                 if !self.narrow_ai_last_msg.is_empty() {
@@ -511,5 +534,128 @@ impl PccApp {
                     }
                 }
             });
+    }
+
+    fn draw_history_tab(&mut self, ui: &mut egui::Ui) {
+        if self.inventory_runs.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "No processed AI runs recorded yet. Run Roadway Extraction AI or Canopy & Tree AI to build your local history.",
+                )
+                .small()
+                .color(theme::TEXT_MUTED),
+            );
+            return;
+        }
+
+        let current_cloud = self.cloud.source_path.clone();
+        let mut selected_run: Option<ProcessedRunRecord> = None;
+
+        egui::ScrollArea::vertical()
+            .max_height(280.0)
+            .show(ui, |ui| {
+                for rec in &self.inventory_runs {
+                    let cloud_exists = rec.cloud_path.is_file();
+                    let is_open = current_cloud.as_deref() == Some(rec.cloud_path.as_path());
+                    let fname = rec
+                        .cloud_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("scan.laz");
+                    let has_dxf = rec.dxf_path.as_ref().is_some_and(|p| p.is_file());
+                    let has_qa = rec.qa_json_path.as_ref().is_some_and(|p| p.is_file());
+                    let has_asprs = rec.asprs_grid_path.as_ref().is_some_and(|p| p.is_file());
+
+                    theme::card_frame(Some(theme::BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(fname)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .on_hover_text(rec.cloud_path.display().to_string());
+                                if !cloud_exists {
+                                    ui.label(
+                                        egui::RichText::new("(missing)")
+                                            .small()
+                                            .color(theme::ACCENT_ROSE),
+                                    );
+                                }
+                                let (badge_fg, badge_bg) = if rec.is_local {
+                                    (theme::ACCENT_EMERALD, theme::EMERALD_TINT)
+                                } else {
+                                    (theme::ACCENT_CYAN, theme::CYAN_TINT)
+                                };
+                                theme::status_badge(ui, &rec.workflow_label, badge_fg, badge_bg);
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let btn_label = if is_open { "Load" } else { "Open" };
+                                        let can_act = cloud_exists && rec.has_existing_artifact();
+                                        if ui
+                                            .add_enabled(
+                                                can_act,
+                                                theme::accent_button(
+                                                    btn_label,
+                                                    theme::EMERALD_SOLID,
+                                                    theme::TEXT_PRIMARY,
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            selected_run = Some(rec.clone());
+                                        }
+                                    },
+                                );
+                            });
+
+                            if !rec.summary.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&rec.summary)
+                                        .small()
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if has_dxf {
+                                    theme::status_badge(
+                                        ui,
+                                        "DXF",
+                                        theme::ACCENT_CYAN,
+                                        theme::CYAN_TINT,
+                                    );
+                                }
+                                if has_qa {
+                                    theme::status_badge(
+                                        ui,
+                                        "QA",
+                                        theme::ACCENT_AMBER,
+                                        theme::AMBER_TINT,
+                                    );
+                                }
+                                if has_asprs {
+                                    theme::status_badge(
+                                        ui,
+                                        "ASPRS",
+                                        theme::ACCENT_EMERALD,
+                                        theme::EMERALD_TINT,
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(5.0);
+                }
+            });
+
+        if let Some(rec) = selected_run {
+            self.open_inventory_run(rec);
+        }
     }
 }

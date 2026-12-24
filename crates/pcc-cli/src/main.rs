@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use pcc_core::{
-    audit_scan, build_batch_items, control_port_from_env, normalize_control_method,
-    parse_ctl_params, run_batch_fifo, send_control_request, BatchItemState, DxfDocument,
-    NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud, QaQueue, Receipt,
+    audit_scan, build_batch_items, control_port_from_env, default_inventory_path,
+    normalize_control_method, parse_ctl_params, run_batch_fifo, send_control_request,
+    BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud,
+    ProcessedInventory, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -57,6 +58,12 @@ enum Commands {
         /// Input .las/.laz point cloud tiles
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Show processed AI run history from the local inventory
+    History {
+        /// Maximum number of recent runs to return
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
     },
     /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
     Mcp,
@@ -139,6 +146,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "completed": completed,
                     "failed": failed,
                     "items": done,
+                }))?
+            );
+        }
+        Commands::History { limit } => {
+            let path = default_inventory_path()?;
+            let inv = ProcessedInventory::load(&path)?;
+            let runs: Vec<Value> = inv
+                .runs
+                .iter()
+                .take(limit)
+                .map(|r| {
+                    let mut val = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("cloud_exists".into(), json!(r.cloud_path.is_file()));
+                        obj.insert(
+                            "dxf_exists".into(),
+                            json!(r.dxf_path.as_ref().is_some_and(|p| p.is_file())),
+                        );
+                    }
+                    val
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "inventory_path": path,
+                    "total": inv.runs.len(),
+                    "shown": runs.len(),
+                    "runs": runs,
                 }))?
             );
         }

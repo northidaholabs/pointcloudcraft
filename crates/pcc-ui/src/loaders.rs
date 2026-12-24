@@ -89,6 +89,7 @@ impl PccApp {
                 self.qa_queue = QaQueue::default();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
+                self.pending_prior_artifacts = None;
                 self.pending_copilot_qa.clear();
                 self.exported_once = false;
                 self.status_msg = format!(
@@ -99,6 +100,9 @@ impl PccApp {
                 );
                 self.cloud = c;
                 self.refresh_lines();
+                if !self.cloud.is_demo && self.cloud.source_path.is_some() {
+                    self.check_prior_artifacts_for_open_cloud();
+                }
             }
             Err(err) => {
                 // Only restore demo GPU upload & QA flags when the initial CLI startup load fails.
@@ -166,6 +170,7 @@ impl PccApp {
                     self.qa_queue = QaQueue::default();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
+                    self.pending_prior_artifacts = None;
                     self.pending_copilot_qa.clear();
                     self.exported_once = false;
                     self.pending_gpu_upload = None;
@@ -253,6 +258,7 @@ impl PccApp {
                             elapsed_ms
                         );
                         self.refresh_lines();
+                        self.check_prior_artifacts_for_open_cloud();
                     }
                     return;
                 }

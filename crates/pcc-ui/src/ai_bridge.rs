@@ -3,18 +3,20 @@ use crate::viewport::compute_class_counts;
 use crate::workspace::ReviewTab;
 use crate::PccApp;
 use pcc_core::{
-    apply_asprs_grid_to_cloud, build_batch_items, probe_engine_health, request_cloud_otp,
-    run_batch_fifo, run_copilot_query, run_narrow_ai_extraction, verify_cloud_otp, AsprsGrid,
-    BatchItemState, CameraViewArg, ColorModeArg, CopilotContext, CopilotPlan, DxfDocument,
-    ExtractionArtifacts, ExtractionProgress, NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome,
-    OtpVerifyOutcome, PccAction, QaQueue, QaStatus, Receipt, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    apply_asprs_grid_to_cloud, build_batch_items, default_inventory_path,
+    discover_sibling_artifacts, probe_engine_health, request_cloud_otp, run_batch_fifo,
+    run_copilot_query, run_narrow_ai_extraction, verify_cloud_otp, AsprsGrid, BatchItemState,
+    CameraViewArg, ColorModeArg, CopilotContext, CopilotPlan, DxfDocument, ExtractionArtifacts,
+    ExtractionProgress, NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome, OtpVerifyOutcome,
+    PccAction, ProcessedInventory, ProcessedRunRecord, QaQueue, QaStatus, Receipt,
+    PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::ColorMode;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) enum NarrowAiWorkerEvent {
     Progress(ExtractionProgress),
@@ -356,6 +358,7 @@ impl PccApp {
         };
 
         // Phase 2: Commit validated DXF + QA + ASPRS segmentation state atomically.
+        self.pending_prior_artifacts = None;
         let loaded_dxf_counts = loaded_dxf
             .as_ref()
             .map(|d| (d.polylines.len(), d.points.len()));
@@ -380,6 +383,7 @@ impl PccApp {
 
         // Phase 3: Guarantee a verified receipt.json next to the output DXF on every run.
         let mut receipt_note = String::new();
+        let mut final_receipt_path: Option<PathBuf> = None;
         if let Some(dxf_path) = &artifacts.dxf_path {
             let expected_dir = dxf_path.parent();
             let server_receipt_ok = artifacts
@@ -425,6 +429,7 @@ impl PccApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("receipt.json");
                     receipt_note = format!(" + {}", name);
+                    final_receipt_path = Some(rp);
                 }
                 Err(e) => {
                     receipt_note = format!(" (receipt warning: {})", e);
@@ -457,11 +462,79 @@ impl PccApp {
             None => format!("{}{}{}", artifacts.message, asprs_note, receipt_note),
         };
         self.narrow_ai_last_msg = summary.clone();
-        self.status_msg = summary;
+        self.status_msg = summary.clone();
         self.agent_toast = Some((
             format!("{} ready for QA review", artifacts.workflow.display_name()),
             Instant::now(),
         ));
+
+        if artifacts.job_id != "local-reload" && !artifacts.source_path.as_os_str().is_empty() {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let rec = ProcessedRunRecord {
+                timestamp_unix: ts,
+                workflow: artifacts.workflow.job_type().to_string(),
+                workflow_label: artifacts.workflow.display_name().to_string(),
+                is_local: artifacts.is_local,
+                job_id: artifacts.job_id.clone(),
+                cloud_path: artifacts.source_path.clone(),
+                input_sha256: self.cloud.input_sha256.clone(),
+                dxf_path: artifacts.dxf_path.clone(),
+                qa_json_path: artifacts.qa_json_path.clone(),
+                asprs_grid_path: artifacts.asprs_grid_path.clone(),
+                receipt_path: final_receipt_path.or_else(|| artifacts.receipt_path.clone()),
+                summary,
+            };
+            if let Ok(inv_path) = default_inventory_path() {
+                let _ = ProcessedInventory::record_and_save(&inv_path, rec);
+            }
+            self.refresh_inventory();
+        }
+    }
+
+    pub(crate) fn refresh_inventory(&mut self) {
+        if let Ok(path) = default_inventory_path() {
+            if let Ok(inv) = ProcessedInventory::load(&path) {
+                self.inventory_runs = inv.runs;
+            }
+        }
+    }
+
+    pub(crate) fn check_prior_artifacts_for_open_cloud(&mut self) {
+        self.pending_prior_artifacts = None;
+        let Some(src) = self.cloud.source_path.clone() else {
+            return;
+        };
+        if let Some((queued_path, queued_art)) = self.queued_artifacts_for_cloud.take() {
+            if queued_path == src {
+                self.apply_extraction_artifacts(queued_art);
+                return;
+            }
+        }
+        let inv = default_inventory_path()
+            .ok()
+            .and_then(|p| ProcessedInventory::load(&p).ok());
+        self.pending_prior_artifacts =
+            discover_sibling_artifacts(&src, self.cloud.input_sha256.as_deref(), inv.as_ref());
+    }
+
+    pub(crate) fn load_pending_prior_artifacts(&mut self) {
+        if let Some(artifacts) = self.pending_prior_artifacts.take() {
+            self.apply_extraction_artifacts(artifacts);
+        }
+    }
+
+    pub(crate) fn open_inventory_run(&mut self, rec: ProcessedRunRecord) {
+        let artifacts = rec.to_extraction_artifacts();
+        self.show_narrow_ai = false;
+        if self.cloud.source_path.as_deref() == Some(rec.cloud_path.as_path()) {
+            self.apply_extraction_artifacts(artifacts);
+        } else {
+            self.queued_artifacts_for_cloud = Some((rec.cloud_path.clone(), artifacts));
+            self.load_cloud_path(rec.cloud_path);
+        }
     }
 
     pub(crate) fn start_batch_queue(
@@ -713,6 +786,8 @@ mod tests {
     use crate::test_app;
     use pcc_core::PointCloud;
 
+    static INV_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn apply_copilot_plan_executes_validated_actions_deterministically() {
         let mut app = test_app(false);
@@ -809,12 +884,15 @@ mod tests {
 
     #[test]
     fn extraction_handoff_autoloads_dxf_qa_writes_receipt_and_focuses_punchcard() {
+        let _guard = INV_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = test_app(false);
         app.show_qa = false;
         app.qa_queue = QaQueue::default();
 
         let dir = std::env::temp_dir().join(format!("pcc_handoff_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let prev_inv_env = std::env::var_os("PCC_INVENTORY_PATH");
+        std::env::set_var("PCC_INVENTORY_PATH", dir.join("handoff_inventory.json"));
         let src_scan = dir.join("scan.laz");
         app.cloud.source_path = Some(src_scan.clone());
         app.cloud.input_sha256 = Some("deadbeef".into());
@@ -966,6 +1044,10 @@ mod tests {
         assert!(app.narrow_ai_rx.is_some());
         assert!(app.narrow_ai_progress_text.contains("Cancelling"));
 
+        match prev_inv_env {
+            Some(v) => std::env::set_var("PCC_INVENTORY_PATH", v),
+            None => std::env::remove_var("PCC_INVENTORY_PATH"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1000,5 +1082,117 @@ mod tests {
         if let Some(cancel) = app.batch_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn prior_artifacts_auto_detected_and_inventory_recorded_on_apply() {
+        let _guard = INV_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("pcc_prior_inv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inv_path = dir.join("inventory.json");
+        let prev_env = std::env::var_os("PCC_INVENTORY_PATH");
+        std::env::set_var("PCC_INVENTORY_PATH", &inv_path);
+
+        let mut app = test_app(false);
+        app.show_qa = false;
+        app.qa_queue = QaQueue::default();
+
+        let scan_path = dir.join("corridor_tile.laz");
+        let dxf_path = dir.join("corridor_tile.dxf");
+        let qa_path = dir.join("corridor_tile-qa.json");
+        let grid_path = dir.join("corridor_tile-asprs-grid.bin");
+        std::fs::write(&scan_path, b"laz").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 8.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+        std::fs::write(
+            &qa_path,
+            format!(
+                r#"{{"flagged":[{{"layer":"CURB","kind":"polyline","x":{},"y":{},"z":{},"confidence":0.55,"vertices":2}}]}}"#,
+                o.x + 4.0,
+                o.y,
+                o.z
+            ),
+        )
+        .unwrap();
+
+        let min_x = app.cloud.bounds.min_local[0] as f64;
+        let min_y = app.cloud.bounds.min_local[1] as f64;
+        let min_z = app.cloud.bounds.min_local[2] as f64;
+        let mut grid_bytes = Vec::new();
+        grid_bytes.extend_from_slice(b"PCCASPR1");
+        grid_bytes.extend_from_slice(&1000.0f32.to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.x + min_x - 1.0).to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.y + min_y - 1.0).to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.z + min_z).to_le_bytes());
+        grid_bytes.extend_from_slice(&1u32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0i32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0i32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        grid_bytes.push(11u8);
+        grid_bytes.push(5u8);
+        std::fs::write(&grid_path, &grid_bytes).unwrap();
+
+        // 1. check_prior_artifacts_for_open_cloud detects sibling DXF + QA + ASPRS.
+        for pt in Arc::make_mut(&mut app.cloud.points).iter_mut() {
+            pt.set_classification(0);
+        }
+        app.cloud.has_classifications = false;
+        app.cloud.source_path = Some(scan_path.clone());
+        app.cloud.input_sha256 = Some("feedface1234".into());
+        app.check_prior_artifacts_for_open_cloud();
+        let pending = app
+            .pending_prior_artifacts
+            .as_ref()
+            .expect("should discover sibling DXF + QA + ASPRS");
+        assert_eq!(pending.job_id, "local-reload");
+        assert_eq!(pending.dxf_path.as_deref(), Some(dxf_path.as_path()));
+        assert_eq!(pending.qa_json_path.as_deref(), Some(qa_path.as_path()));
+        assert_eq!(
+            pending.asprs_grid_path.as_deref(),
+            Some(grid_path.as_path())
+        );
+
+        // 2. load_pending_prior_artifacts applies them cleanly without GPU re-run or duplicate inventory write.
+        app.load_pending_prior_artifacts();
+        assert!(app.pending_prior_artifacts.is_none());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
+        assert_eq!(app.qa_queue.flags.len(), 1);
+        assert!(app.cloud.has_classifications);
+        assert!(!inv_path.exists());
+
+        // 3. apply_extraction_artifacts from a real run persists to PCC_INVENTORY_PATH and refreshes inventory_runs.
+        let real_artifacts = ExtractionArtifacts {
+            job_id: "job_real_42".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: scan_path.clone(),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: Some(qa_path.clone()),
+            receipt_path: None,
+            asprs_grid_path: Some(grid_path.clone()),
+            message: "Roadway Extraction AI completed".into(),
+        };
+        app.apply_extraction_artifacts(real_artifacts);
+        assert!(inv_path.is_file());
+        assert_eq!(app.inventory_runs.len(), 1);
+        assert_eq!(app.inventory_runs[0].job_id, "job_real_42");
+        assert_eq!(app.inventory_runs[0].cloud_path, scan_path);
+        assert_eq!(
+            app.inventory_runs[0].input_sha256.as_deref(),
+            Some("feedface1234")
+        );
+
+        match prev_env {
+            Some(v) => std::env::set_var("PCC_INVENTORY_PATH", v),
+            None => std::env::remove_var("PCC_INVENTORY_PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
