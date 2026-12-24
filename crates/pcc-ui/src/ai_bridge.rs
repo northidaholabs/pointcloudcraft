@@ -366,7 +366,23 @@ impl PccApp {
                 Some(rp) => Ok(rp),
                 None => {
                     let fallback = dxf_path.with_extension("receipt.json");
-                    let model_ver = format!("nilabs-{}", artifacts.workflow.job_type());
+                    let server_model = artifacts
+                        .receipt_path
+                        .as_ref()
+                        .and_then(|rp| std::fs::read_to_string(rp).ok())
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .filter(|v| {
+                            v.get("schema").and_then(|s| s.as_str()) == Some("nilabs-receipt/v1")
+                        })
+                        .and_then(|v| {
+                            v.get("model")
+                                .and_then(|m| m.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        });
+                    let model_ver = server_model
+                        .unwrap_or_else(|| format!("nilabs-{}", artifacts.workflow.job_type()));
                     Receipt::build_and_write_with_model(
                         &self.cloud,
                         dxf_path,
@@ -839,6 +855,29 @@ mod tests {
         assert_eq!(parsed.input_sha256.as_deref(), Some("deadbeef"));
         assert!(!parsed.output_sha256.is_empty());
         assert_eq!(parsed.qa_decisions.len(), 1);
+
+        // 2b. Server nilabs-receipt/v1 is handled cleanly and propagates model name without error.
+        let server_receipt = dir.join("receipt.json");
+        std::fs::write(
+            &server_receipt,
+            r#"{"schema":"nilabs-receipt/v1","status":"ok","execution":"local","model":"corridor_v2.pt"}"#,
+        )
+        .unwrap();
+        let v1_artifacts = ExtractionArtifacts {
+            job_id: "job_handoff_v1".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: dir.join("scan.laz"),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: Some(dir.join("qa_flags.json")),
+            receipt_path: Some(server_receipt),
+            message: "Roadway Extraction AI completed".into(),
+        };
+        app.apply_extraction_artifacts(v1_artifacts);
+        let parsed_v1 = Receipt::verify_file(&receipt_path).unwrap();
+        assert_eq!(parsed_v1.model_version, "corridor_v2.pt");
+        assert!(!app.status_msg.contains("receipt warning"));
 
         // 3. Cancel active AI sets narrow_ai_cancel and keeps narrow_ai_rx until worker finishes.
         let cancel = Arc::new(AtomicBool::new(false));

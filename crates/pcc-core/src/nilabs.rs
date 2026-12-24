@@ -515,6 +515,7 @@ pub fn submit_narrow_ai_job(
     let status = sub
         .body
         .get("status")
+        .or_else(|| sub.body.get("state"))
         .and_then(|v| v.as_str())
         .unwrap_or("queued")
         .to_string();
@@ -1143,5 +1144,210 @@ mod tests {
         let pf_unk = preflight_narrow_ai(&unk_crs, NarrowAiWorkflow::Corridor);
         assert!(pf_unk.ok);
         assert!(pf_unk.warnings.iter().any(|w| w.contains("unknown")));
+    }
+
+    #[test]
+    fn mock_http_local_corridor_server_protocol_e2e_zip_deliverable() {
+        fn read_req(
+            stream: &mut std::net::TcpStream,
+        ) -> (String, std::collections::BTreeMap<String, String>, Vec<u8>) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut headers = std::collections::BTreeMap::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    if key == "content-length" {
+                        content_len = val.parse().unwrap_or(0);
+                    }
+                    headers.insert(key, val);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            }
+            (req_line, headers, body)
+        }
+
+        fn send_resp(
+            stream: &mut std::net::TcpStream,
+            status_line: &str,
+            content_type: &str,
+            body: &[u8],
+        ) {
+            let header = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status_line,
+                content_type,
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+
+        let dxf_bytes = b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+        let qa_bytes = br#"{"flagged":[{"layer":"POLE","kind":"point","x":105.0,"y":210.0,"z":55.0,"confidence":0.32}]}"#;
+        let receipt_bytes = br#"{"schema":"nilabs-receipt/v1","status":"ok","execution":"local","job_id":"0123456789abcdef01234567","model":"corridor_v2.pt"}"#;
+        let summary_bytes = b"Corridor extraction summary\n";
+        let zip_payload = crate::nilabs_extract::tests::build_test_zip(&[
+            ("local_scan.dxf", dxf_bytes, 8, false),
+            ("local_scan-qa.json", qa_bytes, 8, false),
+            ("receipt.json", receipt_bytes, 8, false),
+            ("summary.txt", summary_bytes, 8, false),
+        ]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}/api/corridor", port);
+        let base_srv = base.clone();
+        let job_id = "0123456789abcdef01234567";
+
+        let server = std::thread::spawn(move || {
+            let mut uploaded = false;
+            let mut started = false;
+            let mut poll_n = 0usize;
+            let mut downloaded = false;
+
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (req_line, headers, body) = read_req(&mut stream);
+                assert!(
+                    !headers.contains_key("authorization"),
+                    "local engine requests must never include cloud Authorization header"
+                );
+                if req_line.starts_with("GET /api/corridor/health ") {
+                    send_resp(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"ok":true,"mode":"local","receipt_schema":"nilabs-receipt/v1"}"#,
+                    );
+                } else if req_line.starts_with("POST /api/corridor/jobs ") {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let fname = v["filename"].as_str().unwrap();
+                    let j = format!(
+                        r#"{{"job_id":"{jid}","upload_url":"{base}/uploads/{jid}/{fname}","headers":{{"Content-Type":"application/octet-stream"}}}}"#,
+                        jid = job_id,
+                        base = base_srv,
+                        fname = fname
+                    );
+                    send_resp(&mut stream, "201 Created", "application/json", j.as_bytes());
+                } else if req_line.starts_with(&format!("PUT /api/corridor/uploads/{}/", job_id)) {
+                    assert_eq!(body, b"LASF_LOCAL_CORRIDOR_SCAN");
+                    uploaded = true;
+                    let j = format!(r#"{{"ok":true,"size_bytes":{}}}"#, body.len());
+                    send_resp(&mut stream, "200 OK", "application/json", j.as_bytes());
+                } else if req_line
+                    .starts_with(&format!("POST /api/corridor/jobs/{}/start ", job_id))
+                {
+                    assert!(uploaded, "/start must come after PUT upload");
+                    started = true;
+                    let j = format!(r#"{{"job_id":"{}","state":"queued"}}"#, job_id);
+                    send_resp(&mut stream, "200 OK", "application/json", j.as_bytes());
+                } else if req_line.starts_with(&format!("GET /api/corridor/jobs/{} ", job_id)) {
+                    assert!(started, "poll must come after /start");
+                    poll_n += 1;
+                    if poll_n == 1 {
+                        let j = format!(r#"{{"job_id":"{}","state":"running"}}"#, job_id);
+                        send_resp(&mut stream, "200 OK", "application/json", j.as_bytes());
+                    } else {
+                        let j = format!(
+                            r#"{{"job_id":"{jid}","state":"finished","download_url":"{base}/downloads/{jid}/local_scan_deliverable.zip","receipt":{{"schema":"nilabs-receipt/v1","model":"corridor_v2.pt"}}}}"#,
+                            jid = job_id,
+                            base = base_srv
+                        );
+                        send_resp(&mut stream, "200 OK", "application/json", j.as_bytes());
+                    }
+                } else if req_line.starts_with(&format!(
+                    "GET /api/corridor/downloads/{}/local_scan_deliverable.zip ",
+                    job_id
+                )) {
+                    downloaded = true;
+                    send_resp(&mut stream, "200 OK", "application/zip", &zip_payload);
+                } else {
+                    panic!("unexpected request: {}", req_line);
+                }
+            }
+            (uploaded, started, poll_n, downloaded)
+        });
+
+        let tmp_in =
+            std::env::temp_dir().join(format!("pcc_local_proto_in_{}.laz", std::process::id()));
+        let out_dir =
+            std::env::temp_dir().join(format!("pcc_local_proto_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::write(&tmp_in, b"LASF_LOCAL_CORRIDOR_SCAN").unwrap();
+
+        let cfg = NarrowAiConfig {
+            local_url: base,
+            cloud_url: DEFAULT_CLOUD_ENGINE_URL.to_string(),
+            token: Some("nilc_should_not_leak_to_local".to_string()),
+            target: NarrowAiTarget::Local,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut stages = Vec::new();
+        let artifacts = run_narrow_ai_extraction(
+            &cfg,
+            NarrowAiWorkflow::Corridor,
+            &tmp_in,
+            &out_dir,
+            &cancel,
+            Duration::from_millis(10),
+            |p| stages.push(p.stage),
+        )
+        .unwrap();
+
+        let (uploaded, started, poll_n, downloaded) = server.join().unwrap();
+        assert!(uploaded);
+        assert!(started);
+        assert_eq!(poll_n, 2);
+        assert!(downloaded);
+
+        assert_eq!(artifacts.job_id, job_id);
+        assert!(artifacts.is_local);
+        assert!(stages.iter().any(|s| s == "uploading"));
+        assert!(stages.iter().any(|s| s == "running"));
+        assert!(stages.iter().any(|s| s == "finished"));
+
+        assert_eq!(
+            std::fs::read(artifacts.dxf_path.as_ref().unwrap()).unwrap(),
+            dxf_bytes
+        );
+        assert_eq!(
+            std::fs::read(artifacts.qa_json_path.as_ref().unwrap()).unwrap(),
+            qa_bytes
+        );
+        assert_eq!(
+            std::fs::read(artifacts.receipt_path.as_ref().unwrap()).unwrap(),
+            receipt_bytes
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("summary.txt")).unwrap(),
+            summary_bytes
+        );
+
+        let qa = crate::QaQueue::from_corridor_qa_json(
+            artifacts.qa_json_path.as_ref().unwrap(),
+            glam::DVec3::new(100.0, 200.0, 50.0),
+        )
+        .unwrap();
+        assert_eq!(qa.flags.len(), 1);
+        assert_eq!(qa.flags[0].layer, "POLE");
+        assert_eq!(qa.flags[0].pos_local, [5.0, 10.0, 5.0]);
+
+        let _ = std::fs::remove_file(&tmp_in);
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }
