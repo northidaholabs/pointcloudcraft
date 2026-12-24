@@ -1229,4 +1229,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn queued_inventory_run_refused_when_cloud_sha_absent_but_record_sha_present() {
+        let dir =
+            std::env::temp_dir().join(format!("pcc_queued_sha_absent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(dir.join("inventory.json"));
+        let scan_path = dir.join("unhashed_scan.laz");
+        let dxf_path = dir.join("unhashed_scan.dxf");
+        std::fs::write(&scan_path, b"laz").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("CURB", vec![[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]], false)
+            .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        let rec = ProcessedRunRecord {
+            timestamp_unix: 1_700_000_000,
+            workflow: "corridor".into(),
+            workflow_label: "Roadway Extraction AI".into(),
+            is_local: true,
+            job_id: "job_sha_bound".into(),
+            cloud_path: scan_path.clone(),
+            input_sha256: Some("aaaaaaaaaaaaaaaa".into()),
+            dxf_path: Some(dxf_path),
+            qa_json_path: None,
+            asprs_grid_path: None,
+            receipt_path: None,
+            summary: "Prior run".into(),
+        };
+
+        // Queue artifacts as if open_inventory_run triggered an async load, then open the cloud
+        // with input_sha256 = None and drain queued_artifacts_for_cloud.
+        app.queued_artifacts_for_cloud = Some((
+            scan_path.clone(),
+            rec.input_sha256.clone(),
+            rec.to_extraction_artifacts(),
+        ));
+        app.cloud.source_path = Some(scan_path);
+        app.cloud.input_sha256 = None;
+        app.overlay_dxf = None;
+
+        app.check_prior_artifacts_for_open_cloud();
+        assert!(app.overlay_dxf.is_none());
+        assert!(app.queued_artifacts_for_cloud.is_none());
+        assert!(
+            app.status_msg.to_ascii_lowercase().contains("mismatch"),
+            "status_msg should mention mismatch, got: {}",
+            app.status_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

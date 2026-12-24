@@ -202,8 +202,8 @@ impl ProcessedInventory {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let mut inv = match Self::load(path) {
-            Ok(inv) => inv,
-            Err(_) => {
+            Ok(existing) => existing,
+            Err(PccError::Json(_)) => {
                 // Re-verify non-symlink before quarantining so a symlink is never renamed.
                 ensure_not_symlink(path)?;
                 if path.exists() {
@@ -225,6 +225,7 @@ impl ProcessedInventory {
                 }
                 Self::default()
             }
+            Err(other) => return Err(other),
         };
         inv.version = INVENTORY_VERSION;
         inv.runs
@@ -290,21 +291,29 @@ impl ProcessedInventory {
             });
         }
 
-        self.runs
-            .iter()
-            .find(|r| has_dxf(r) && r.cloud_path == cloud_path)
+        // When cloud input_sha256 is absent, only match records that are also unhashed (fail closed).
+        self.runs.iter().find(|r| {
+            has_dxf(r)
+                && r.cloud_path == cloud_path
+                && r.input_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+        })
     }
 }
 
-/// Returns true if both `expected` and `actual` contain non-empty SHA-256 strings that differ
-/// (case-insensitively).
+/// Returns true if `expected` contains a non-empty SHA-256 string and either `actual` is absent
+/// (fail closed) or differs from `expected` (case-insensitively).
 pub fn input_sha256_mismatches(expected: Option<&str>, actual: Option<&str>) -> bool {
     match (
         expected.map(str::trim).filter(|s| !s.is_empty()),
         actual.map(str::trim).filter(|s| !s.is_empty()),
     ) {
         (Some(exp), Some(act)) => !exp.eq_ignore_ascii_case(act),
-        _ => false,
+        (Some(_), None) => true,
+        (None, _) => false,
     }
 }
 
@@ -326,16 +335,26 @@ fn read_receipt_json(path: &Path) -> Option<Value> {
 
 /// Discover prior AI extraction artifacts for an opened cloud, checking the local inventory
 /// first and then sibling files (`<stem>.dxf`, `<stem>-qa.json`, `<stem>-asprs-grid.bin`,
-/// `<stem>.receipt.json` / `receipt.json`). Refuses stale sibling results when a receipt's
-/// `input_sha256` disagrees with the opened cloud's `input_sha256`.
+/// `<stem>.receipt.json`). Refuses stale sibling results when an inventory record or per-tile
+/// receipt's `input_sha256` disagrees with the opened cloud's `input_sha256`.
 pub fn discover_sibling_artifacts(
     cloud_path: &Path,
     input_sha256: Option<&str>,
     inventory: Option<&ProcessedInventory>,
 ) -> Option<ExtractionArtifacts> {
-    if let Some(rec) = inventory.and_then(|inv| inv.find_for_cloud(cloud_path, input_sha256)) {
-        if rec.dxf_path.as_ref().is_some_and(|p| p.is_file()) {
-            return Some(rec.to_extraction_artifacts_for_cloud(cloud_path));
+    if let Some(inv) = inventory {
+        if let Some(rec) = inv.find_for_cloud(cloud_path, input_sha256) {
+            if rec.dxf_path.as_ref().is_some_and(|p| p.is_file()) {
+                return Some(rec.to_extraction_artifacts_for_cloud(cloud_path));
+            }
+        }
+        // Never fall through to unverified sibling lookup when the inventory knows this cloud
+        // path had a different (or SHA-bound vs unhashed) input_sha256.
+        if inv.runs.iter().any(|r| {
+            r.cloud_path == cloud_path
+                && input_sha256_mismatches(r.input_sha256.as_deref(), input_sha256)
+        }) {
+            return None;
         }
     }
 
@@ -353,29 +372,14 @@ pub fn discover_sibling_artifacts(
     let asprs_grid_path = asprs_candidate.is_file().then_some(asprs_candidate);
 
     let stem_receipt = dir.join(format!("{}.receipt.json", stem));
-    let dir_receipt = dir.join("receipt.json");
-    let receipt_path = if stem_receipt.is_file() {
-        Some(stem_receipt)
-    } else if dir_receipt.is_file() {
-        Some(dir_receipt)
-    } else {
-        None
-    };
+    let receipt_path = stem_receipt.is_file().then_some(stem_receipt);
 
     let mut workflow = NarrowAiWorkflow::Corridor;
     if let Some(rp) = &receipt_path {
         if let Some(val) = read_receipt_json(rp) {
-            if let Some(expected) = input_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(found_sha) = val
-                    .get("input_sha256")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if !found_sha.eq_ignore_ascii_case(expected) {
-                        return None;
-                    }
-                }
+            let found_sha = val.get("input_sha256").and_then(|v| v.as_str());
+            if input_sha256_mismatches(found_sha, input_sha256) {
+                return None;
             }
             let model_hint = val
                 .get("model_version")
@@ -642,6 +646,84 @@ mod tests {
             .find_for_cloud(&cloud, Some("abc123def456"))
             .expect("should return older record with valid DXF");
         assert_eq!(found.job_id, dxf_older.job_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_returns_none_when_inventory_sha_conflicts_and_sibling_has_no_receipt_sha() {
+        let dir = temp_test_dir("inv_sha_no_fallthrough");
+        let cloud = dir.join("tile_01.laz");
+        let dxf = dir.join("tile_01.dxf");
+        std::fs::write(&cloud, b"new-laz-bytes").unwrap();
+        std::fs::write(&dxf, b"0\nEOF\n").unwrap();
+
+        let rec = sample_record(cloud.clone(), dxf, "corridor", 100);
+        // rec.input_sha256 is Some("abc123def456"); opened cloud has a different SHA.
+        let inv = ProcessedInventory {
+            version: INVENTORY_VERSION,
+            runs: vec![rec],
+        };
+
+        let found = discover_sibling_artifacts(&cloud, Some("999999999999"), Some(&inv));
+        assert!(
+            found.is_none(),
+            "must not fall through to unverified sibling DXF when inventory SHA conflicts"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_and_save_does_not_quarantine_on_io_error() {
+        let dir = temp_test_dir("no_quarantine_io");
+        // Passing a directory path causes File::open/read_to_end in load() to return PccError::Io.
+        let inv_dir_as_file = dir.join("inventory_dir");
+        std::fs::create_dir_all(&inv_dir_as_file).unwrap();
+
+        let rec = sample_record(dir.join("c.laz"), dir.join("c.dxf"), "corridor", 1);
+        let err = ProcessedInventory::record_and_save(&inv_dir_as_file, rec).unwrap_err();
+        assert!(
+            matches!(err, PccError::Io(_)),
+            "expected Io error, got: {err}"
+        );
+
+        assert!(
+            inv_dir_as_file.is_dir(),
+            "directory should remain untouched"
+        );
+        let has_corrupt = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(
+            !has_corrupt,
+            "must not create .corrupt.* backup on non-JSON errors"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_receipt_from_other_tile_does_not_refuse_or_retype_siblings() {
+        let dir = temp_test_dir("dir_receipt_isolation");
+        let tile_a = dir.join("tile_a.laz");
+        let tile_a_dxf = dir.join("tile_a.dxf");
+        let shared_dir_receipt = dir.join("receipt.json");
+        std::fs::write(&tile_a, b"laz-a").unwrap();
+        std::fs::write(&tile_a_dxf, b"0\nEOF\n").unwrap();
+        // Unrelated directory-level receipt from tile B with a different SHA and canopy model.
+        std::fs::write(
+            &shared_dir_receipt,
+            r#"{"input_sha256":"bbbbbbbbbbbb","model":"nilabs-canopy"}"#,
+        )
+        .unwrap();
+
+        let hit = discover_sibling_artifacts(&tile_a, Some("aaaaaaaaaaaa"), None)
+            .expect("tile_a should not be refused by shared directory receipt.json");
+        assert_eq!(hit.workflow, NarrowAiWorkflow::Corridor);
+        assert_eq!(hit.dxf_path.as_deref(), Some(tile_a_dxf.as_path()));
+        assert!(hit.receipt_path.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
