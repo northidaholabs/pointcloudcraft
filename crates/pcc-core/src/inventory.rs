@@ -197,7 +197,35 @@ impl ProcessedInventory {
 
     pub fn record_and_save(path: &Path, rec: ProcessedRunRecord) -> Result<()> {
         ensure_not_symlink(path)?;
-        let mut inv = Self::load(path)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut inv = match Self::load(path) {
+            Ok(inv) => inv,
+            Err(_) => {
+                // Re-verify non-symlink before quarantining so a symlink is never renamed.
+                ensure_not_symlink(path)?;
+                if path.exists() {
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("inventory.json");
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut corrupt_path =
+                        path.with_file_name(format!("{}.corrupt.{}", file_name, ts));
+                    if corrupt_path.exists() {
+                        corrupt_path =
+                            path.with_file_name(format!("{}.corrupt.{}", file_name, nanos));
+                    }
+                    let _ = std::fs::rename(path, &corrupt_path);
+                }
+                Self::default()
+            }
+        };
         inv.version = INVENTORY_VERSION;
         inv.runs
             .retain(|r| !(r.cloud_path == rec.cloud_path && r.workflow == rec.workflow));
@@ -211,10 +239,6 @@ impl ProcessedInventory {
         std::fs::create_dir_all(parent)?;
 
         let payload = serde_json::to_vec_pretty(&inv)?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
         let tmp_name = format!(".inventory.{}.{}.tmp", std::process::id(), nanos);
         let tmp_path = parent.join(tmp_name);
 
@@ -242,11 +266,12 @@ impl ProcessedInventory {
         cloud_path: &Path,
         input_sha256: Option<&str>,
     ) -> Option<&ProcessedRunRecord> {
+        let has_dxf = |r: &&ProcessedRunRecord| r.dxf_path.as_ref().is_some_and(|p| p.is_file());
         let expected_sha = input_sha256.map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(sha) = expected_sha {
             if let Some(rec) = self.runs.iter().find(|r| {
-                r.has_existing_artifact()
+                has_dxf(r)
                     && r.input_sha256
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case(sha))
@@ -255,7 +280,7 @@ impl ProcessedInventory {
             }
             // Fallback to cloud_path match only if the record has no conflicting input_sha256.
             return self.runs.iter().find(|r| {
-                r.has_existing_artifact()
+                has_dxf(r)
                     && r.cloud_path == cloud_path
                     && r.input_sha256
                         .as_deref()
@@ -267,7 +292,19 @@ impl ProcessedInventory {
 
         self.runs
             .iter()
-            .find(|r| r.has_existing_artifact() && r.cloud_path == cloud_path)
+            .find(|r| has_dxf(r) && r.cloud_path == cloud_path)
+    }
+}
+
+/// Returns true if both `expected` and `actual` contain non-empty SHA-256 strings that differ
+/// (case-insensitively).
+pub fn input_sha256_mismatches(expected: Option<&str>, actual: Option<&str>) -> bool {
+    match (
+        expected.map(str::trim).filter(|s| !s.is_empty()),
+        actual.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(exp), Some(act)) => !exp.eq_ignore_ascii_case(act),
+        _ => false,
     }
 }
 
@@ -533,6 +570,78 @@ mod tests {
         let rec = sample_record(dir.join("c.laz"), dir.join("c.dxf"), "corridor", 1);
         let save_err = ProcessedInventory::record_and_save(&link, rec).unwrap_err();
         assert!(save_err.to_string().contains("symlink"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_and_save_recovers_from_corrupt_inventory() {
+        let dir = temp_test_dir("corrupt");
+        let inv_path = dir.join("inventory.json");
+        std::fs::write(&inv_path, "{garbage").unwrap();
+
+        let cloud = dir.join("scan.laz");
+        let dxf = dir.join("scan.dxf");
+        std::fs::write(&dxf, "0\nEOF\n").unwrap();
+        let rec = sample_record(cloud, dxf, "corridor", 1_700_000_555);
+
+        ProcessedInventory::record_and_save(&inv_path, rec.clone()).unwrap();
+
+        let loaded = ProcessedInventory::load(&inv_path).unwrap();
+        assert_eq!(loaded.runs.len(), 1);
+        assert_eq!(loaded.runs[0], rec);
+
+        let has_corrupt_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("inventory.json.corrupt.")
+            });
+        assert!(
+            has_corrupt_backup,
+            "corrupt inventory should be quarantined to inventory.json.corrupt.*"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_for_cloud_skips_newer_qa_only_record_for_older_valid_dxf() {
+        let dir = temp_test_dir("qa_only_shadow");
+        let cloud = dir.join("corridor.laz");
+        let dxf = dir.join("corridor.dxf");
+        let qa = dir.join("corridor-qa.json");
+        std::fs::write(&cloud, b"laz").unwrap();
+        std::fs::write(&dxf, b"0\nEOF\n").unwrap();
+        std::fs::write(&qa, b"{}").unwrap();
+
+        let qa_only_newer = ProcessedRunRecord {
+            timestamp_unix: 200,
+            workflow: "canopy".to_string(),
+            workflow_label: "Canopy & Tree AI".to_string(),
+            is_local: true,
+            job_id: "job_qa_only".to_string(),
+            cloud_path: cloud.clone(),
+            input_sha256: Some("abc123def456".to_string()),
+            dxf_path: None,
+            qa_json_path: Some(qa),
+            asprs_grid_path: None,
+            receipt_path: None,
+            summary: "QA only".to_string(),
+        };
+        let dxf_older = sample_record(cloud.clone(), dxf, "corridor", 100);
+
+        let inv = ProcessedInventory {
+            version: INVENTORY_VERSION,
+            runs: vec![qa_only_newer, dxf_older.clone()],
+        };
+
+        let found = inv
+            .find_for_cloud(&cloud, Some("abc123def456"))
+            .expect("should return older record with valid DXF");
+        assert_eq!(found.job_id, dxf_older.job_id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

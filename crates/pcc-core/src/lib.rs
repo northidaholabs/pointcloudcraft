@@ -40,7 +40,8 @@ pub use edit::{
     reassign_polyline_layer, split_polyline_at_vertex,
 };
 pub use inventory::{
-    default_inventory_path, discover_sibling_artifacts, ProcessedInventory, ProcessedRunRecord,
+    default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,
+    ProcessedInventory, ProcessedRunRecord,
 };
 pub use measure::{
     measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,

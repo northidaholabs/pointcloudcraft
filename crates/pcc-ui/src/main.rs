@@ -1,5 +1,6 @@
 mod ai_bridge;
 mod control_server;
+mod inventory_bridge;
 mod loaders;
 mod palette;
 mod panels;
@@ -86,7 +87,8 @@ struct PccApp {
     show_narrow_ai: bool,
     extract_tab: ExtractTab,
     pending_prior_artifacts: Option<ExtractionArtifacts>,
-    queued_artifacts_for_cloud: Option<(PathBuf, ExtractionArtifacts)>,
+    queued_artifacts_for_cloud: Option<(PathBuf, Option<String>, ExtractionArtifacts)>,
+    pub(crate) inventory_path: Option<PathBuf>,
     inventory_runs: Vec<ProcessedRunRecord>,
     narrow_ai_config: NarrowAiConfig,
     narrow_ai_local_ready: bool,
@@ -274,6 +276,7 @@ impl PccApp {
             extract_tab: ExtractTab::Single,
             pending_prior_artifacts: None,
             queued_artifacts_for_cloud: None,
+            inventory_path: pcc_core::default_inventory_path().ok(),
             inventory_runs: Vec::new(),
             narrow_ai_config: NarrowAiConfig::from_env(),
             narrow_ai_local_ready: false,
@@ -571,6 +574,13 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn test_app(startup_pending: bool) -> PccApp {
+    static TEST_INV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let inv_seq = TEST_INV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let test_inventory_path = std::env::temp_dir().join(format!(
+        "pcc_test_inv_{}_{}.json",
+        std::process::id(),
+        inv_seq
+    ));
     let cloud = PointCloud::demo_corridor();
     let class_counts = compute_class_counts(&cloud.points);
     PccApp {
@@ -627,6 +637,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         extract_tab: ExtractTab::Single,
         pending_prior_artifacts: None,
         queued_artifacts_for_cloud: None,
+        inventory_path: Some(test_inventory_path),
         inventory_runs: Vec::new(),
         narrow_ai_config: NarrowAiConfig::from_env(),
         narrow_ai_local_ready: false,
