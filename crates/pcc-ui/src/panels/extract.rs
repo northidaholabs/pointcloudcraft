@@ -22,9 +22,12 @@ impl PccApp {
             .order(theme::DIALOG_ORDER)
             .collapsible(false)
             .resizable(false)
-            .frame(theme::glass_frame())
-            .anchor(egui::Align2::RIGHT_TOP, [-14.0, 72.0])
+            .frame(theme::modal_frame())
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.show_narrow_ai = false;
+                }
                 ui.set_min_width(if self.narrow_ai_local_ready {
                     400.0
                 } else {

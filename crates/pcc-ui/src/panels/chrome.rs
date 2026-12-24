@@ -578,23 +578,28 @@ impl PccApp {
                 .order(theme::DIALOG_ORDER)
                 .collapsible(false)
                 .resizable(false)
-                .frame(theme::glass_frame())
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 68.0])
+                .frame(theme::modal_frame())
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 88.0])
                 .show(ctx, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.palette_query)
-                            .desired_width(400.0)
+                            .desired_width(420.0)
                             .hint_text("Type a command (e.g. slice, export dxf) or ask Copilot…"),
                     );
                     resp.request_focus();
                     ui.add_space(4.0);
                     let matches = filtered_palette_commands(&self.palette_query);
                     let mut chosen: Option<String> = None;
-                    for cmd in &matches {
-                        if ui.selectable_label(false, *cmd).clicked() {
-                            chosen = Some((*cmd).to_string());
-                        }
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("pcc_palette_scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for cmd in &matches {
+                                if ui.selectable_label(false, *cmd).clicked() {
+                                    chosen = Some((*cmd).to_string());
+                                }
+                            }
+                        });
                     let trimmed = self.palette_query.trim().to_string();
                     if !trimmed.is_empty()
                         && matches.is_empty()
