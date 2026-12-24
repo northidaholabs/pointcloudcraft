@@ -11,6 +11,7 @@ impl PccApp {
         &mut self,
         artifacts: &ExtractionArtifacts,
         final_receipt_path: Option<PathBuf>,
+        input_sha256: Option<String>,
         summary: String,
     ) {
         let ts = SystemTime::now()
@@ -24,7 +25,7 @@ impl PccApp {
             is_local: artifacts.is_local,
             job_id: artifacts.job_id.clone(),
             cloud_path: artifacts.source_path.clone(),
-            input_sha256: self.cloud.input_sha256.clone(),
+            input_sha256,
             dxf_path: artifacts.dxf_path.clone(),
             qa_json_path: artifacts.qa_json_path.clone(),
             asprs_grid_path: artifacts.asprs_grid_path.clone(),

@@ -221,7 +221,7 @@ impl ProcessedInventory {
                         corrupt_path =
                             path.with_file_name(format!("{}.corrupt.{}", file_name, nanos));
                     }
-                    let _ = std::fs::rename(path, &corrupt_path);
+                    std::fs::rename(path, &corrupt_path)?;
                 }
                 Self::default()
             }
@@ -271,23 +271,12 @@ impl ProcessedInventory {
         let expected_sha = input_sha256.map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(sha) = expected_sha {
-            if let Some(rec) = self.runs.iter().find(|r| {
+            // Require exact (case-insensitive) SHA-256 match; never fall back to unhashed records.
+            return self.runs.iter().find(|r| {
                 has_dxf(r)
                     && r.input_sha256
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case(sha))
-            }) {
-                return Some(rec);
-            }
-            // Fallback to cloud_path match only if the record has no conflicting input_sha256.
-            return self.runs.iter().find(|r| {
-                has_dxf(r)
-                    && r.cloud_path == cloud_path
-                    && r.input_sha256
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_none()
             });
         }
 
@@ -724,6 +713,30 @@ mod tests {
         assert_eq!(hit.workflow, NarrowAiWorkflow::Corridor);
         assert_eq!(hit.dxf_path.as_deref(), Some(tile_a_dxf.as_path()));
         assert!(hit.receipt_path.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_for_cloud_rejects_unhashed_record_when_cloud_hashed() {
+        let dir = temp_test_dir("unhashed_vs_hashed");
+        let cloud = dir.join("corridor.laz");
+        let dxf = dir.join("corridor.dxf");
+        std::fs::write(&cloud, b"laz").unwrap();
+        std::fs::write(&dxf, b"0\nEOF\n").unwrap();
+
+        let mut unhashed = sample_record(cloud.clone(), dxf, "corridor", 100);
+        unhashed.input_sha256 = None;
+
+        let inv = ProcessedInventory {
+            version: INVENTORY_VERSION,
+            runs: vec![unhashed],
+        };
+
+        assert!(
+            inv.find_for_cloud(&cloud, Some("deadbeef0123")).is_none(),
+            "must reject unhashed inventory record when opened cloud has input_sha256"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

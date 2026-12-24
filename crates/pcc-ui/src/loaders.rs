@@ -105,6 +105,7 @@ impl PccApp {
                 }
             }
             Err(err) => {
+                self.queued_artifacts_for_cloud = None;
                 // Only restore demo GPU upload & QA flags when the initial CLI startup load fails.
                 // A failed drag/drop or File->Open later must NEVER wipe existing QA progress.
                 if was_startup && self.cloud.is_demo {
@@ -263,6 +264,7 @@ impl PccApp {
                     return;
                 }
                 LoadStreamEvent::Error(err) => {
+                    self.queued_artifacts_for_cloud = None;
                     if let Some(load) = self.loading.take() {
                         self.apply_load_result(Err(err), load.started.elapsed().as_millis());
                     }
@@ -272,6 +274,7 @@ impl PccApp {
         }
 
         if disconnected {
+            self.queued_artifacts_for_cloud = None;
             if let Some(load) = self.loading.take() {
                 self.apply_load_result(
                     Err(pcc_core::PccError::InvalidData(
@@ -607,5 +610,34 @@ mod tests {
         raw_cloud.has_classifications = false;
         app.apply_load_result(Ok(raw_cloud), 5);
         assert_eq!(app.color_mode, ColorMode::Elevation);
+    }
+
+    #[test]
+    fn queued_inventory_run_cleared_when_cloud_load_fails() {
+        let mut app = test_app(false);
+        let path = PathBuf::from("/tmp/pcc_missing_queued_cloud.laz");
+        app.queued_artifacts_for_cloud = Some((
+            path.clone(),
+            Some("deadbeef".into()),
+            pcc_core::ExtractionArtifacts {
+                job_id: "local-reload".into(),
+                workflow: pcc_core::NarrowAiWorkflow::Corridor,
+                is_local: true,
+                endpoint: String::new(),
+                source_path: path,
+                dxf_path: None,
+                qa_json_path: None,
+                receipt_path: None,
+                asprs_grid_path: None,
+                message: "Prior".into(),
+            },
+        ));
+
+        app.apply_load_result(
+            Err(pcc_core::PccError::InvalidData("missing file".into())),
+            2,
+        );
+        assert!(app.queued_artifacts_for_cloud.is_none());
+        assert!(app.status_msg.contains("Load error"));
     }
 }
