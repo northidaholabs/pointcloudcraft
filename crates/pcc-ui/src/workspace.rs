@@ -1,8 +1,9 @@
 use crate::viewport::build_scene_lines;
 use crate::PccApp;
 use pcc_core::{
-    feature_id_for_point, feature_id_for_polyline, DxfDocument, DxfPoint3d, DxfPolyline3d,
-    FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, QaFlag, QaQueue, QaStatus,
+    feature_id_for_point, feature_id_for_polyline, find_nearest_same_layer_polyline, DxfDocument,
+    DxfPoint3d, DxfPolyline3d, FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, QaFlag,
+    QaQueue, QaStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,20 @@ pub(crate) enum ReviewTab {
     AllFeatures,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolylineEditTarget {
+    Overlay,
+    Drafted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureRef {
+    OverlayPoint(usize),
+    AddedPoint(usize),
+    OverlayPolyline(usize),
+    DraftedPolyline(usize),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ReviewFeatureItem {
     pub(crate) id: String,
@@ -23,14 +38,18 @@ pub(crate) struct ReviewFeatureItem {
     pub(crate) status: FeatureReviewStatus,
     pub(crate) center_local: [f32; 3],
     pub(crate) focus_dist: f32,
+    pub(crate) source: FeatureRef,
+    pub(crate) vertex_count: usize,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct UndoSnapshot {
+    pub(crate) overlay_polylines: Option<Vec<DxfPolyline3d>>,
     pub(crate) drafted_polylines: Vec<DxfPolyline3d>,
     pub(crate) added_points: Vec<DxfPoint3d>,
     pub(crate) qa_flags: Vec<QaFlag>,
     pub(crate) feature_reviews: BTreeMap<String, FeatureReviewStatus>,
+    pub(crate) active_feature_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +129,7 @@ impl PccApp {
         // Point assets first (POLE, SIGN) so punchcarding through point assets is instant.
         if let Some(ov) = &self.overlay_dxf {
             let mut per_layer_idx: BTreeMap<&str, usize> = BTreeMap::new();
-            for pt in &ov.points {
+            for (idx, pt) in ov.points.iter().enumerate() {
                 let n = per_layer_idx.entry(pt.layer.as_str()).or_insert(0);
                 *n += 1;
                 let id = feature_id_for_point(&pt.layer, pt.pos);
@@ -127,6 +146,8 @@ impl PccApp {
                     status,
                     center_local: to_local(pt.pos),
                     focus_dist: 12.0,
+                    source: FeatureRef::OverlayPoint(idx),
+                    vertex_count: 1,
                 });
             }
         }
@@ -145,11 +166,13 @@ impl PccApp {
                 status,
                 center_local: to_local(pt.pos),
                 focus_dist: 12.0,
+                source: FeatureRef::AddedPoint(i),
+                vertex_count: 1,
             });
         }
         if let Some(ov) = &self.overlay_dxf {
             let mut per_layer_idx: BTreeMap<&str, usize> = BTreeMap::new();
-            for pl in &ov.polylines {
+            for (idx, pl) in ov.polylines.iter().enumerate() {
                 if pl.vertices.is_empty() {
                     continue;
                 }
@@ -174,6 +197,8 @@ impl PccApp {
                     status,
                     center_local: to_local(mid),
                     focus_dist: span,
+                    source: FeatureRef::OverlayPolyline(idx),
+                    vertex_count: pl.vertices.len(),
                 });
             }
         }
@@ -196,6 +221,8 @@ impl PccApp {
                 status,
                 center_local: to_local(mid),
                 focus_dist: 16.0,
+                source: FeatureRef::DraftedPolyline(i),
+                vertex_count: pl.vertices.len(),
             });
         }
         out
@@ -378,15 +405,149 @@ impl PccApp {
 
     pub(crate) fn push_undo_snapshot(&mut self) {
         self.undo_stack.push(UndoSnapshot {
+            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            active_feature_id: self.active_feature_id.clone(),
         });
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+    }
+
+    pub(crate) fn reconcile_polyline_edit_metadata(
+        &mut self,
+        old_ids: &[String],
+        new_ids: &[String],
+    ) {
+        let mut preserved_status: Option<FeatureReviewStatus> = None;
+        let mut active_matched = false;
+        for old_id in old_ids {
+            if self.active_feature_id.as_deref() == Some(old_id.as_str()) {
+                active_matched = true;
+            }
+            if let Some(st) = self.feature_reviews.remove(old_id) {
+                preserved_status = match (preserved_status, st) {
+                    (Some(FeatureReviewStatus::Rejected), _)
+                    | (_, FeatureReviewStatus::Rejected) => Some(FeatureReviewStatus::Rejected),
+                    (Some(FeatureReviewStatus::Verified), _)
+                    | (_, FeatureReviewStatus::Verified) => Some(FeatureReviewStatus::Verified),
+                    _ => Some(st),
+                };
+            }
+        }
+        if let Some(st) = preserved_status {
+            for new_id in new_ids {
+                self.feature_reviews.insert(new_id.clone(), st);
+            }
+        }
+        if active_matched {
+            self.active_feature_id = new_ids.first().cloned();
+        }
+    }
+
+    fn restore_overlay_polylines(&mut self, overlay_polylines: Option<Vec<DxfPolyline3d>>) {
+        match overlay_polylines {
+            Some(pls) => {
+                if let Some(ov) = &mut self.overlay_dxf {
+                    ov.polylines = pls;
+                } else {
+                    self.overlay_dxf = Some(DxfDocument {
+                        polylines: pls,
+                        points: Vec::new(),
+                    });
+                }
+            }
+            None => {
+                if let Some(ov) = &mut self.overlay_dxf {
+                    ov.polylines.clear();
+                    if ov.points.is_empty() {
+                        self.overlay_dxf = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_polyline_edit<T>(
+        &mut self,
+        target: PolylineEditTarget,
+        op: impl FnOnce(&mut DxfDocument) -> pcc_core::Result<T>,
+    ) -> std::result::Result<T, String> {
+        let polylines = match target {
+            PolylineEditTarget::Overlay => self
+                .overlay_dxf
+                .as_ref()
+                .map(|d| d.polylines.clone())
+                .unwrap_or_default(),
+            PolylineEditTarget::Drafted => self.drafted_polylines.clone(),
+        };
+        let mut temp_doc = DxfDocument {
+            polylines,
+            points: Vec::new(),
+        };
+        let out = op(&mut temp_doc).map_err(|e| e.to_string())?;
+        self.push_undo_snapshot();
+        match target {
+            PolylineEditTarget::Overlay => {
+                if let Some(ov) = &mut self.overlay_dxf {
+                    ov.polylines = temp_doc.polylines;
+                } else {
+                    self.overlay_dxf = Some(temp_doc);
+                }
+            }
+            PolylineEditTarget::Drafted => {
+                self.drafted_polylines = temp_doc.polylines;
+            }
+        }
+        self.refresh_lines();
+        Ok(out)
+    }
+
+    pub(crate) fn polyline_count_for(&self, target: PolylineEditTarget) -> usize {
+        match target {
+            PolylineEditTarget::Overlay => self
+                .overlay_dxf
+                .as_ref()
+                .map(|d| d.polylines.len())
+                .unwrap_or(0),
+            PolylineEditTarget::Drafted => self.drafted_polylines.len(),
+        }
+    }
+
+    pub(crate) fn polyline_id_at(
+        &self,
+        target: PolylineEditTarget,
+        poly_idx: usize,
+    ) -> Option<String> {
+        let pl = match target {
+            PolylineEditTarget::Overlay => self.overlay_dxf.as_ref()?.polylines.get(poly_idx)?,
+            PolylineEditTarget::Drafted => self.drafted_polylines.get(poly_idx)?,
+        };
+        Some(feature_id_for_polyline(&pl.layer, &pl.vertices))
+    }
+
+    pub(crate) fn find_nearest_join_partner(
+        &self,
+        target: PolylineEditTarget,
+        poly_idx: usize,
+    ) -> Option<usize> {
+        match target {
+            PolylineEditTarget::Overlay => {
+                let ov = self.overlay_dxf.as_ref()?;
+                find_nearest_same_layer_polyline(ov, poly_idx)
+            }
+            PolylineEditTarget::Drafted => {
+                let temp = DxfDocument {
+                    polylines: self.drafted_polylines.clone(),
+                    points: Vec::new(),
+                };
+                find_nearest_same_layer_polyline(&temp, poly_idx)
+            }
+        }
     }
 
     pub(crate) fn set_active_qa_status_with_undo(&mut self, status: QaStatus) -> bool {
@@ -422,15 +583,19 @@ impl PccApp {
             return false;
         };
         self.redo_stack.push(UndoSnapshot {
+            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            active_feature_id: self.active_feature_id.clone(),
         });
+        self.restore_overlay_polylines(prev.overlay_polylines);
         self.drafted_polylines = prev.drafted_polylines;
         self.added_points = prev.added_points;
         self.qa_queue.flags = prev.qa_flags;
         self.feature_reviews = prev.feature_reviews;
+        self.active_feature_id = prev.active_feature_id;
         self.refresh_lines();
         self.status_msg = "Undo applied".into();
         true
@@ -441,15 +606,19 @@ impl PccApp {
             return false;
         };
         self.undo_stack.push(UndoSnapshot {
+            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            active_feature_id: self.active_feature_id.clone(),
         });
+        self.restore_overlay_polylines(next.overlay_polylines);
         self.drafted_polylines = next.drafted_polylines;
         self.added_points = next.added_points;
         self.qa_queue.flags = next.qa_flags;
         self.feature_reviews = next.feature_reviews;
+        self.active_feature_id = next.active_feature_id;
         self.refresh_lines();
         self.status_msg = "Redo applied".into();
         true

@@ -1,10 +1,12 @@
 use crate::ai_bridge::ExternalAgentActivity;
 use crate::control_server::RPC_SCREENSHOT_TIMEOUT;
+use crate::workspace::PolylineEditTarget;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    audit_scan, preflight_narrow_ai, validate_screenshot_path, BatchItemState, DxfDocument,
-    NarrowAiTarget, NarrowAiWorkflow, QaQueue,
+    audit_scan, delete_polyline_vertex, join_polylines, move_polyline_vertex, preflight_narrow_ai,
+    reassign_polyline_layer, split_polyline_at_vertex, validate_screenshot_path, BatchItemState,
+    DxfDocument, NarrowAiTarget, NarrowAiWorkflow, QaQueue,
 };
 use pcc_render::ColorMode;
 use serde_json::{json, Value};
@@ -225,6 +227,9 @@ impl PccApp {
                             point_count = doc.points.len();
                             self.overlay_dxf = Some(doc);
                             self.overlay_hidden_layers.clear();
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                            self.active_feature_id = None;
                         }
                         Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
                     }
@@ -343,7 +348,285 @@ impl PccApp {
                 }
             }
             "pcc.review" => self.handle_rpc_review(id, params),
+            "pcc.edit" => self.handle_rpc_edit(id, params),
             _ => err(-32601, "Method not found"),
+        }
+    }
+
+    pub(crate) fn handle_rpc_edit(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+
+        let target = match params.get("target") {
+            None | Some(Value::Null) => {
+                if self
+                    .overlay_dxf
+                    .as_ref()
+                    .is_some_and(|d| !d.polylines.is_empty())
+                {
+                    PolylineEditTarget::Overlay
+                } else {
+                    PolylineEditTarget::Drafted
+                }
+            }
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "overlay" => PolylineEditTarget::Overlay,
+                "drafted" => PolylineEditTarget::Drafted,
+                _ => return err(-32602, "Invalid target (expected 'overlay' or 'drafted')"),
+            },
+            Some(_) => return err(-32602, "Invalid target: expected string"),
+        };
+        let target_str = match target {
+            PolylineEditTarget::Overlay => "overlay",
+            PolylineEditTarget::Drafted => "drafted",
+        };
+
+        let Some(action_raw) = params.get("action").and_then(|v| v.as_str()) else {
+            return err(
+                -32602,
+                "Invalid params: expected string 'action' (move_vertex|delete_vertex|split|join|reassign_layer)",
+            );
+        };
+        let action = action_raw.trim().to_ascii_lowercase();
+
+        let parse_usize = |key: &str| -> std::result::Result<usize, String> {
+            let val = params.get(key).and_then(|v| v.as_u64()).ok_or_else(|| {
+                format!("Invalid params: expected non-negative integer '{}'", key)
+            })?;
+            usize::try_from(val)
+                .map_err(|_| format!("Invalid params: '{}' exceeds usize range", key))
+        };
+
+        match action.as_str() {
+            "move_vertex" => {
+                let poly_idx = match parse_usize("poly_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let vertex_idx = match parse_usize("vertex_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let Some(pos_arr) = params.get("pos").and_then(|v| v.as_array()) else {
+                    return err(-32602, "Invalid params: expected [x, y, z] array 'pos'");
+                };
+                if pos_arr.len() != 3 {
+                    return err(-32602, "Invalid params: 'pos' must have 3 coordinates");
+                }
+                let (Some(x), Some(y), Some(z)) = (
+                    pos_arr[0].as_f64(),
+                    pos_arr[1].as_f64(),
+                    pos_arr[2].as_f64(),
+                ) else {
+                    return err(-32602, "Invalid params: 'pos' coordinates must be numbers");
+                };
+                let old_id = self.polyline_id_at(target, poly_idx);
+                match self.apply_polyline_edit(target, |doc| {
+                    move_polyline_vertex(doc, poly_idx, vertex_idx, [x, y, z])
+                }) {
+                    Ok(()) => {
+                        let new_id = self.polyline_id_at(target, poly_idx);
+                        if let (Some(old), Some(new)) = (old_id, new_id.clone()) {
+                            self.reconcile_polyline_edit_metadata(&[old], &[new]);
+                            self.refresh_lines();
+                        }
+                        self.status_msg =
+                            format!("Moved vertex {} on polyline {}", vertex_idx, poly_idx);
+                        self.agent_toast = Some(("Edited polyline vertex".into(), Instant::now()));
+                        ok(json!({
+                            "edited": true,
+                            "action": "move_vertex",
+                            "target": target_str,
+                            "poly_idx": poly_idx,
+                            "vertex_idx": vertex_idx,
+                            "pos": [x, y, z],
+                            "feature_id": new_id,
+                            "polyline_count": self.polyline_count_for(target),
+                            "undo_depth": self.undo_stack.len(),
+                        }))
+                    }
+                    Err(e) => err(-32602, &e),
+                }
+            }
+            "delete_vertex" => {
+                let poly_idx = match parse_usize("poly_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let vertex_idx = match parse_usize("vertex_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let old_id = self.polyline_id_at(target, poly_idx);
+                match self.apply_polyline_edit(target, |doc| {
+                    delete_polyline_vertex(doc, poly_idx, vertex_idx)
+                }) {
+                    Ok(removed_polyline) => {
+                        let new_id = if removed_polyline {
+                            None
+                        } else {
+                            self.polyline_id_at(target, poly_idx)
+                        };
+                        if let Some(old) = old_id {
+                            let new_slice: Vec<String> = new_id.iter().cloned().collect();
+                            self.reconcile_polyline_edit_metadata(&[old], &new_slice);
+                            self.refresh_lines();
+                        }
+                        self.status_msg = if removed_polyline {
+                            format!("Removed degenerate polyline {}", poly_idx)
+                        } else {
+                            format!("Deleted vertex {} on polyline {}", vertex_idx, poly_idx)
+                        };
+                        self.agent_toast = Some(("Deleted polyline vertex".into(), Instant::now()));
+                        ok(json!({
+                            "edited": true,
+                            "action": "delete_vertex",
+                            "target": target_str,
+                            "poly_idx": poly_idx,
+                            "vertex_idx": vertex_idx,
+                            "removed_polyline": removed_polyline,
+                            "feature_id": new_id,
+                            "polyline_count": self.polyline_count_for(target),
+                            "undo_depth": self.undo_stack.len(),
+                        }))
+                    }
+                    Err(e) => err(-32602, &e),
+                }
+            }
+            "split" => {
+                let poly_idx = match parse_usize("poly_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let vertex_idx = match parse_usize("vertex_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let old_id = self.polyline_id_at(target, poly_idx);
+                match self.apply_polyline_edit(target, |doc| {
+                    split_polyline_at_vertex(doc, poly_idx, vertex_idx)
+                }) {
+                    Ok((first_idx, second_idx)) => {
+                        let id_a = self.polyline_id_at(target, first_idx);
+                        let id_b = self.polyline_id_at(target, second_idx);
+                        if let Some(old) = old_id {
+                            let new_ids: Vec<String> =
+                                [id_a.clone(), id_b.clone()].into_iter().flatten().collect();
+                            self.reconcile_polyline_edit_metadata(&[old], &new_ids);
+                            self.refresh_lines();
+                        }
+                        self.status_msg =
+                            format!("Split polyline {} at vertex {}", poly_idx, vertex_idx);
+                        self.agent_toast = Some(("Split polyline".into(), Instant::now()));
+                        ok(json!({
+                            "edited": true,
+                            "action": "split",
+                            "target": target_str,
+                            "first_idx": first_idx,
+                            "second_idx": second_idx,
+                            "feature_ids": [id_a, id_b],
+                            "polyline_count": self.polyline_count_for(target),
+                            "undo_depth": self.undo_stack.len(),
+                        }))
+                    }
+                    Err(e) => err(-32602, &e),
+                }
+            }
+            "join" => {
+                let poly_a = match parse_usize("poly_a") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let poly_b = match parse_usize("poly_b") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let old_ids: Vec<String> = [
+                    self.polyline_id_at(target, poly_a),
+                    self.polyline_id_at(target, poly_b),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                match self.apply_polyline_edit(target, |doc| join_polylines(doc, poly_a, poly_b)) {
+                    Ok(merged_idx) => {
+                        let new_id = self.polyline_id_at(target, merged_idx);
+                        if !old_ids.is_empty() {
+                            let new_slice: Vec<String> = new_id.iter().cloned().collect();
+                            self.reconcile_polyline_edit_metadata(&old_ids, &new_slice);
+                            self.refresh_lines();
+                        }
+                        self.status_msg = format!("Joined polylines {} + {}", poly_a, poly_b);
+                        self.agent_toast = Some(("Joined polylines".into(), Instant::now()));
+                        ok(json!({
+                            "edited": true,
+                            "action": "join",
+                            "target": target_str,
+                            "merged_idx": merged_idx,
+                            "feature_id": new_id,
+                            "polyline_count": self.polyline_count_for(target),
+                            "undo_depth": self.undo_stack.len(),
+                        }))
+                    }
+                    Err(e) => err(-32602, &e),
+                }
+            }
+            "reassign_layer" => {
+                let poly_idx = match parse_usize("poly_idx") {
+                    Ok(v) => v,
+                    Err(m) => return err(-32602, &m),
+                };
+                let Some(new_layer) = params
+                    .get("layer")
+                    .or_else(|| params.get("new_layer"))
+                    .and_then(|v| v.as_str())
+                else {
+                    return err(-32602, "Invalid params: expected string 'layer'");
+                };
+                let old_id = self.polyline_id_at(target, poly_idx);
+                match self.apply_polyline_edit(target, |doc| {
+                    reassign_polyline_layer(doc, poly_idx, new_layer)
+                }) {
+                    Ok(()) => {
+                        let new_id = self.polyline_id_at(target, poly_idx);
+                        if let (Some(old), Some(new)) = (old_id, new_id.clone()) {
+                            self.reconcile_polyline_edit_metadata(&[old], &[new]);
+                            self.refresh_lines();
+                        }
+                        self.status_msg =
+                            format!("Reassigned polyline {} to layer {}", poly_idx, new_layer);
+                        self.agent_toast =
+                            Some((format!("Moved to layer {}", new_layer), Instant::now()));
+                        ok(json!({
+                            "edited": true,
+                            "action": "reassign_layer",
+                            "target": target_str,
+                            "poly_idx": poly_idx,
+                            "layer": new_layer,
+                            "feature_id": new_id,
+                            "polyline_count": self.polyline_count_for(target),
+                            "undo_depth": self.undo_stack.len(),
+                        }))
+                    }
+                    Err(e) => err(-32602, &e),
+                }
+            }
+            _ => err(
+                -32602,
+                "Invalid action (expected move_vertex|delete_vertex|split|join|reassign_layer)",
+            ),
         }
     }
 
@@ -948,5 +1231,242 @@ mod tests {
         assert!(app.rpc_screenshot_reply.is_none());
         let resp = rx.try_recv().unwrap();
         assert_eq!(resp["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn edit_rpc_supports_all_five_actions_with_exact_undo_redo() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        // Seed an overlay DXF with one 3-vertex CURB polyline and one 2-vertex MARKING polyline.
+        let mut ov = DxfDocument::default();
+        let orig_v0 = [o.x + 0.0, o.y + 0.0, o.z + 1.0];
+        let orig_v1 = [o.x + 10.0, o.y + 0.0, o.z + 1.5];
+        let orig_v2 = [o.x + 20.0, o.y + 0.0, o.z + 2.0];
+        ov.add_polyline("CURB", vec![orig_v0, orig_v1, orig_v2], false)
+            .unwrap();
+        ov.add_polyline(
+            "MARKING",
+            vec![[o.x, o.y + 5.0, o.z], [o.x + 10.0, o.y + 5.0, o.z]],
+            false,
+        )
+        .unwrap();
+        app.overlay_dxf = Some(ov);
+
+        // Mark polyline 0 as active & Rejected so we verify metadata migration across edits + undo/redo.
+        let orig_id = app.polyline_id_at(PolylineEditTarget::Overlay, 0).unwrap();
+        app.active_feature_id = Some(orig_id.clone());
+        app.feature_reviews
+            .insert(orig_id.clone(), pcc_core::FeatureReviewStatus::Rejected);
+
+        // 1. move_vertex -> undo -> redo restores exact f64 coordinates, active_feature_id, and review status.
+        let moved_v1 = [o.x + 10.25, o.y + 0.75, o.z + 1.625];
+        let mv = app
+            .handle_control_rpc(
+                json!(601),
+                "pcc.edit",
+                &json!({
+                    "action": "move_vertex",
+                    "poly_idx": 0,
+                    "vertex_idx": 1,
+                    "pos": moved_v1
+                }),
+            )
+            .unwrap();
+        assert_eq!(mv["result"]["edited"], true);
+        assert_eq!(mv["result"]["target"], "overlay");
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].vertices[1],
+            moved_v1
+        );
+
+        assert!(app.undo());
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].vertices[1],
+            orig_v1
+        );
+        assert_eq!(app.active_feature_id.as_deref(), Some(orig_id.as_str()));
+        assert!(app.redo());
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].vertices[1],
+            moved_v1
+        );
+
+        // 2. split at interior vertex 1 -> two 2-vertex CURB polylines; undo -> redo restores.
+        let sp = app
+            .handle_control_rpc(
+                json!(602),
+                "pcc.edit",
+                &json!({"action": "split", "poly_idx": 0, "vertex_idx": 1}),
+            )
+            .unwrap();
+        assert_eq!(sp["result"]["first_idx"], 0);
+        assert_eq!(sp["result"]["second_idx"], 1);
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 3);
+        let split_id_a = app.polyline_id_at(PolylineEditTarget::Overlay, 0).unwrap();
+        assert_eq!(app.active_feature_id.as_deref(), Some(split_id_a.as_str()));
+        assert_eq!(
+            app.feature_reviews.get(&split_id_a),
+            Some(&pcc_core::FeatureReviewStatus::Rejected)
+        );
+        assert!(app.undo());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 2);
+        assert!(app.redo());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 3);
+
+        // 3. join the two split halves back -> deduplicates seam vertex cleanly.
+        let jn = app
+            .handle_control_rpc(
+                json!(603),
+                "pcc.edit",
+                &json!({"action": "join", "poly_a": 0, "poly_b": 1}),
+            )
+            .unwrap();
+        assert_eq!(jn["result"]["merged_idx"], 0);
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 2);
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].vertices,
+            vec![orig_v0, moved_v1, orig_v2]
+        );
+
+        // 4. reassign_layer validates R12, updates layer, and preserves Rejected review verdict.
+        let bad_lyr = app
+            .handle_control_rpc(
+                json!(604),
+                "pcc.edit",
+                &json!({"action": "reassign_layer", "poly_idx": 0, "layer": "BAD LAYER"}),
+            )
+            .unwrap();
+        assert_eq!(bad_lyr["error"]["code"], -32602);
+
+        let rl = app
+            .handle_control_rpc(
+                json!(605),
+                "pcc.edit",
+                &json!({"action": "reassign_layer", "poly_idx": 0, "layer": "BREAKLINE"}),
+            )
+            .unwrap();
+        assert_eq!(rl["result"]["layer"], "BREAKLINE");
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].layer,
+            "BREAKLINE"
+        );
+        let reassigned_id = app.polyline_id_at(PolylineEditTarget::Overlay, 0).unwrap();
+        assert_eq!(
+            app.active_feature_id.as_deref(),
+            Some(reassigned_id.as_str())
+        );
+        assert_eq!(
+            app.feature_reviews.get(&reassigned_id),
+            Some(&pcc_core::FeatureReviewStatus::Rejected)
+        );
+
+        // 5. delete_vertex removes vertex, and deleting again removes degenerate <2-vertex polyline.
+        let dv1 = app
+            .handle_control_rpc(
+                json!(606),
+                "pcc.edit",
+                &json!({"action": "delete_vertex", "poly_idx": 0, "vertex_idx": 1}),
+            )
+            .unwrap();
+        assert_eq!(dv1["result"]["removed_polyline"], false);
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0]
+                .vertices
+                .len(),
+            2
+        );
+
+        let dv2 = app
+            .handle_control_rpc(
+                json!(607),
+                "pcc.edit",
+                &json!({"action": "delete_vertex", "poly_idx": 0, "vertex_idx": 0}),
+            )
+            .unwrap();
+        assert_eq!(dv2["result"]["removed_polyline"], true);
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
+        assert!(app.active_feature_id.is_none());
+
+        // Undo restores the deleted polyline with exact vertices & layer, and redo removes it again.
+        assert!(app.undo());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 2);
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].layer,
+            "BREAKLINE"
+        );
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].vertices,
+            vec![orig_v0, orig_v2]
+        );
+        assert!(app.redo());
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().polylines.len(), 1);
+
+        // Invalid action, u64::MAX split overflow, endpoint split, and cross-layer join return -32602 without pushing undo.
+        let undo_before = app.undo_stack.len();
+        let bad_act = app
+            .handle_control_rpc(json!(608), "pcc.edit", &json!({"action": "warp"}))
+            .unwrap();
+        assert_eq!(bad_act["error"]["code"], -32602);
+        let overflow_split = app
+            .handle_control_rpc(
+                json!(609),
+                "pcc.edit",
+                &json!({"action": "split", "poly_idx": 0, "vertex_idx": u64::MAX}),
+            )
+            .unwrap();
+        assert_eq!(overflow_split["error"]["code"], -32602);
+        let end_split = app
+            .handle_control_rpc(
+                json!(610),
+                "pcc.edit",
+                &json!({"action": "split", "poly_idx": 0, "vertex_idx": 0}),
+            )
+            .unwrap();
+        assert_eq!(end_split["error"]["code"], -32602);
+        assert_eq!(app.undo_stack.len(), undo_before);
+
+        // Drafted target edit + undo works independently of overlay_dxf.
+        let _ = app
+            .handle_control_rpc(
+                json!(611),
+                "pcc.draft",
+                &json!({"layer": "CURB", "vertices": [[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]]}),
+            )
+            .unwrap();
+        let dr_re = app
+            .handle_control_rpc(
+                json!(612),
+                "pcc.edit",
+                &json!({"target": "drafted", "action": "reassign_layer", "poly_idx": 0, "layer": "SHOULDER"}),
+            )
+            .unwrap();
+        assert_eq!(dr_re["result"]["target"], "drafted");
+        assert_eq!(app.drafted_polylines[0].layer, "SHOULDER");
+        assert!(app.undo());
+        assert_eq!(app.drafted_polylines[0].layer, "CURB");
+
+        // Loading a new DXF overlay clears undo/redo so Undo cannot resurrect old overlay polylines.
+        let dxf_path =
+            std::env::temp_dir().join(format!("pcc_edit_replace_{}.dxf", std::process::id()));
+        let mut fresh_doc = DxfDocument::default();
+        fresh_doc
+            .add_polyline("FENCE", vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]], false)
+            .unwrap();
+        fresh_doc.write_dxf(&dxf_path).unwrap();
+        let load_res = app
+            .handle_control_rpc(
+                json!(613),
+                "pcc.load_overlay",
+                &json!({"dxf_path": dxf_path.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(load_res["result"]["loaded"], true);
+        assert!(!app.undo());
+        assert_eq!(
+            app.overlay_dxf.as_ref().unwrap().polylines[0].layer,
+            "FENCE"
+        );
+        let _ = std::fs::remove_file(&dxf_path);
     }
 }

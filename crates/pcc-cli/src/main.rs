@@ -410,6 +410,24 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 }
                             }
                         }
+                    },
+                    {
+                        "name": "pcc_edit_feature",
+                        "description": "Edit 3D survey polylines in full f64 world coordinates with full Undo/Redo: move_vertex, delete_vertex (removes degenerate <2-vertex polylines), split (at interior vertex), join (closest endpoints on same layer), or reassign_layer (R12 validated).",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["action"],
+                            "properties": {
+                                "action": { "type": "string", "description": "move_vertex | delete_vertex | split | join | reassign_layer" },
+                                "target": { "type": "string", "description": "overlay | drafted (optional; defaults to overlay if overlay has polylines, else drafted)" },
+                                "poly_idx": { "type": "integer", "description": "Polyline index (for move_vertex, delete_vertex, split, reassign_layer)" },
+                                "vertex_idx": { "type": "integer", "description": "Vertex index (for move_vertex, delete_vertex, split)" },
+                                "pos": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (for move_vertex)" },
+                                "poly_a": { "type": "integer", "description": "First polyline index (for join)" },
+                                "poly_b": { "type": "integer", "description": "Second polyline index (for join)" },
+                                "layer": { "type": "string", "description": "New R12-safe DXF layer name (for reassign_layer)" }
+                            }
+                        }
                     }
                 ]
             }
@@ -534,6 +552,10 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.review", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_edit_feature" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.edit", args_val).map_err(|e| e.to_string()),
+                ),
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -603,6 +625,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_save_workspace"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_review_feature"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_edit_feature"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
