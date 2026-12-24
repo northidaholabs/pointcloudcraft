@@ -1,8 +1,24 @@
-use crate::workspace::{qa_flag_is_visible, QaStatusFilter, ReviewFeatureItem, ReviewTab};
+use crate::workspace::{
+    qa_flag_is_visible, FeatureRef, PolylineEditTarget, QaStatusFilter, ReviewFeatureItem,
+    ReviewTab,
+};
 use crate::PccApp;
 use eframe::egui;
-use pcc_core::{FeatureOrigin, FeatureReviewStatus, QaQueue, QaStatus};
-use std::collections::BTreeMap;
+use pcc_core::{
+    delete_polyline_vertex, join_polylines, reassign_polyline_layer, split_polyline_at_vertex,
+    FeatureOrigin, FeatureReviewStatus, QaQueue, QaStatus,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const STANDARD_SURVEY_LAYERS: &[&str] = &[
+    "CURB",
+    "PAVEMENT_EDGE",
+    "MARKING",
+    "CENTERLINE",
+    "BREAKLINE",
+    "SHOULDER",
+    "FENCE",
+];
 
 impl PccApp {
     pub(crate) fn draw_review_panel(&mut self, ctx: &egui::Context) {
@@ -385,6 +401,142 @@ impl PccApp {
                             });
                         if let Some(item) = clicked_feat {
                             self.focus_review_feature(&item);
+                        }
+                        if let Some(sel) = self
+                            .active_feature_id
+                            .as_deref()
+                            .and_then(|id| vis_features.iter().find(|it| it.id == id))
+                            .cloned()
+                        {
+                            let poly_target = match sel.source {
+                                FeatureRef::OverlayPolyline(idx) => {
+                                    Some((PolylineEditTarget::Overlay, idx))
+                                }
+                                FeatureRef::DraftedPolyline(idx) => {
+                                    Some((PolylineEditTarget::Drafted, idx))
+                                }
+                                FeatureRef::OverlayPoint(_) | FeatureRef::AddedPoint(_) => None,
+                            };
+                            if let Some((target, poly_idx)) = poly_target {
+                                ui.separator();
+                                let mut layer_choices: BTreeSet<String> = STANDARD_SURVEY_LAYERS
+                                    .iter()
+                                    .map(|s| (*s).to_string())
+                                    .collect();
+                                for k in layer_counts.keys() {
+                                    layer_choices.insert(k.clone());
+                                }
+                                let mut chosen_layer: Option<String> = None;
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Layer:").small().weak());
+                                    egui::ComboBox::from_id_salt("pcc_edit_poly_layer")
+                                        .selected_text(&sel.layer)
+                                        .width(140.0)
+                                        .show_ui(ui, |ui| {
+                                            for lyr in &layer_choices {
+                                                if ui
+                                                    .selectable_label(sel.layer == *lyr, lyr)
+                                                    .clicked()
+                                                    && *lyr != sel.layer
+                                                {
+                                                    chosen_layer = Some(lyr.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                                if let Some(new_lyr) = chosen_layer {
+                                    match self.apply_polyline_edit(target, |doc| {
+                                        reassign_polyline_layer(doc, poly_idx, &new_lyr)
+                                    }) {
+                                        Ok(()) => {
+                                            self.active_feature_id =
+                                                self.polyline_id_at(target, poly_idx);
+                                            self.status_msg =
+                                                format!("Reassigned polyline to {}", new_lyr);
+                                        }
+                                        Err(e) => self.status_msg = format!("Edit error: {}", e),
+                                    }
+                                }
+                                let join_partner =
+                                    self.find_nearest_join_partner(target, poly_idx);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button("Del Vtx")
+                                        .on_hover_text(
+                                            "Delete midpoint vertex (removes polyline if <2 vertices)",
+                                        )
+                                        .clicked()
+                                    {
+                                        let v_idx = sel.vertex_count / 2;
+                                        match self.apply_polyline_edit(target, |doc| {
+                                            delete_polyline_vertex(doc, poly_idx, v_idx)
+                                        }) {
+                                            Ok(removed) => {
+                                                self.active_feature_id = if removed {
+                                                    None
+                                                } else {
+                                                    self.polyline_id_at(target, poly_idx)
+                                                };
+                                                self.status_msg = if removed {
+                                                    "Removed degenerate polyline".into()
+                                                } else {
+                                                    format!("Deleted vertex {}", v_idx)
+                                                };
+                                            }
+                                            Err(e) => {
+                                                self.status_msg = format!("Edit error: {}", e);
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            sel.vertex_count >= 3,
+                                            egui::Button::new("Split").small(),
+                                        )
+                                        .on_hover_text("Split polyline at midpoint vertex")
+                                        .clicked()
+                                    {
+                                        let v_idx = sel.vertex_count / 2;
+                                        match self.apply_polyline_edit(target, |doc| {
+                                            split_polyline_at_vertex(doc, poly_idx, v_idx)
+                                        }) {
+                                            Ok((first_idx, _)) => {
+                                                self.active_feature_id =
+                                                    self.polyline_id_at(target, first_idx);
+                                                self.status_msg =
+                                                    format!("Split polyline at vertex {}", v_idx);
+                                            }
+                                            Err(e) => {
+                                                self.status_msg = format!("Edit error: {}", e);
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            join_partner.is_some(),
+                                            egui::Button::new("Join").small(),
+                                        )
+                                        .on_hover_text("Join with nearest polyline on same layer")
+                                        .clicked()
+                                    {
+                                        if let Some(partner_idx) = join_partner {
+                                            match self.apply_polyline_edit(target, |doc| {
+                                                join_polylines(doc, poly_idx, partner_idx)
+                                            }) {
+                                                Ok(merged_idx) => {
+                                                    self.active_feature_id =
+                                                        self.polyline_id_at(target, merged_idx);
+                                                    self.status_msg =
+                                                        "Joined nearest same-layer polyline".into();
+                                                }
+                                                Err(e) => {
+                                                    self.status_msg = format!("Edit error: {}", e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
