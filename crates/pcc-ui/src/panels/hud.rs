@@ -265,7 +265,7 @@ impl PccApp {
         let show = matches!(
             self.color_mode,
             ColorMode::AsprsClass | ColorMode::Elevation
-        );
+        ) || (self.color_mode == ColorMode::Rgb && !self.cloud.has_rgb);
         if !show {
             return;
         }
@@ -276,31 +276,57 @@ impl PccApp {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme::glass_frame().show(ui, |ui| {
-                    if self.color_mode == ColorMode::AsprsClass {
+                    if self.color_mode == ColorMode::Rgb {
+                        ui.label(
+                            egui::RichText::new("RGB LENS")
+                                .small()
+                                .strong()
+                                .color(theme::ACCENT_CYAN),
+                        );
+                        ui.label(
+                            egui::RichText::new("No RGB channels in this scan — try Int or Elev.")
+                                .small()
+                                .color(egui::Color32::from_rgb(245, 190, 88)),
+                        );
+                    } else if self.color_mode == ColorMode::AsprsClass {
                         ui.label(
                             egui::RichText::new("ASPRS LENS")
                                 .small()
                                 .strong()
                                 .color(theme::ACCENT_CYAN),
                         );
-                        let swatches = [
-                            ("Ground (2)", theme::SWATCH_GROUND),
-                            ("High Veg (5)", theme::SWATCH_VEG),
-                            ("Building (6)", theme::SWATCH_BUILDING),
-                            ("Road (11)", theme::SWATCH_ROAD),
-                            ("Pole (15)", theme::SWATCH_POLE),
-                        ];
-                        for (name, col) in swatches {
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(
-                                    egui::vec2(10.0, 10.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(r, 3.0, col);
-                                ui.label(
-                                    egui::RichText::new(name).small().color(theme::TEXT_PRIMARY),
-                                );
-                            });
+                        if !self.cloud.has_classifications {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Unclassified scan (all Class 0 — no ASPRS tags in file).",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(245, 190, 88)),
+                            );
+                        } else {
+                            let swatches = [
+                                ("Ground (2)", theme::SWATCH_GROUND),
+                                ("Low/Med Veg (3–4)", theme::SWATCH_LOW_MED_VEG),
+                                ("High Veg (5)", theme::SWATCH_VEG),
+                                ("Building (6)", theme::SWATCH_BUILDING),
+                                ("Road (11)", theme::SWATCH_ROAD),
+                                ("Wire (14)", theme::SWATCH_WIRE),
+                                ("Pole (15)", theme::SWATCH_POLE),
+                            ];
+                            for (name, col) in swatches {
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(10.0, 10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(r, 3.0, col);
+                                    ui.label(
+                                        egui::RichText::new(name)
+                                            .small()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                });
+                            }
                         }
                     } else {
                         let z0 = self.cloud.origin_world.z + self.cloud.bounds.min_local[2] as f64;
@@ -568,15 +594,31 @@ impl PccApp {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
                         // Segmented Terrain Lens switcher (Keys 1-4)
+                        let rgb_label = if self.cloud.has_rgb {
+                            "RGB"
+                        } else {
+                            "RGB (n/a)"
+                        };
+                        let rgb_tip = if self.cloud.has_rgb {
+                            "RGB Color Lens (1)"
+                        } else {
+                            "RGB Color Lens (1) — this scan has no RGB channels"
+                        };
+                        let asprs_label = if self.cloud.has_classifications {
+                            "ASPRS"
+                        } else {
+                            "ASPRS (n/a)"
+                        };
+                        let asprs_tip = if self.cloud.has_classifications {
+                            "ASPRS Classification Lens (4)"
+                        } else {
+                            "ASPRS Classification Lens (4) — unclassified scan (all Class 0)"
+                        };
                         for (mode, label, tip) in [
-                            (ColorMode::Rgb, "RGB", "RGB Color Lens (1)"),
+                            (ColorMode::Rgb, rgb_label, rgb_tip),
                             (ColorMode::Intensity, "Int", "LiDAR Intensity Lens (2)"),
                             (ColorMode::Elevation, "Elev", "Elevation Heatmap Lens (3)"),
-                            (
-                                ColorMode::AsprsClass,
-                                "ASPRS",
-                                "ASPRS Classification Lens (4)",
-                            ),
+                            (ColorMode::AsprsClass, asprs_label, asprs_tip),
                         ] {
                             let active = self.color_mode == mode;
                             if ui

@@ -346,6 +346,8 @@ pub fn build_dxf_overlay_lines(doc: &DxfDocument, origin_world: DVec3) -> Vec<Li
         let dashed = pl.layer.starts_with("SUGGEST_");
         let color = if dashed {
             [0.96, 0.70, 0.16, 1.0]
+        } else if pl.layer == "OVERHEAD_WIRE" || pl.layer.contains("WIRE") {
+            [0.95, 0.24, 0.88, 1.0]
         } else if pl.layer == "MARKING" {
             [0.98, 0.84, 0.24, 1.0]
         } else if pl.layer == "POLE" {
