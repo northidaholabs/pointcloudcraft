@@ -249,6 +249,14 @@ pub fn progress_track_width(
     }
 }
 
+/// Floating viewport HUD overlays (lens legend, guide card, measure HUD, dock pill, banners).
+/// Sits above the 3D viewport (`Order::Background`) and strictly below dialogs & menus (`Order::Foreground`).
+pub const HUD_OVERLAY_ORDER: egui::Order = egui::Order::Middle;
+
+/// Floating / modal dialogs (Extract AI, Command Palette).
+/// Sits strictly above all viewport HUD overlays and below hover tooltips (`Order::Tooltip`).
+pub const DIALOG_ORDER: egui::Order = egui::Order::Foreground;
+
 /// Slim rounded progress track filling available panel width.
 pub fn progress_track(ui: &mut egui::Ui, fraction: f32, accent: Color32, caption: &str) {
     progress_track_width(ui, ui.available_width(), fraction, accent, caption);
@@ -383,5 +391,30 @@ mod tests {
             card.corner_radius,
             egui::CornerRadius::same(RADIUS_CARD as u8)
         );
+    }
+
+    #[test]
+    fn dialog_and_hud_zorder_layering_invariant() {
+        assert!(egui::Order::Background < HUD_OVERLAY_ORDER);
+        assert!(HUD_OVERLAY_ORDER < DIALOG_ORDER);
+        assert!(DIALOG_ORDER < egui::Order::Tooltip);
+
+        let panels_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/panels");
+        for hud_file in ["hud.rs", "lens.rs", "viewport_panel.rs"] {
+            let src = std::fs::read_to_string(panels_dir.join(hud_file))
+                .unwrap_or_else(|e| panic!("read {hud_file}: {e}"));
+            assert!(
+                !src.contains("Order::Foreground"),
+                "{hud_file} must use theme::HUD_OVERLAY_ORDER, not Order::Foreground (which covers dialogs)"
+            );
+        }
+        for dialog_file in ["extract.rs", "chrome.rs"] {
+            let src = std::fs::read_to_string(panels_dir.join(dialog_file))
+                .unwrap_or_else(|e| panic!("read {dialog_file}: {e}"));
+            assert!(
+                src.contains("egui::Window::new(") && src.contains(".order(theme::DIALOG_ORDER)"),
+                "{dialog_file} dialog windows must explicitly set .order(theme::DIALOG_ORDER)"
+            );
+        }
     }
 }

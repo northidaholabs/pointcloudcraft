@@ -238,7 +238,7 @@ impl PccApp {
                     egui::Area::new(egui::Id::new("pcc_all_hidden_banner"))
                         .pivot(egui::Align2::CENTER_CENTER)
                         .fixed_pos(rect.center())
-                        .order(egui::Order::Foreground)
+                        .order(theme::HUD_OVERLAY_ORDER)
                         .show(ctx, |ui| {
                             theme::glass_frame()
                                 .stroke(egui::Stroke::new(1.2_f32, theme::ACCENT_AMBER))

@@ -17,7 +17,7 @@ impl PccApp {
         egui::Area::new(egui::Id::new("pcc_lens_legend"))
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(pos)
-            .order(egui::Order::Foreground)
+            .order(theme::HUD_OVERLAY_ORDER)
             .show(ctx, |ui| {
                 theme::glass_frame().show(ui, |ui| {
                     if self.color_mode == ColorMode::Rgb {

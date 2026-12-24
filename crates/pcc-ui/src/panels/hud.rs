@@ -104,7 +104,7 @@ impl PccApp {
         };
         let accent = theme::with_alpha(glow_rgb, border_alpha);
         ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
+            theme::HUD_OVERLAY_ORDER,
             egui::Id::new("pcc_ai_border"),
         ))
         .rect_stroke(
@@ -118,7 +118,7 @@ impl PccApp {
         egui::Area::new(egui::Id::new("pcc_ai_activity_island"))
             .pivot(egui::Align2::CENTER_TOP)
             .fixed_pos(top_center)
-            .order(egui::Order::Foreground)
+            .order(theme::HUD_OVERLAY_ORDER)
             .show(ctx, |ui| {
                 theme::glass_pill_frame(Some(glow_rgb)).show(ui, |ui| {
                     ui.vertical(|ui| {
@@ -267,7 +267,7 @@ impl PccApp {
         let pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
         egui::Area::new(egui::Id::new("pcc_guide_card"))
             .fixed_pos(pos)
-            .order(egui::Order::Foreground)
+            .order(theme::HUD_OVERLAY_ORDER)
             .show(ctx, |ui| {
                 theme::glass_frame()
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_CYAN_SOFT))
@@ -400,7 +400,7 @@ impl PccApp {
         egui::Area::new(egui::Id::new("pcc_measure_hud"))
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(pos)
-            .order(egui::Order::Foreground)
+            .order(theme::HUD_OVERLAY_ORDER)
             .show(ctx, |ui| {
                 theme::glass_frame()
                     .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_AMBER))
@@ -497,7 +497,7 @@ impl PccApp {
         egui::Area::new(egui::Id::new("pcc_viewport_pill"))
             .pivot(egui::Align2::CENTER_CENTER)
             .fixed_pos(center_bottom)
-            .order(egui::Order::Foreground)
+            .order(theme::HUD_OVERLAY_ORDER)
             .show(ctx, |ui| {
                 theme::glass_pill_frame(None).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -632,7 +632,7 @@ impl PccApp {
         egui::Area::new(egui::Id::new("pcc_prior_results_banner"))
             .pivot(egui::Align2::CENTER_TOP)
             .fixed_pos(top_center)
-            .order(egui::Order::Foreground)
+            .order(theme::HUD_OVERLAY_ORDER)
             .show(ctx, |ui| {
                 theme::glass_pill_frame(Some(theme::ACCENT_EMERALD)).show(ui, |ui| {
                     ui.horizontal(|ui| {
