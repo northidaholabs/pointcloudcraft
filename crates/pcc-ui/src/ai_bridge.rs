@@ -1,12 +1,13 @@
 use crate::palette::GuideStep;
+use crate::viewport::compute_class_counts;
 use crate::workspace::ReviewTab;
 use crate::PccApp;
 use pcc_core::{
-    build_batch_items, probe_engine_health, request_cloud_otp, run_batch_fifo, run_copilot_query,
-    run_narrow_ai_extraction, verify_cloud_otp, BatchItemState, CameraViewArg, ColorModeArg,
-    CopilotContext, CopilotPlan, DxfDocument, ExtractionArtifacts, ExtractionProgress,
-    NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome, OtpVerifyOutcome, PccAction, QaQueue,
-    QaStatus, Receipt, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
+    apply_asprs_grid_to_cloud, build_batch_items, probe_engine_health, request_cloud_otp,
+    run_batch_fifo, run_copilot_query, run_narrow_ai_extraction, verify_cloud_otp, AsprsGrid,
+    BatchItemState, CameraViewArg, ColorModeArg, CopilotContext, CopilotPlan, DxfDocument,
+    ExtractionArtifacts, ExtractionProgress, NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome,
+    OtpVerifyOutcome, PccAction, QaQueue, QaStatus, Receipt, PROFILE_DEPTH_MAX, PROFILE_DEPTH_MIN,
 };
 use pcc_render::ColorMode;
 use std::path::PathBuf;
@@ -314,7 +315,7 @@ impl PccApp {
             return;
         }
 
-        // Phase 1: Parse DXF and QA JSON before mutating any state (atomic on failure).
+        // Phase 1: Parse DXF, QA JSON, and optional ASPRS grid before mutating state (atomic on failure).
         let loaded_dxf = match &artifacts.dxf_path {
             Some(dxf_path) => match DxfDocument::from_dxf_path(dxf_path) {
                 Ok(doc) => Some(doc),
@@ -340,8 +341,20 @@ impl PccApp {
             },
             None => QaQueue::default(),
         };
+        let loaded_asprs_grid = match &artifacts.asprs_grid_path {
+            Some(grid_path) => match AsprsGrid::from_path(grid_path) {
+                Ok(grid) => Some(grid),
+                Err(e) => {
+                    let msg = format!("Extraction finished, but ASPRS grid load failed: {}", e);
+                    self.narrow_ai_last_msg = msg.clone();
+                    self.status_msg = msg;
+                    return;
+                }
+            },
+            None => None,
+        };
 
-        // Phase 2: Commit validated DXF + QA state atomically.
+        // Phase 2: Commit validated DXF + QA + ASPRS segmentation state atomically.
         let loaded_dxf_counts = loaded_dxf
             .as_ref()
             .map(|d| (d.polylines.len(), d.points.len()));
@@ -352,6 +365,17 @@ impl PccApp {
         self.qa_queue = loaded_qa;
         self.undo_stack.clear();
         self.redo_stack.clear();
+
+        let asprs_note = if let Some(grid) = loaded_asprs_grid {
+            let classified =
+                apply_asprs_grid_to_cloud(&mut self.cloud, &grid, self.overlay_dxf.as_ref());
+            self.class_counts = compute_class_counts(&self.cloud.points);
+            self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+            self.pending_gpu_lod_rebuild = Some(Arc::clone(&self.cloud.points));
+            format!(", {} pts ASPRS-classified", classified)
+        } else {
+            String::new()
+        };
 
         // Phase 3: Guarantee a verified receipt.json next to the output DXF on every run.
         let mut receipt_note = String::new();
@@ -421,14 +445,15 @@ impl PccApp {
         }
         let summary = match loaded_dxf_counts {
             Some((lines, pts)) => format!(
-                "{} ({} lines, {} pts, {} QA pins{})",
+                "{} ({} lines, {} pts, {} QA pins{}{})",
                 artifacts.message,
                 lines,
                 pts,
                 self.qa_queue.flags.len(),
+                asprs_note,
                 receipt_note
             ),
-            None => format!("{}{}", artifacts.message, receipt_note),
+            None => format!("{}{}{}", artifacts.message, asprs_note, receipt_note),
         };
         self.narrow_ai_last_msg = summary.clone();
         self.status_msg = summary;
@@ -822,6 +847,7 @@ mod tests {
             dxf_path: Some(dxf_path.clone()),
             qa_json_path: Some(qa_path.clone()),
             receipt_path: None,
+            asprs_grid_path: None,
             message: "stale".into(),
         };
         app.apply_extraction_artifacts(stale_artifacts);
@@ -838,6 +864,7 @@ mod tests {
             dxf_path: Some(dxf_path.clone()),
             qa_json_path: Some(qa_path),
             receipt_path: Some(bad_receipt),
+            asprs_grid_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(artifacts);
@@ -872,12 +899,59 @@ mod tests {
             dxf_path: Some(dxf_path.clone()),
             qa_json_path: Some(dir.join("qa_flags.json")),
             receipt_path: Some(server_receipt),
+            asprs_grid_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(v1_artifacts);
         let parsed_v1 = Receipt::verify_file(&receipt_path).unwrap();
         assert_eq!(parsed_v1.model_version, "corridor_v2.pt");
         assert!(!app.status_msg.contains("receipt warning"));
+
+        // 2c. ASPRS grid artifact classifies points, updates class_counts, and queues GPU re-upload.
+        for pt in Arc::make_mut(&mut app.cloud.points).iter_mut() {
+            pt.set_classification(0);
+        }
+        app.cloud.has_classifications = false;
+        app.class_counts = [0usize; 32];
+        app.pending_gpu_upload = None;
+        app.pending_gpu_lod_rebuild = None;
+
+        let grid_path = dir.join("scan-asprs-grid.bin");
+        let min_x = app.cloud.bounds.min_local[0] as f64;
+        let min_y = app.cloud.bounds.min_local[1] as f64;
+        let min_z = app.cloud.bounds.min_local[2] as f64;
+        let mut grid_bytes = Vec::new();
+        grid_bytes.extend_from_slice(b"PCCASPR1");
+        grid_bytes.extend_from_slice(&1000.0f32.to_le_bytes()); // single coarse cell covering demo cloud
+        grid_bytes.extend_from_slice(&(o.x + min_x - 1.0).to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.y + min_y - 1.0).to_le_bytes());
+        grid_bytes.extend_from_slice(&(o.z + min_z).to_le_bytes());
+        grid_bytes.extend_from_slice(&1u32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0i32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0i32.to_le_bytes());
+        grid_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        grid_bytes.push(11u8); // Road
+        grid_bytes.push(5u8); // Veg
+        std::fs::write(&grid_path, &grid_bytes).unwrap();
+
+        let asprs_artifacts = ExtractionArtifacts {
+            job_id: "job_handoff_asprs".into(),
+            workflow: NarrowAiWorkflow::Corridor,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: dir.join("scan.laz"),
+            dxf_path: Some(dxf_path.clone()),
+            qa_json_path: Some(dir.join("qa_flags.json")),
+            receipt_path: None,
+            asprs_grid_path: Some(grid_path),
+            message: "Roadway Extraction AI completed".into(),
+        };
+        app.apply_extraction_artifacts(asprs_artifacts);
+        assert!(app.cloud.has_classifications);
+        assert!(app.class_counts[11] > 0 || app.class_counts[3] > 0 || app.class_counts[5] > 0);
+        assert!(app.pending_gpu_upload.is_some());
+        assert!(app.pending_gpu_lod_rebuild.is_some());
+        assert!(app.status_msg.contains("ASPRS-classified"));
 
         // 3. Cancel active AI sets narrow_ai_cancel and keeps narrow_ai_rx until worker finishes.
         let cancel = Arc::new(AtomicBool::new(false));

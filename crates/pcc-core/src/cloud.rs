@@ -69,6 +69,11 @@ impl CloudPointGpu {
     pub fn classification(self) -> u8 {
         (self.packed_ic & 0xFF) as u8
     }
+
+    #[inline]
+    pub fn set_classification(&mut self, cls: u8) {
+        self.packed_ic = (self.packed_ic & 0xFFFF_FF00) | (cls as u32);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

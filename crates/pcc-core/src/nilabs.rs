@@ -288,6 +288,7 @@ pub struct ExtractionArtifacts {
     pub dxf_path: Option<PathBuf>,
     pub qa_json_path: Option<PathBuf>,
     pub receipt_path: Option<PathBuf>,
+    pub asprs_grid_path: Option<PathBuf>,
     pub message: String,
 }
 

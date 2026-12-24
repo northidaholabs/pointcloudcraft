@@ -55,9 +55,11 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
 
 // Standard ASPRS legend swatch colors
 pub const SWATCH_GROUND: Color32 = Color32::from_rgb(173, 140, 97);
+pub const SWATCH_LOW_MED_VEG: Color32 = Color32::from_rgb(107, 184, 92);
 pub const SWATCH_VEG: Color32 = Color32::from_rgb(52, 168, 96);
 pub const SWATCH_BUILDING: Color32 = Color32::from_rgb(236, 98, 86);
 pub const SWATCH_ROAD: Color32 = Color32::from_rgb(108, 120, 142);
+pub const SWATCH_WIRE: Color32 = Color32::from_rgb(245, 199, 51);
 pub const SWATCH_POLE: Color32 = Color32::from_rgb(248, 148, 48);
 
 // Standardized corner radii

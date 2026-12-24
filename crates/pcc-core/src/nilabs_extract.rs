@@ -416,10 +416,16 @@ pub(crate) fn extract_zip_bytes_with_limits(
 
 fn classify_extracted_artifacts(
     extracted: &[PathBuf],
-) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+) -> (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+) {
     let mut dxf_path = None;
     let mut qa_json_path = None;
     let mut receipt_path = None;
+    let mut asprs_grid_path = None;
 
     for path in extracted {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -440,10 +446,16 @@ fn classify_extracted_artifacts(
                 || (lower.starts_with("qa") && lower.ends_with(".json")))
         {
             qa_json_path = Some(path.clone());
+        } else if asprs_grid_path.is_none()
+            && (lower.ends_with("-asprs-grid.bin")
+                || lower.ends_with("_asprs_grid.bin")
+                || lower == "asprs-grid.bin")
+        {
+            asprs_grid_path = Some(path.clone());
         }
     }
 
-    (dxf_path, qa_json_path, receipt_path)
+    (dxf_path, qa_json_path, receipt_path, asprs_grid_path)
 }
 
 fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
@@ -655,7 +667,8 @@ where
 
     std::fs::create_dir_all(output_dir)?;
 
-    let (mut dxf_path, mut qa_json_path, mut receipt_path) = (None, None, None);
+    let (mut dxf_path, mut qa_json_path, mut receipt_path, mut asprs_grid_path) =
+        (None, None, None, None);
 
     if let Some(download_url) = body
         .get("download_url")
@@ -678,12 +691,14 @@ where
             // Best-effort cleanup of temporary downloaded archive.
         }
         let extracted = extract_res?;
-        (dxf_path, qa_json_path, receipt_path) = classify_extracted_artifacts(&extracted);
+        (dxf_path, qa_json_path, receipt_path, asprs_grid_path) =
+            classify_extracted_artifacts(&extracted);
     }
 
     let dxf_dest = output_dir.join(format!("{}_{}.dxf", sub.stem, job_id));
     let qa_dest = output_dir.join(format!("{}_{}_qa.json", sub.stem, job_id));
     let receipt_dest = dxf_dest.with_extension("receipt.json");
+    let asprs_dest = output_dir.join(format!("{}_{}-asprs-grid.bin", sub.stem, job_id));
 
     if dxf_path.is_none() {
         dxf_path = resolve_or_download_artifact(
@@ -712,6 +727,17 @@ where
             &receipt_dest,
         )?;
     }
+    if asprs_grid_path.is_none() {
+        asprs_grid_path = resolve_or_download_artifact(
+            &body,
+            "asprs_grid_path",
+            "asprs_grid_url",
+            &endpoint,
+            is_local,
+            token_ref,
+            &asprs_dest,
+        )?;
+    }
 
     Ok(ExtractionArtifacts {
         job_id: job_id.clone(),
@@ -722,6 +748,7 @@ where
         dxf_path,
         qa_json_path,
         receipt_path,
+        asprs_grid_path,
         message: format!(
             "{} completed (job {}) on {} — drafting aid ready for licensed QA review",
             workflow.display_name(),
@@ -859,17 +886,22 @@ pub(crate) mod tests {
                 ZIP_METHOD_DEFLATE,
                 false,
             ),
+            ("scan-asprs-grid.bin", b"PCCASPR1", ZIP_METHOD_STORED, false),
             ("summary.txt", b"ok\n", ZIP_METHOD_STORED, true),
         ]);
 
         let extracted =
             extract_zip_bytes_with_limits(&zip_bytes, &dir, 1024 * 1024, 2 * 1024 * 1024).unwrap();
-        assert_eq!(extracted.len(), 4);
+        assert_eq!(extracted.len(), 5);
 
-        let (dxf, qa, receipt) = classify_extracted_artifacts(&extracted);
+        let (dxf, qa, receipt, asprs_grid) = classify_extracted_artifacts(&extracted);
         assert_eq!(dxf.as_ref().unwrap(), &dir.join("scan.dxf"));
         assert_eq!(qa.as_ref().unwrap(), &dir.join("scan-qa.json"));
         assert_eq!(receipt.as_ref().unwrap(), &dir.join("receipt.json"));
+        assert_eq!(
+            asprs_grid.as_ref().unwrap(),
+            &dir.join("scan-asprs-grid.bin")
+        );
         assert_eq!(
             std::fs::read(dir.join("scan.dxf")).unwrap(),
             b"0\nSECTION\n0\nEOF\n"

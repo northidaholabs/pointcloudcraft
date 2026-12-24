@@ -306,9 +306,11 @@ impl PccApp {
                         } else {
                             let swatches = [
                                 ("Ground (2)", theme::SWATCH_GROUND),
+                                ("Low/Med Veg (3–4)", theme::SWATCH_LOW_MED_VEG),
                                 ("High Veg (5)", theme::SWATCH_VEG),
                                 ("Building (6)", theme::SWATCH_BUILDING),
                                 ("Road (11)", theme::SWATCH_ROAD),
+                                ("Wire (14)", theme::SWATCH_WIRE),
                                 ("Pole (15)", theme::SWATCH_POLE),
                             ];
                             for (name, col) in swatches {

@@ -1,3 +1,4 @@
+pub mod asprs_grid;
 pub mod audit;
 pub mod cloud;
 pub mod control;
@@ -11,6 +12,7 @@ pub mod nilabs_batch;
 pub mod nilabs_extract;
 pub mod qa;
 
+pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
 pub use control::{
