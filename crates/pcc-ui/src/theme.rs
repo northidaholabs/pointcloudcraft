@@ -148,6 +148,17 @@ pub fn glass_frame() -> Frame {
         .shadow(drop_shadow(8, 22, 125))
 }
 
+/// Near-opaque elevated modal frame for dialogs (Extract AI, Command Palette).
+/// Prevents background HUD cards and drawers from bleeding through modal content.
+pub fn modal_frame() -> Frame {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 250))
+        .stroke(Stroke::new(1.0_f32, BORDER_CYAN_SOFT))
+        .corner_radius(RADIUS_WINDOW)
+        .inner_margin(Margin::symmetric(16, 14))
+        .shadow(drop_shadow(12, 32, 185))
+}
+
 /// Translucent floating dark-glass pill frame (bottom dock, AI island).
 pub fn glass_pill_frame(accent_stroke: Option<Color32>) -> Frame {
     Frame::NONE
@@ -415,6 +426,21 @@ mod tests {
                 src.contains("egui::Window::new(") && src.contains(".order(theme::DIALOG_ORDER)"),
                 "{dialog_file} dialog windows must explicitly set .order(theme::DIALOG_ORDER)"
             );
+            assert!(
+                src.contains(".frame(theme::modal_frame())"),
+                "{dialog_file} dialog windows must use theme::modal_frame() so background UI does not bleed through"
+            );
         }
+        assert!(
+            modal_frame().fill.a() >= 245,
+            "modal_frame() must be near-opaque (>= 245 alpha), got {}",
+            modal_frame().fill.a()
+        );
+        let chrome_src =
+            std::fs::read_to_string(panels_dir.join("chrome.rs")).expect("read chrome.rs");
+        assert!(
+            chrome_src.contains("pcc_palette_scroll"),
+            "Command Palette must wrap its command list in a bounded ScrollArea so it fits 1280x720"
+        );
     }
 }

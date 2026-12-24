@@ -231,7 +231,7 @@ impl PccApp {
                     ui.separator();
 
                     let mut clicked_idx = None;
-                    let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                    let scroll_h = (ui.available_height() - 52.0).max(72.0);
                     let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
                     egui::ScrollArea::vertical()
                         .id_salt("pcc_qa_scroll")
