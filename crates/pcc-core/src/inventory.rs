@@ -99,9 +99,9 @@ pub fn default_inventory_path() -> Result<PathBuf> {
                     .join("inventory.json"));
             }
         }
-        return Err(PccError::InvalidData(
+        Err(PccError::InvalidData(
             "LOCALAPPDATA environment variable is not set".into(),
-        ));
+        ))
     }
 
     #[cfg(target_os = "macos")]
@@ -116,9 +116,9 @@ pub fn default_inventory_path() -> Result<PathBuf> {
                     .join("inventory.json"));
             }
         }
-        return Err(PccError::InvalidData(
+        Err(PccError::InvalidData(
             "HOME environment variable is not set".into(),
-        ));
+        ))
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
