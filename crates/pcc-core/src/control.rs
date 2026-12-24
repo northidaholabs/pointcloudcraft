@@ -10,6 +10,57 @@ use std::time::Duration;
 pub const DEFAULT_CONTROL_PORT: u16 = 17420;
 /// Maximum single JSON-RPC request line size (64 KiB) to prevent memory exhaustion.
 pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+/// Maximum single JSON-RPC response line size read by local control clients (4 MiB).
+pub const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Normalize shorthand control RPC method names (e.g. `"state"` -> `"pcc.state"`,
+/// `"open"` -> `"pcc.open"`) so both CLI shorthand and canonical JSON-RPC names resolve identically.
+pub fn normalize_control_method(method: &str) -> String {
+    let trimmed = method.trim();
+    if trimmed.is_empty() || trimmed.contains('.') {
+        trimmed.to_string()
+    } else {
+        format!("pcc.{}", trimmed)
+    }
+}
+
+/// Parse `pcc ctl <method> [params]` arguments into a JSON object.
+/// Supports both full JSON object parameters (`'{"path":"..."}'`) and ergonomic
+/// positional shorthand (`pcc ctl open /path/to/file.laz`, `pcc ctl open demo`,
+/// `pcc ctl screenshot /tmp/shot.png`, `pcc ctl extract corridor`).
+pub fn parse_ctl_params(normalized_method: &str, raw_params: &str) -> Result<Value> {
+    let trimmed = raw_params.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    if !trimmed.starts_with('{') {
+        match normalized_method {
+            "pcc.open" => {
+                if trimmed.eq_ignore_ascii_case("demo") {
+                    return Ok(json!({ "demo": true }));
+                }
+                return Ok(json!({ "path": trimmed }));
+            }
+            "pcc.screenshot" => {
+                return Ok(json!({ "out": trimmed }));
+            }
+            "pcc.save_workspace" | "pcc.load_workspace" => {
+                return Ok(json!({ "path": trimmed }));
+            }
+            "pcc.extract" | "pcc.run_ai" => {
+                return Ok(json!({ "workflow": trimmed }));
+            }
+            _ => {}
+        }
+    }
+    let val: Value = serde_json::from_str(trimmed)?;
+    if !val.is_object() {
+        return Err(PccError::InvalidData(
+            "Control RPC params must be a JSON object".into(),
+        ));
+    }
+    Ok(val)
+}
 
 pub fn control_port_from_env() -> u16 {
     std::env::var("PCC_CONTROL_PORT")
@@ -126,6 +177,17 @@ pub fn validate_screenshot_path(out: &str) -> Result<PathBuf> {
 /// Send an authenticated JSON-RPC 2.0 request to a live `pointcloudcraft` window on `127.0.0.1:<port>`.
 pub fn send_control_request(port: u16, method: &str, params: Value) -> Result<Value> {
     let token = read_control_token()?;
+    send_control_request_with_token(port, &token, method, params)
+}
+
+/// Send an authenticated JSON-RPC 2.0 request using an explicit session token.
+pub fn send_control_request_with_token(
+    port: u16,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let canonical_method = normalize_control_method(method);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| {
         PccError::InvalidData(format!(
@@ -140,14 +202,14 @@ pub fn send_control_request(port: u16, method: &str, params: Value) -> Result<Va
         "jsonrpc": "2.0",
         "id": 1,
         "token": token,
-        "method": method,
+        "method": canonical_method,
         "params": params
     });
     writeln!(stream, "{}", req)?;
     stream.flush()?;
 
     let mut line = String::new();
-    let mut reader = BufReader::new(stream.take(MAX_CONTROL_LINE_BYTES as u64));
+    let mut reader = BufReader::new(stream.take(MAX_CONTROL_RESPONSE_BYTES as u64));
     reader.read_line(&mut line)?;
     if line.trim().is_empty() {
         return Err(PccError::InvalidData(
@@ -215,7 +277,7 @@ pub fn parse_control_line(
             "error": { "code": -32602, "message": "Invalid params: expected object" }
         }));
     }
-    Ok((id, method.to_string(), params))
+    Ok((id, normalize_control_method(method), params))
 }
 
 #[cfg(test)]
@@ -314,5 +376,44 @@ mod tests {
 
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn normalize_method_and_parse_ctl_params_handle_shorthand_and_json() {
+        assert_eq!(normalize_control_method("state"), "pcc.state");
+        assert_eq!(normalize_control_method("pcc.state"), "pcc.state");
+        assert_eq!(normalize_control_method(" open "), "pcc.open");
+        assert_eq!(normalize_control_method(""), "");
+
+        let (_, method, _) = parse_control_line(
+            r#"{"jsonrpc":"2.0","id":9,"token":"tok","method":"state","params":{}}"#,
+            "tok",
+        )
+        .unwrap();
+        assert_eq!(method, "pcc.state");
+
+        assert_eq!(
+            parse_ctl_params("pcc.open", "/data/corridor.laz").unwrap(),
+            json!({ "path": "/data/corridor.laz" })
+        );
+        assert_eq!(
+            parse_ctl_params("pcc.open", "demo").unwrap(),
+            json!({ "demo": true })
+        );
+        assert_eq!(
+            parse_ctl_params("pcc.open", r#"{"path":"/data/corridor.laz"}"#).unwrap(),
+            json!({ "path": "/data/corridor.laz" })
+        );
+        assert_eq!(
+            parse_ctl_params("pcc.screenshot", "/tmp/shot.png").unwrap(),
+            json!({ "out": "/tmp/shot.png" })
+        );
+        assert_eq!(
+            parse_ctl_params("pcc.extract", "corridor").unwrap(),
+            json!({ "workflow": "corridor" })
+        );
+        assert_eq!(parse_ctl_params("pcc.state", "{}").unwrap(), json!({}));
+        assert!(parse_ctl_params("pcc.state", "not-json").is_err());
+        assert!(parse_ctl_params("pcc.view", "[1,2,3]").is_err());
     }
 }
