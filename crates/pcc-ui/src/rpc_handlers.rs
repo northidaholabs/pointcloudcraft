@@ -6,8 +6,8 @@ use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
     audit_scan, delete_polyline_vertex, join_polylines, move_polyline_vertex, preflight_narrow_ai,
-    reassign_polyline_layer, split_polyline_at_vertex, validate_screenshot_path, BatchItemState,
-    DxfDocument, NarrowAiTarget, NarrowAiWorkflow, QaQueue,
+    reassign_polyline_layer, split_polyline_at_vertex, BatchItemState, DxfDocument, NarrowAiTarget,
+    NarrowAiWorkflow, QaQueue,
 };
 use pcc_render::ColorMode;
 use serde_json::{json, Value};
@@ -71,6 +71,10 @@ impl PccApp {
                     "profile_station_x": self.profile_center_x,
                     "profile_depth": self.profile_depth,
                     "profile_sync_3d": self.profile_sync_3d,
+                    "show_extract": self.show_narrow_ai,
+                    "show_palette": self.show_palette,
+                    "show_guide": self.show_guide,
+                    "show_profile": self.show_profile,
                     "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
                     "qa_flags": self.qa_queue.flags,
                 }))
@@ -350,6 +354,7 @@ impl PccApp {
             }
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),
+            "pcc.ui" => self.handle_rpc_ui(id, params, None),
             _ => err(-32601, "Method not found"),
         }
     }
@@ -665,19 +670,14 @@ impl PccApp {
                     }));
                     continue;
                 }
-                let out_res = env
-                    .params
-                    .get("out")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Invalid params: expected string 'out'".to_string())
-                    .and_then(|s| validate_screenshot_path(s).map_err(|e| e.to_string()));
-                match out_res {
+                match crate::rpc_ui::extract_screenshot_path(&env.params) {
                     Ok(valid_path) => {
                         self.rpc_screenshot_reply =
                             Some((env.id, valid_path, env.enqueued_at, env.reply_tx));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                             egui::UserData::default(),
                         ));
+                        ctx.request_repaint();
                     }
                     Err(msg) => {
                         let _ = env.reply_tx.send(json!({
@@ -686,6 +686,12 @@ impl PccApp {
                             "error": { "code": -32602, "message": msg }
                         }));
                     }
+                }
+                continue;
+            }
+            if env.method == "pcc.ui" {
+                if let Some(resp) = self.handle_rpc_ui(env.id, &env.params, Some(ctx)) {
+                    let _ = env.reply_tx.send(resp);
                 }
                 continue;
             }

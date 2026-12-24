@@ -7,6 +7,7 @@ mod panels;
 mod profile;
 mod rpc_actions;
 mod rpc_handlers;
+mod rpc_ui;
 mod theme;
 mod viewport;
 mod workspace;
@@ -142,6 +143,7 @@ struct PccApp {
     screenshot_frames: u32,
     screenshot_requested: bool,
     rpc_screenshot_reply: Option<(Value, PathBuf, Instant, Sender<Value>)>,
+    window_size: [f32; 2],
     control_port: Option<u16>,
     control_rx: Option<Receiver<ControlEnvelope>>,
     pick_file_rx: Option<Receiver<Option<PathBuf>>>,
@@ -325,6 +327,7 @@ impl PccApp {
             screenshot_frames: 0,
             screenshot_requested: false,
             rpc_screenshot_reply: None,
+            window_size: [1400.0, 880.0],
             control_port,
             control_rx,
             pick_file_rx: None,
@@ -348,6 +351,9 @@ impl eframe::App for PccApp {
         let dt = self.last_frame.elapsed().as_secs_f32().max(1e-4);
         self.last_frame = Instant::now();
         self.fps_ema = self.fps_ema * 0.9 + (1.0 / dt) * 0.1;
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            self.window_size = [rect.width(), rect.height()];
+        }
 
         self.poll_file_dialogs();
         self.poll_background_load();
@@ -379,24 +385,16 @@ impl eframe::App for PccApp {
                     let w = img.size[0] as u32;
                     let h = img.size[1] as u32;
                     let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                    let resp = match image::RgbaImage::from_raw(w, h, raw)
-                        .ok_or_else(|| "Failed to construct RGBA buffer".to_string())
-                        .and_then(|buf| {
-                            // Open with create_new(true) to eliminate TOCTOU overwrite races.
-                            let file = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&out_path)
-                                .map_err(|e| format!("Failed to create PNG: {}", e))?;
-                            let mut writer = std::io::BufWriter::new(file);
-                            image::DynamicImage::ImageRgba8(buf)
-                                .write_to(&mut writer, image::ImageFormat::Png)
-                                .map_err(|e| e.to_string())
-                        }) {
-                        Ok(()) => json!({
+                    let resp = match rpc_ui::write_rgba_png_file(&out_path, w, h, raw) {
+                        Ok(bytes) => json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": { "path": out_path.display().to_string(), "width": w, "height": h }
+                            "result": {
+                                "path": out_path.display().to_string(),
+                                "width": w,
+                                "height": h,
+                                "bytes": bytes
+                            }
                         }),
                         Err(e) => json!({
                             "jsonrpc": "2.0",
@@ -693,6 +691,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         screenshot_frames: 0,
         screenshot_requested: false,
         rpc_screenshot_reply: None,
+        window_size: [1400.0, 880.0],
         control_port: None,
         control_rx: None,
         pick_file_rx: None,
