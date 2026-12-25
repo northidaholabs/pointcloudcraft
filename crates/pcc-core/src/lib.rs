@@ -1,5 +1,7 @@
 pub mod asprs_grid;
 pub mod audit;
+pub mod bev;
+pub mod bev_features;
 pub mod cloud;
 pub mod control;
 pub mod copc;
@@ -8,6 +10,8 @@ pub mod dxf;
 pub mod edit;
 pub mod inventory;
 pub mod measure;
+pub mod native_extract;
+pub mod native_vectorize;
 pub mod nilabs;
 pub mod nilabs_adapt;
 pub mod nilabs_batch;
@@ -16,6 +20,10 @@ pub mod qa;
 
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
+pub use bev::{
+    build_bev_scene, build_bev_scene_from_cloud, build_bev_scene_from_las_path, build_channels,
+    build_tiles, scale_intensity, BevColumns, BevPoint, BevScene, BevTile, TileEntry,
+};
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
 pub use control::{
     control_port_from_env, create_and_write_control_token, normalize_control_method,
@@ -48,6 +56,12 @@ pub use measure::{
     measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,
     PointMeasurement,
 };
+pub use native_extract::{
+    discover_native_model_dir, load_and_verify_manifest, platform_model_data_dir,
+    run_native_extraction_cloud, run_native_extraction_path, ModelManifest, NativeExtractionResult,
+    OnnxModelEntry, VerifiedModelBundle, MANIFEST_FILENAME,
+};
+pub use native_vectorize::{vectorize_bev_outputs, NativeVectorSummary, NUM_PROBS};
 pub use nilabs::{
     adapt_local, build_adapt_payload_from_qa, build_batch_items, detect_local_engine_launcher,
     detect_local_engine_launcher_in, fetch_local_adapters, list_local_adapters,

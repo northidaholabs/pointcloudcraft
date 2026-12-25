@@ -7,6 +7,10 @@ authors.workspace = true
 repository.workspace = true
 description = "Core f64 spatial engine, LAS/LAZ reader, R12 (AC1009) 3D DXF I/O, QA queue, and nilabs client for PointCloudCraft"
 
+[features]
+default = ["native-ai"]
+native-ai = ["dep:ort"]
+
 [dependencies]
 bytemuck.workspace = true
 flate2.workspace = true
@@ -14,6 +18,7 @@ getrandom.workspace = true
 glam.workspace = true
 hex.workspace = true
 las.workspace = true
+ort = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
