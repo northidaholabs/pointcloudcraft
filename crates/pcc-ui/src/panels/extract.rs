@@ -134,13 +134,23 @@ impl PccApp {
 
                 ui.add_space(4.0);
                 ui.separator();
-                ui.label(
-                    egui::RichText::new(
-                        "Drafting aid for licensed QA review — not a sealed survey.",
-                    )
-                    .small()
-                    .color(theme::TEXT_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Drafting aid for licensed QA review — not a sealed survey.",
+                        )
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::pill_button("Connect AI Agent (MCP)", false))
+                            .clicked()
+                        {
+                            self.show_mcp_connect = true;
+                        }
+                    });
+                });
             });
     }
 
@@ -373,31 +383,53 @@ impl PccApp {
                     );
                 }
                 ui.add_space(8.0);
-                if ui
-                    .add(theme::accent_button(
-                        "Get Local License ($1,499)",
-                        theme::EMERALD_SOLID,
-                        theme::TEXT_PRIMARY,
-                    ))
-                    .clicked()
-                {
-                    ctx.open_url(egui::OpenUrl::new_tab(LOCAL_LICENSE_URL));
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(LOCAL_INSTALL_CMD)
-                            .small()
-                            .monospace()
-                            .color(theme::ACCENT_EMERALD),
-                    );
-                    if ui.small_button("Copy").clicked() {
-                        ctx.copy_text(LOCAL_INSTALL_CMD.to_string());
-                        self.narrow_ai_last_msg =
-                            format!("Copied `{}` to clipboard", LOCAL_INSTALL_CMD);
-                        self.status_msg = self.narrow_ai_last_msg.clone();
+                if self.local_adapt.detected_launcher.is_some() {
+                    let starting = self.local_adapt.starting_engine_since.is_some();
+                    let label = if starting {
+                        "Starting local engine..."
+                    } else {
+                        "Start Local Engine"
+                    };
+                    if ui
+                        .add_enabled(
+                            !starting,
+                            theme::accent_button(
+                                label,
+                                theme::EMERALD_SOLID,
+                                theme::TEXT_PRIMARY,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.start_local_engine();
                     }
-                });
+                } else {
+                    if ui
+                        .add(theme::accent_button(
+                            "Get Local License ($1,499)",
+                            theme::EMERALD_SOLID,
+                            theme::TEXT_PRIMARY,
+                        ))
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(LOCAL_LICENSE_URL));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(LOCAL_INSTALL_CMD)
+                                .small()
+                                .monospace()
+                                .color(theme::ACCENT_EMERALD),
+                        );
+                        if ui.small_button("Copy").clicked() {
+                            ctx.copy_text(LOCAL_INSTALL_CMD.to_string());
+                            self.narrow_ai_last_msg =
+                                format!("Copied `{}` to clipboard", LOCAL_INSTALL_CMD);
+                            self.status_msg = self.narrow_ai_last_msg.clone();
+                        }
+                    });
+                }
             });
         });
 
@@ -472,6 +504,9 @@ impl PccApp {
                 );
             });
         });
+        if batch_target == NarrowAiTarget::Local {
+            self.draw_active_adapter_badge(ui);
+        }
         let mut selected_wfs = Vec::new();
         if self.batch_wf_corridor {
             selected_wfs.push(NarrowAiWorkflow::Corridor);

@@ -520,12 +520,24 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "pcc_adapt_local",
+                        "description": "Fine-tune a local site adapter from the current cloud's reviewed QA pins (zero cloud upload) via POST /api/corridor/adapt.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "adapter_name": { "type": "string", "description": "Optional adapter name (defaults to sanitized cloud name)" },
+                                "activate": { "type": "boolean", "description": "Activate promoted adapter as default (default true)" }
+                            }
+                        }
+                    },
+                    {
                         "name": "pcc_live_ui",
                         "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, and window size (or pass {} to query UI state).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "show_extract": { "type": "boolean" },
+                                "show_mcp_connect": { "type": "boolean" },
                                 "extract_tab": { "type": "string", "description": "single | batch | history" },
                                 "show_palette": { "type": "boolean" },
                                 "show_guide": { "type": "boolean" },
@@ -670,6 +682,10 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.edit", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_adapt_local" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.adapt", args_val).map_err(|e| e.to_string()),
+                ),
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -740,6 +756,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_review_feature"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_edit_feature"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_adapt_local"));
+        assert_eq!(tools.len(), 20);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
@@ -774,6 +792,11 @@ mod tests {
         assert_eq!(normalize_control_method("pcc.screenshot"), "pcc.screenshot");
         assert_eq!(normalize_control_method("ui"), "pcc.ui");
         assert_eq!(normalize_control_method("pcc.ui"), "pcc.ui");
+        assert_eq!(normalize_control_method("adapt"), "pcc.adapt");
+        assert_eq!(
+            parse_ctl_params("pcc.adapt", "mile-1-site").unwrap(),
+            json!({ "adapter_name": "mile-1-site" })
+        );
 
         let shot = parse_ctl_params("pcc.screenshot", "/tmp/ux_walkthrough.png").unwrap();
         assert_eq!(

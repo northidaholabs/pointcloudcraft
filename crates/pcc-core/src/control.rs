@@ -50,6 +50,9 @@ pub fn parse_ctl_params(normalized_method: &str, raw_params: &str) -> Result<Val
             "pcc.extract" | "pcc.run_ai" => {
                 return Ok(json!({ "workflow": trimmed }));
             }
+            "pcc.adapt" => {
+                return Ok(json!({ "adapter_name": trimmed }));
+            }
             _ => {}
         }
     }

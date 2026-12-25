@@ -156,6 +156,9 @@ pub struct AdapterList {
     pub adapters: Vec<String>,
 }
 
+/// Alias for `AdapterList` matching the `GET /api/corridor/adapters` wire contract.
+pub type AdapterListResponse = AdapterList;
+
 /// Sanitize an arbitrary scan name or user label into a valid `corridor.server` adapter_name
 /// matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`.
 pub fn sanitize_adapter_name(raw: &str) -> String {
@@ -324,6 +327,11 @@ pub fn list_local_adapters(cfg: &NarrowAiConfig) -> Result<AdapterList> {
         .read_json()
         .map_err(|e| PccError::InvalidData(format!("Invalid JSON from /adapters: {}", e)))?;
     Ok(list)
+}
+
+/// Fetch active and available site adapters from `GET /api/corridor/adapters`.
+pub fn fetch_local_adapters(cfg: &NarrowAiConfig) -> Result<AdapterListResponse> {
+    list_local_adapters(cfg)
 }
 
 #[cfg(test)]

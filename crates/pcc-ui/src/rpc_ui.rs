@@ -98,6 +98,10 @@ impl PccApp {
             Ok(v) => v,
             Err(m) => return err(-32602, &m),
         };
+        let parsed_show_mcp_connect = match parse_opt_bool("show_mcp_connect") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
         let parsed_extract_tab = match params.get("extract_tab") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
@@ -215,6 +219,9 @@ impl PccApp {
                 self.refresh_inventory();
             }
         }
+        if let Some(show) = parsed_show_mcp_connect {
+            self.show_mcp_connect = show;
+        }
         if let Some(tab) = parsed_extract_tab {
             self.extract_tab = tab;
         }
@@ -272,6 +279,7 @@ impl PccApp {
         };
         ok(json!({
             "show_extract": self.show_narrow_ai,
+            "show_mcp_connect": self.show_mcp_connect,
             "extract_tab": extract_tab_str,
             "show_palette": self.show_palette,
             "show_guide": self.show_guide,
@@ -305,6 +313,7 @@ mod tests {
                 "pcc.ui",
                 &json!({
                     "show_extract": true,
+                    "show_mcp_connect": true,
                     "extract_tab": "history",
                     "show_palette": true,
                     "show_guide": true,
@@ -315,6 +324,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r1["result"]["show_extract"], true);
+        assert_eq!(r1["result"]["show_mcp_connect"], true);
         assert_eq!(r1["result"]["extract_tab"], "history");
         assert_eq!(r1["result"]["show_palette"], true);
         assert_eq!(r1["result"]["show_guide"], true);
@@ -333,6 +343,7 @@ mod tests {
             .handle_control_rpc(json!(2), "pcc.state", &json!({}))
             .unwrap();
         assert_eq!(st["result"]["show_extract"], true);
+        assert_eq!(st["result"]["show_mcp_connect"], true);
         assert_eq!(st["result"]["show_palette"], true);
         assert_eq!(st["result"]["show_guide"], true);
         assert_eq!(st["result"]["show_profile"], false);

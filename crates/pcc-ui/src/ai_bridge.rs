@@ -266,8 +266,8 @@ impl PccApp {
         if let Some(t) = target_override {
             cfg.target = t;
         }
-        if self.local_adapt.use_base_weights_only {
-            cfg.adapter = Some("none".to_string());
+        if cfg.target != NarrowAiTarget::Cloud {
+            cfg.adapter = self.local_adapt.effective_adapter_option();
         }
         let out_dir = path
             .parent()
@@ -498,30 +498,33 @@ impl PccApp {
         if !self.qa_queue.flags.is_empty() {
             self.focus_active_qa();
         }
-        let summary = match loaded_dxf_counts {
-            Some((lines, pts)) => format!(
-                "{} ({} lines, {} pts, {} QA pins{}{})",
-                artifacts.message,
-                lines,
-                pts,
-                self.qa_queue.flags.len(),
-                asprs_note,
-                receipt_note
-            ),
-            None => format!("{}{}{}", artifacts.message, asprs_note, receipt_note),
+        let canopy_banner = crate::adapt_bridge::format_canopy_deliverables(&artifacts);
+        let summary = if let Some(ref banner) = canopy_banner {
+            format!("{}{}", banner, receipt_note)
+        } else {
+            match loaded_dxf_counts {
+                Some((lines, pts)) => format!(
+                    "{} ({} lines, {} pts, {} QA pins{}{})",
+                    artifacts.message,
+                    lines,
+                    pts,
+                    self.qa_queue.flags.len(),
+                    asprs_note,
+                    receipt_note
+                ),
+                None => format!("{}{}{}", artifacts.message, asprs_note, receipt_note),
+            }
         };
+        let toast_msg = canopy_banner.unwrap_or_else(|| {
+            format!("{} ready for QA review", artifacts.workflow.display_name())
+        });
         self.narrow_ai_last_msg = summary.clone();
         self.status_msg = summary.clone();
-        self.agent_toast = Some((
-            format!("{} ready for QA review", artifacts.workflow.display_name()),
-            Instant::now(),
-        ));
+        self.agent_toast = Some((toast_msg, Instant::now()));
 
-        if artifacts.is_local
-            && artifacts.workflow == NarrowAiWorkflow::Corridor
-            && artifacts.job_id != "local-reload"
-        {
+        if artifacts.is_local && artifacts.job_id != "local-reload" {
             self.local_adapt.last_local_job_id = Some(artifacts.job_id.clone());
+            self.local_adapt.last_local_workflow = Some(artifacts.workflow);
         }
 
         if artifacts.job_id != "local-reload" && !artifacts.source_path.as_os_str().is_empty() {
@@ -554,8 +557,8 @@ impl PccApp {
         if let Some(t) = target_override {
             cfg.target = t;
         }
-        if self.local_adapt.use_base_weights_only {
-            cfg.adapter = Some("none".to_string());
+        if cfg.target != NarrowAiTarget::Cloud {
+            cfg.adapter = self.local_adapt.effective_adapter_option();
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -664,10 +667,11 @@ impl PccApp {
             match rx.try_recv() {
                 Ok(health) => {
                     self.narrow_ai_local_ready = health.reachable;
+                    self.narrow_ai_health_rx = None;
                     if health.reachable {
                         self.local_adapt.active_adapter = health.active_adapter;
+                        self.refresh_local_adapters();
                     }
-                    self.narrow_ai_health_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.narrow_ai_health_rx = None;
@@ -931,6 +935,8 @@ mod tests {
             qa_json_path: Some(qa_path.clone()),
             receipt_path: None,
             asprs_grid_path: None,
+            gpkg_path: None,
+            csv_path: None,
             message: "stale".into(),
         };
         app.apply_extraction_artifacts(stale_artifacts);
@@ -948,6 +954,8 @@ mod tests {
             qa_json_path: Some(qa_path),
             receipt_path: Some(bad_receipt),
             asprs_grid_path: None,
+            gpkg_path: None,
+            csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(artifacts);
@@ -983,6 +991,8 @@ mod tests {
             qa_json_path: Some(dir.join("qa_flags.json")),
             receipt_path: Some(server_receipt),
             asprs_grid_path: None,
+            gpkg_path: None,
+            csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(v1_artifacts);
@@ -1027,6 +1037,8 @@ mod tests {
             qa_json_path: Some(dir.join("qa_flags.json")),
             receipt_path: None,
             asprs_grid_path: Some(grid_path),
+            gpkg_path: None,
+            csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(asprs_artifacts);
@@ -1173,6 +1185,8 @@ mod tests {
             qa_json_path: Some(qa_path.clone()),
             receipt_path: None,
             asprs_grid_path: Some(grid_path.clone()),
+            gpkg_path: None,
+            csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(real_artifacts);
@@ -1219,6 +1233,8 @@ mod tests {
             qa_json_path: None,
             receipt_path: None,
             asprs_grid_path: None,
+            gpkg_path: None,
+            csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         app.apply_extraction_artifacts(real_artifacts);
@@ -1399,6 +1415,8 @@ mod tests {
             qa_json_path: None,
             receipt_path: None,
             asprs_grid_path: None,
+            gpkg_path: None,
+            csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
         tx.send(NarrowAiWorkerEvent::Finished(Ok(artifacts)))
@@ -1411,6 +1429,63 @@ mod tests {
             app.status_msg.to_ascii_lowercase().contains("mismatch"),
             "status_msg should report stale SHA mismatch, got: {}",
             app.status_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canopy_local_extraction_enables_local_adapt_and_names_deliverables() {
+        let dir = std::env::temp_dir().join(format!("pcc_canopy_toast_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.inventory_path = Some(dir.join("inventory.json"));
+        let scan_path = dir.join("plot.laz");
+        let dxf_path = dir.join("trees.dxf");
+        let gpkg_path = dir.join("trees.gpkg");
+        let csv_path = dir.join("trees.csv");
+        std::fs::write(&scan_path, b"laz").unwrap();
+        std::fs::write(&gpkg_path, b"gpkg").unwrap();
+        std::fs::write(&csv_path, b"id,h\n1,20\n").unwrap();
+
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_point("TREE", [o.x, o.y, o.z]).unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        app.cloud.source_path = Some(scan_path.clone());
+        let artifacts = ExtractionArtifacts {
+            job_id: "job_canopy_local_1".into(),
+            workflow: NarrowAiWorkflow::Canopy,
+            is_local: true,
+            endpoint: "http://127.0.0.1:8787/api/corridor".into(),
+            source_path: scan_path,
+            dxf_path: Some(dxf_path),
+            qa_json_path: None,
+            receipt_path: None,
+            asprs_grid_path: None,
+            gpkg_path: Some(gpkg_path),
+            csv_path: Some(csv_path),
+            message: "Canopy & Tree AI completed".into(),
+        };
+        app.apply_extraction_artifacts(artifacts);
+
+        assert_eq!(
+            app.local_adapt.last_local_job_id.as_deref(),
+            Some("job_canopy_local_1")
+        );
+        assert_eq!(
+            app.local_adapt.last_local_workflow,
+            Some(NarrowAiWorkflow::Canopy)
+        );
+        assert!(app
+            .status_msg
+            .contains("Canopy AI ready · trees.gpkg + trees.csv + DXF"));
+        assert_eq!(
+            app.agent_toast.as_ref().map(|(s, _)| s.as_str()),
+            Some("Canopy AI ready · trees.gpkg + trees.csv + DXF")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

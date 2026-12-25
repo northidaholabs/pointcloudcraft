@@ -635,6 +635,8 @@ mod tests {
                 qa_json_path: None,
                 receipt_path: None,
                 asprs_grid_path: None,
+                gpkg_path: None,
+                csv_path: None,
                 message: "Prior".into(),
             },
         ));
