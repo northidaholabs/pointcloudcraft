@@ -464,6 +464,26 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "layer": { "type": "string", "description": "New R12-safe DXF layer name (for reassign_layer)" }
                             }
                         }
+                    },
+                    {
+                        "name": "pcc_live_ui",
+                        "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, and window size (or pass {} to query UI state).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "show_extract": { "type": "boolean" },
+                                "extract_tab": { "type": "string", "description": "single | batch | history" },
+                                "show_palette": { "type": "boolean" },
+                                "show_guide": { "type": "boolean" },
+                                "show_profile": { "type": "boolean" },
+                                "review_tab": { "type": "string", "description": "qa | features" },
+                                "qa_action": { "type": "object" },
+                                "window_size": { "type": "array", "items": { "type": "number" } },
+                                "reset_class_mask": { "type": "boolean" },
+                                "solo_class_bits": { "type": "integer" },
+                                "toggle_class_bits": { "type": "integer" }
+                            }
+                        }
                     }
                 ]
             }
@@ -542,6 +562,10 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.screenshot", args_val)
                         .map_err(|e| e.to_string()),
+                ),
+                "pcc_live_ui" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.ui", args_val).map_err(|e| e.to_string()),
                 ),
                 "pcc_extract" => mcp_tool_result(
                     id,

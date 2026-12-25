@@ -31,6 +31,12 @@ pub struct AsprsGrid {
     pub cells: HashMap<(i32, i32), (f32, u8, u8)>,
 }
 
+fn read_le_bytes<const N: usize>(slice: &[u8]) -> Result<[u8; N]> {
+    slice
+        .try_into()
+        .map_err(|_| PccError::InvalidData(format!("Expected {N} bytes in ASPRS grid record")))
+}
+
 impl AsprsGrid {
     /// Parse a `PCCASPR1` binary buffer with strict header and bounds validation.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
@@ -47,7 +53,7 @@ impl AsprsGrid {
             ));
         }
 
-        let cell_size_m = f32::from_le_bytes(data[8..12].try_into().unwrap());
+        let cell_size_m = f32::from_le_bytes(read_le_bytes::<4>(&data[8..12])?);
         if !cell_size_m.is_finite() || cell_size_m <= 0.0 {
             return Err(PccError::InvalidData(format!(
                 "Invalid ASPRS grid cell_size_m: {}",
@@ -55,16 +61,16 @@ impl AsprsGrid {
             )));
         }
 
-        let origin_x = f64::from_le_bytes(data[12..20].try_into().unwrap());
-        let origin_y = f64::from_le_bytes(data[20..28].try_into().unwrap());
-        let origin_z = f64::from_le_bytes(data[28..36].try_into().unwrap());
+        let origin_x = f64::from_le_bytes(read_le_bytes::<8>(&data[12..20])?);
+        let origin_y = f64::from_le_bytes(read_le_bytes::<8>(&data[20..28])?);
+        let origin_z = f64::from_le_bytes(read_le_bytes::<8>(&data[28..36])?);
         if !origin_x.is_finite() || !origin_y.is_finite() || !origin_z.is_finite() {
             return Err(PccError::InvalidData(
                 "ASPRS grid origin coordinates must be finite".into(),
             ));
         }
 
-        let count = u32::from_le_bytes(data[36..40].try_into().unwrap());
+        let count = u32::from_le_bytes(read_le_bytes::<4>(&data[36..40])?);
         if count > ASPRS_GRID_MAX_RECORDS {
             return Err(PccError::InvalidData(format!(
                 "ASPRS grid record count {} exceeds maximum {}",
@@ -86,9 +92,9 @@ impl AsprsGrid {
         let mut cells = HashMap::with_capacity(count as usize);
         let (chunks, _) = data[ASPRS_GRID_HEADER_BYTES..].as_chunks::<ASPRS_GRID_RECORD_BYTES>();
         for chunk in chunks {
-            let ix = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let iy = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
-            let ground_z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let ix = i32::from_le_bytes(read_le_bytes::<4>(&chunk[0..4])?);
+            let iy = i32::from_le_bytes(read_le_bytes::<4>(&chunk[4..8])?);
+            let ground_z = f32::from_le_bytes(read_le_bytes::<4>(&chunk[8..12])?);
             if !ground_z.is_finite() {
                 return Err(PccError::InvalidData(format!(
                     "ASPRS grid cell ({}, {}) has non-finite ground_z",
@@ -214,16 +220,14 @@ impl DxfOverlayIndex {
                     wire_segments.push(seg);
                 }
                 if pl.closed && pl.vertices.len() >= 3 {
-                    let seg = WireSegment::new(
-                        *pl.vertices.last().unwrap(),
-                        pl.vertices[0],
-                        WIRE_MAX_DIST_M,
-                    );
-                    for i in 0..3 {
-                        wire_min[i] = wire_min[i].min(seg.min[i]);
-                        wire_max[i] = wire_max[i].max(seg.max[i]);
+                    if let Some(&last) = pl.vertices.last() {
+                        let seg = WireSegment::new(last, pl.vertices[0], WIRE_MAX_DIST_M);
+                        for i in 0..3 {
+                            wire_min[i] = wire_min[i].min(seg.min[i]);
+                            wire_max[i] = wire_max[i].max(seg.max[i]);
+                        }
+                        wire_segments.push(seg);
                     }
-                    wire_segments.push(seg);
                 }
             }
 
