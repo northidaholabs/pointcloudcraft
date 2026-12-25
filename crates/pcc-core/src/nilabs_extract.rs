@@ -414,48 +414,50 @@ pub(crate) fn extract_zip_bytes_with_limits(
     Ok(extracted)
 }
 
-fn classify_extracted_artifacts(
-    extracted: &[PathBuf],
-) -> (
-    Option<PathBuf>,
-    Option<PathBuf>,
-    Option<PathBuf>,
-    Option<PathBuf>,
-) {
-    let mut dxf_path = None;
-    let mut qa_json_path = None;
-    let mut receipt_path = None;
-    let mut asprs_grid_path = None;
+#[derive(Default)]
+struct ClassifiedArtifacts {
+    dxf_path: Option<PathBuf>,
+    qa_json_path: Option<PathBuf>,
+    receipt_path: Option<PathBuf>,
+    asprs_grid_path: Option<PathBuf>,
+    gpkg_path: Option<PathBuf>,
+    csv_path: Option<PathBuf>,
+}
 
+fn classify_extracted_artifacts(extracted: &[PathBuf]) -> ClassifiedArtifacts {
+    let mut out = ClassifiedArtifacts::default();
     for path in extracted {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if dxf_path.is_none() && lower.ends_with(".dxf") {
-            dxf_path = Some(path.clone());
-        } else if receipt_path.is_none()
+        if out.dxf_path.is_none() && lower.ends_with(".dxf") {
+            out.dxf_path = Some(path.clone());
+        } else if out.receipt_path.is_none()
             && (lower == "receipt.json" || lower.ends_with(".receipt.json"))
         {
-            receipt_path = Some(path.clone());
-        } else if qa_json_path.is_none()
+            out.receipt_path = Some(path.clone());
+        } else if out.qa_json_path.is_none()
             && lower != "receipt.json"
             && !lower.ends_with(".receipt.json")
             && (lower.ends_with("-qa.json")
                 || lower.ends_with("_qa.json")
                 || (lower.starts_with("qa") && lower.ends_with(".json")))
         {
-            qa_json_path = Some(path.clone());
-        } else if asprs_grid_path.is_none()
+            out.qa_json_path = Some(path.clone());
+        } else if out.asprs_grid_path.is_none()
             && (lower.ends_with("-asprs-grid.bin")
                 || lower.ends_with("_asprs_grid.bin")
                 || lower == "asprs-grid.bin")
         {
-            asprs_grid_path = Some(path.clone());
+            out.asprs_grid_path = Some(path.clone());
+        } else if out.gpkg_path.is_none() && lower.ends_with(".gpkg") {
+            out.gpkg_path = Some(path.clone());
+        } else if out.csv_path.is_none() && lower.ends_with(".csv") {
+            out.csv_path = Some(path.clone());
         }
     }
-
-    (dxf_path, qa_json_path, receipt_path, asprs_grid_path)
+    out
 }
 
 fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
@@ -676,8 +678,7 @@ where
 
     std::fs::create_dir_all(output_dir)?;
 
-    let (mut dxf_path, mut qa_json_path, mut receipt_path, mut asprs_grid_path) =
-        (None, None, None, None);
+    let mut classified = ClassifiedArtifacts::default();
 
     if let Some(download_url) = body
         .get("download_url")
@@ -700,22 +701,23 @@ where
             // Best-effort cleanup of temporary downloaded archive.
         }
         let extracted = extract_res?;
-        (dxf_path, qa_json_path, receipt_path, asprs_grid_path) =
-            classify_extracted_artifacts(&extracted);
+        classified = classify_extracted_artifacts(&extracted);
     }
 
     let dxf_dest = output_dir.join(format!("{}_{}.dxf", sub.stem, job_id));
     let qa_dest = output_dir.join(format!("{}_{}_qa.json", sub.stem, job_id));
     let receipt_dest = dxf_dest.with_extension("receipt.json");
     let asprs_dest = output_dir.join(format!("{}_{}-asprs-grid.bin", sub.stem, job_id));
+    let gpkg_dest = output_dir.join(format!("{}_{}.gpkg", sub.stem, job_id));
+    let csv_dest = output_dir.join(format!("{}_{}.csv", sub.stem, job_id));
 
-    if dxf_path.is_none() {
-        dxf_path = resolve_or_download_artifact(
+    if classified.dxf_path.is_none() {
+        classified.dxf_path = resolve_or_download_artifact(
             &body, "dxf_path", "dxf_url", &endpoint, is_local, token_ref, &dxf_dest,
         )?;
     }
-    if qa_json_path.is_none() {
-        qa_json_path = resolve_or_download_artifact(
+    if classified.qa_json_path.is_none() {
+        classified.qa_json_path = resolve_or_download_artifact(
             &body,
             "qa_json_path",
             "qa_url",
@@ -725,8 +727,8 @@ where
             &qa_dest,
         )?;
     }
-    if receipt_path.is_none() {
-        receipt_path = resolve_or_download_artifact(
+    if classified.receipt_path.is_none() {
+        classified.receipt_path = resolve_or_download_artifact(
             &body,
             "receipt_path",
             "receipt_url",
@@ -736,8 +738,8 @@ where
             &receipt_dest,
         )?;
     }
-    if asprs_grid_path.is_none() {
-        asprs_grid_path = resolve_or_download_artifact(
+    if classified.asprs_grid_path.is_none() {
+        classified.asprs_grid_path = resolve_or_download_artifact(
             &body,
             "asprs_grid_path",
             "asprs_grid_url",
@@ -747,6 +749,22 @@ where
             &asprs_dest,
         )?;
     }
+    if classified.gpkg_path.is_none() {
+        classified.gpkg_path = resolve_or_download_artifact(
+            &body,
+            "gpkg_path",
+            "gpkg_url",
+            &endpoint,
+            is_local,
+            token_ref,
+            &gpkg_dest,
+        )?;
+    }
+    if classified.csv_path.is_none() {
+        classified.csv_path = resolve_or_download_artifact(
+            &body, "csv_path", "csv_url", &endpoint, is_local, token_ref, &csv_dest,
+        )?;
+    }
 
     Ok(ExtractionArtifacts {
         job_id: job_id.clone(),
@@ -754,10 +772,12 @@ where
         is_local,
         endpoint,
         source_path: input_path.to_path_buf(),
-        dxf_path,
-        qa_json_path,
-        receipt_path,
-        asprs_grid_path,
+        dxf_path: classified.dxf_path,
+        qa_json_path: classified.qa_json_path,
+        receipt_path: classified.receipt_path,
+        asprs_grid_path: classified.asprs_grid_path,
+        gpkg_path: classified.gpkg_path,
+        csv_path: classified.csv_path,
         message: format!(
             "{} completed (job {}) on {} — drafting aid ready for licensed QA review",
             workflow.display_name(),
@@ -903,12 +923,12 @@ pub(crate) mod tests {
             extract_zip_bytes_with_limits(&zip_bytes, &dir, 1024 * 1024, 2 * 1024 * 1024).unwrap();
         assert_eq!(extracted.len(), 5);
 
-        let (dxf, qa, receipt, asprs_grid) = classify_extracted_artifacts(&extracted);
-        assert_eq!(dxf.as_ref().unwrap(), &dir.join("scan.dxf"));
-        assert_eq!(qa.as_ref().unwrap(), &dir.join("scan-qa.json"));
-        assert_eq!(receipt.as_ref().unwrap(), &dir.join("receipt.json"));
+        let c = classify_extracted_artifacts(&extracted);
+        assert_eq!(c.dxf_path.as_ref().unwrap(), &dir.join("scan.dxf"));
+        assert_eq!(c.qa_json_path.as_ref().unwrap(), &dir.join("scan-qa.json"));
+        assert_eq!(c.receipt_path.as_ref().unwrap(), &dir.join("receipt.json"));
         assert_eq!(
-            asprs_grid.as_ref().unwrap(),
+            c.asprs_grid_path.as_ref().unwrap(),
             &dir.join("scan-asprs-grid.bin")
         );
         assert_eq!(
@@ -962,6 +982,65 @@ pub(crate) mod tests {
         ]);
         let err2 = extract_zip_bytes_with_limits(&zip_total, &dir, 1000, 1000).unwrap_err();
         assert!(err2.to_string().contains("size limit"), "got: {}", err2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canopy_zip_preserves_gpkg_csv_trees_json_and_las_deliverables() {
+        let dir = std::env::temp_dir().join(format!("pcc_canopy_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let zip_bytes = build_test_zip(&[
+            (
+                "trees.dxf",
+                b"0\nSECTION\n0\nEOF\n",
+                ZIP_METHOD_DEFLATE,
+                false,
+            ),
+            ("trees.gpkg", b"SQLite format 3\0", ZIP_METHOD_STORED, false),
+            (
+                "trees.csv",
+                b"tree_id,height_m\n1,24.5\n",
+                ZIP_METHOD_DEFLATE,
+                false,
+            ),
+            (
+                "trees.json",
+                br#"{"trees":[{"id":1}]}"#,
+                ZIP_METHOD_DEFLATE,
+                false,
+            ),
+            (
+                "classified.las",
+                b"LASF_CANOPY_14",
+                ZIP_METHOD_STORED,
+                false,
+            ),
+            ("receipt.json", br#"{"ok":true}"#, ZIP_METHOD_DEFLATE, false),
+        ]);
+        let extracted =
+            extract_zip_bytes_with_limits(&zip_bytes, &dir, 1024 * 1024, 4 * 1024 * 1024).unwrap();
+        let classified = classify_extracted_artifacts(&extracted);
+
+        assert_eq!(
+            classified.dxf_path.as_deref(),
+            Some(dir.join("trees.dxf").as_path())
+        );
+        assert_eq!(
+            classified.gpkg_path.as_deref(),
+            Some(dir.join("trees.gpkg").as_path())
+        );
+        assert_eq!(
+            classified.csv_path.as_deref(),
+            Some(dir.join("trees.csv").as_path())
+        );
+        assert_eq!(
+            classified.receipt_path.as_deref(),
+            Some(dir.join("receipt.json").as_path())
+        );
+        assert!(dir.join("trees.json").is_file());
+        assert!(dir.join("classified.las").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -49,14 +49,16 @@ pub use measure::{
     PointMeasurement,
 };
 pub use nilabs::{
-    adapt_local, build_adapt_payload_from_qa, build_batch_items, list_local_adapters,
+    adapt_local, build_adapt_payload_from_qa, build_batch_items, detect_local_engine_launcher,
+    detect_local_engine_launcher_in, fetch_local_adapters, list_local_adapters,
     preflight_narrow_ai, probe_engine_health, request_cloud_otp, run_batch_fifo,
-    run_narrow_ai_extraction, sanitize_adapter_name, submit_narrow_ai_job, validate_engine_url,
-    verify_cloud_otp, AdaptGateRefusal, AdaptMetrics, AdaptOutcome, AdaptRequest, AdaptSuccess,
-    AdapterList, BatchItemState, BatchQueueItem, BgKlDrift, EngineHealth, ExtractionArtifacts,
-    ExtractionProgress, NarrowAiConfig, NarrowAiJobOutcome, NarrowAiPreflight, NarrowAiTarget,
-    NarrowAiWorkflow, OtpRequestOutcome, OtpVerifyOutcome, CLOUD_PACKS_URL,
-    DEFAULT_CLOUD_ENGINE_URL, DEFAULT_LOCAL_ENGINE_URL, LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
+    run_narrow_ai_extraction, sanitize_adapter_name, spawn_local_engine, submit_narrow_ai_job,
+    validate_engine_url, verify_cloud_otp, AdaptGateRefusal, AdaptMetrics, AdaptOutcome,
+    AdaptRequest, AdaptSuccess, AdapterList, AdapterListResponse, BatchItemState, BatchQueueItem,
+    BgKlDrift, EngineHealth, ExtractionArtifacts, ExtractionProgress, NarrowAiConfig,
+    NarrowAiJobOutcome, NarrowAiPreflight, NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome,
+    OtpVerifyOutcome, CLOUD_PACKS_URL, DEFAULT_CLOUD_ENGINE_URL, DEFAULT_LOCAL_ENGINE_URL,
+    LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 

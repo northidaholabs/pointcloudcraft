@@ -88,6 +88,7 @@ struct PccApp {
     palette_query: String,
     show_copilot: bool,
     show_narrow_ai: bool,
+    show_mcp_connect: bool,
     extract_tab: ExtractTab,
     pending_prior_artifacts: Option<ExtractionArtifacts>,
     queued_artifacts_for_cloud: Option<(PathBuf, Option<String>, ExtractionArtifacts)>,
@@ -279,6 +280,7 @@ impl PccApp {
             palette_query: String::new(),
             show_copilot: false,
             show_narrow_ai: false,
+            show_mcp_connect: false,
             extract_tab: ExtractTab::Single,
             pending_prior_artifacts: None,
             queued_artifacts_for_cloud: None,
@@ -342,6 +344,7 @@ impl PccApp {
             last_camera_interaction: None,
             fps_ema: 60.0,
         };
+        app.local_adapt.detected_launcher = pcc_core::detect_local_engine_launcher();
         app.refresh_inventory();
         if let Some(path) = initial_path {
             app.load_cloud_path(path);
@@ -511,6 +514,9 @@ impl eframe::App for PccApp {
         // Narrow AI Extraction Drawer (Corridor Linework AI + Canopy & Tree AI)
         self.draw_extract_window(ctx);
 
+        // Connect AI Agent (MCP) Modal
+        self.draw_mcp_connect_window(ctx);
+
         // Cmd/Ctrl+K Unified Command Palette & AI Copilot
         self.draw_command_palette(ctx);
 
@@ -528,6 +534,8 @@ impl eframe::App for PccApp {
             || self.narrow_ai_rx.is_some()
             || self.narrow_ai_health_rx.is_some()
             || self.local_adapt.in_flight.is_some()
+            || self.local_adapt.adapters_rx.is_some()
+            || self.local_adapt.starting_engine_since.is_some()
             || self.cloud_otp_rx.is_some()
             || self.batch_rx.is_some()
             || self.pick_batch_files_rx.is_some()
@@ -640,6 +648,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         palette_query: String::new(),
         show_copilot: false,
         show_narrow_ai: false,
+        show_mcp_connect: false,
         extract_tab: ExtractTab::Single,
         pending_prior_artifacts: None,
         queued_artifacts_for_cloud: None,

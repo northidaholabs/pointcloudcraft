@@ -32,6 +32,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "slice",
     "qa",
     "extract",
+    "Connect AI Agent (MCP)",
     "Processed History (Recent AI Runs)",
     "guide",
     "view:top",
@@ -234,6 +235,8 @@ impl PccApp {
             self.show_narrow_ai = true;
             self.refresh_inventory();
             self.refresh_narrow_ai_health();
+        } else if c == "connect ai agent (mcp)" || c == "mcp" {
+            self.show_mcp_connect = true;
         } else if c == "processed history (recent ai runs)" || c == "history" {
             self.show_narrow_ai = true;
             self.extract_tab = ExtractTab::History;

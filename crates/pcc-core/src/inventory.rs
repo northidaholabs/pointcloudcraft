@@ -56,6 +56,8 @@ impl ProcessedRunRecord {
             qa_json_path: self.qa_json_path.clone().filter(|p| p.is_file()),
             receipt_path: self.receipt_path.clone().filter(|p| p.is_file()),
             asprs_grid_path: self.asprs_grid_path.clone().filter(|p| p.is_file()),
+            gpkg_path: None,
+            csv_path: None,
             message: format!("Loaded prior {} results", label),
         }
     }
@@ -391,6 +393,8 @@ pub fn discover_sibling_artifacts(
         qa_json_path,
         receipt_path,
         asprs_grid_path,
+        gpkg_path: None,
+        csv_path: None,
         message: format!("Loaded prior {} results", workflow.display_name()),
     })
 }

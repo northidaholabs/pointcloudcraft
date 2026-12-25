@@ -72,9 +72,13 @@ impl PccApp {
                     "profile_depth": self.profile_depth,
                     "profile_sync_3d": self.profile_sync_3d,
                     "show_extract": self.show_narrow_ai,
+                    "show_mcp_connect": self.show_mcp_connect,
                     "show_palette": self.show_palette,
                     "show_guide": self.show_guide,
                     "show_profile": self.show_profile,
+                    "active_adapter": self.local_adapt.active_adapter,
+                    "available_adapters": self.local_adapt.available_adapters,
+                    "last_local_job_id": self.local_adapt.last_local_job_id,
                     "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
                     "qa_flags": self.qa_queue.flags,
                 }))
@@ -354,6 +358,7 @@ impl PccApp {
             }
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),
+            "pcc.adapt" => self.handle_rpc_adapt(id, params),
             "pcc.ui" => self.handle_rpc_ui(id, params, None),
             _ => err(-32601, "Method not found"),
         }

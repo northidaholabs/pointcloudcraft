@@ -1,7 +1,7 @@
 pub use crate::nilabs_adapt::{
-    adapt_local, build_adapt_payload_from_qa, list_local_adapters, sanitize_adapter_name,
-    AdaptGateRefusal, AdaptMetrics, AdaptOutcome, AdaptRequest, AdaptSuccess, AdapterList,
-    BgKlDrift,
+    adapt_local, build_adapt_payload_from_qa, fetch_local_adapters, list_local_adapters,
+    sanitize_adapter_name, AdaptGateRefusal, AdaptMetrics, AdaptOutcome, AdaptRequest,
+    AdaptSuccess, AdapterList, AdapterListResponse, BgKlDrift,
 };
 pub use crate::nilabs_batch::{
     build_batch_items, preflight_narrow_ai, run_batch_fifo, BatchItemState, BatchQueueItem,
@@ -50,7 +50,9 @@ impl NarrowAiWorkflow {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Corridor => "3D curbs, road edges, striping & poles -> R12 DXF + QA",
-            Self::Canopy => "Individual tree crowns, trunks & heights -> 3D DXF + CSV",
+            Self::Canopy => {
+                "Individual tree crowns & dead snags -> GeoPackage, CSV, LAS 1.4 & 3D DXF"
+            }
         }
     }
 
@@ -318,7 +320,70 @@ pub struct ExtractionArtifacts {
     pub qa_json_path: Option<PathBuf>,
     pub receipt_path: Option<PathBuf>,
     pub asprs_grid_path: Option<PathBuf>,
+    #[serde(default)]
+    pub gpkg_path: Option<PathBuf>,
+    #[serde(default)]
+    pub csv_path: Option<PathBuf>,
     pub message: String,
+}
+
+/// Detect an installed local engine binary (`corridor-server`, `nilabs-server`, or `nilabs`)
+/// in `search_dirs` and return `(program_path, args)` suitable for launching the local server.
+pub fn detect_local_engine_launcher_in(search_dirs: &[PathBuf]) -> Option<(String, Vec<String>)> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("corridor-server", &[]),
+        ("nilabs-server", &[]),
+        ("nilabs", &["serve"]),
+    ];
+    for &(bin_name, args) in candidates {
+        for dir in search_dirs {
+            let p = dir.join(bin_name);
+            if p.is_file() {
+                return Some((
+                    p.to_string_lossy().into_owned(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{}.exe", bin_name));
+                if exe.is_file() {
+                    return Some((
+                        exe.to_string_lossy().into_owned(),
+                        args.iter().map(|s| (*s).to_string()).collect(),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detect an installed local engine launcher by checking `PATH`, `$HOME/.local/bin`,
+/// and `$HOME/.nilabs/bin`.
+pub fn detect_local_engine_launcher() -> Option<(String, Vec<String>)> {
+    let mut dirs = Vec::new();
+    if let Some(path_os) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_os));
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = PathBuf::from(home);
+        dirs.push(home_path.join(".local").join("bin"));
+        dirs.push(home_path.join(".nilabs").join("bin"));
+    }
+    detect_local_engine_launcher_in(&dirs)
+}
+
+/// Spawn a detected local engine launcher detached in the background with stdio nulled.
+pub fn spawn_local_engine(program: &str, args: &[String]) -> Result<()> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| PccError::EngineUnavailable(format!("Failed to start {}: {}", program, e)))?;
+    Ok(())
 }
 
 fn validate_email(email: &str) -> Result<String> {
@@ -1406,5 +1471,33 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_in);
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn canopy_subtitle_and_local_engine_launcher_detection() {
+        assert_eq!(
+            NarrowAiWorkflow::Canopy.subtitle(),
+            "Individual tree crowns & dead snags -> GeoPackage, CSV, LAS 1.4 & 3D DXF"
+        );
+        let dir = std::env::temp_dir().join(format!("pcc_launcher_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(detect_local_engine_launcher_in(std::slice::from_ref(&dir)).is_none());
+
+        let nilabs_bin = dir.join("nilabs");
+        std::fs::write(&nilabs_bin, b"#!/bin/sh\n").unwrap();
+        let found = detect_local_engine_launcher_in(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(found.0, nilabs_bin.to_string_lossy());
+        assert_eq!(found.1, vec!["serve".to_string()]);
+
+        // corridor-server takes precedence over nilabs when present.
+        let cs_bin = dir.join("corridor-server");
+        std::fs::write(&cs_bin, b"#!/bin/sh\n").unwrap();
+        let found2 = detect_local_engine_launcher_in(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(found2.0, cs_bin.to_string_lossy());
+        assert!(found2.1.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
