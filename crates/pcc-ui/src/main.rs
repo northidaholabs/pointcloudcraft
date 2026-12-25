@@ -1,3 +1,4 @@
+mod adapt_bridge;
 mod ai_bridge;
 mod control_server;
 mod inventory_bridge;
@@ -12,6 +13,7 @@ mod theme;
 mod viewport;
 mod workspace;
 
+use adapt_bridge::LocalAdaptState;
 use ai_bridge::{CloudOtpEvent, ExternalAgentActivity, NarrowAiWorkerEvent};
 use control_server::{spawn_control_server, ControlEnvelope};
 use eframe::egui;
@@ -20,8 +22,8 @@ use palette::GuideStep;
 use panels::extract::ExtractTab;
 use pcc_core::{
     control_port_from_env, BatchQueueItem, CloudPointGpu, CopilotConfig, CopilotPlan, DxfDocument,
-    DxfPoint3d, DxfPolyline3d, ExtractionArtifacts, FeatureReviewStatus, NarrowAiConfig,
-    PointCloud, PointMeasurement, ProcessedRunRecord, QaQueue, QaStatus,
+    DxfPoint3d, DxfPolyline3d, EngineHealth, ExtractionArtifacts, FeatureReviewStatus,
+    NarrowAiConfig, PointCloud, PointMeasurement, ProcessedRunRecord, QaQueue, QaStatus,
 };
 use pcc_render::{ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, SliceBox};
 use profile::{InFlightProfile, ProfileCacheKey, ProfileSample};
@@ -93,7 +95,8 @@ struct PccApp {
     inventory_runs: Vec<ProcessedRunRecord>,
     narrow_ai_config: NarrowAiConfig,
     narrow_ai_local_ready: bool,
-    narrow_ai_health_rx: Option<Receiver<bool>>,
+    narrow_ai_health_rx: Option<Receiver<EngineHealth>>,
+    local_adapt: LocalAdaptState,
     narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
     narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
@@ -284,6 +287,7 @@ impl PccApp {
             narrow_ai_config: NarrowAiConfig::from_env(),
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
+            local_adapt: LocalAdaptState::default(),
             narrow_ai_rx: None,
             narrow_ai_cancel: None,
             narrow_ai_started: None,
@@ -361,6 +365,7 @@ impl eframe::App for PccApp {
         self.poll_background_profile();
         self.poll_background_copilot();
         self.poll_background_narrow_ai();
+        self.poll_background_adapt();
         self.poll_control_requests(ctx);
 
         // Drag-and-drop .las/.laz directly onto the window
@@ -522,6 +527,7 @@ impl eframe::App for PccApp {
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()
             || self.narrow_ai_health_rx.is_some()
+            || self.local_adapt.in_flight.is_some()
             || self.cloud_otp_rx.is_some()
             || self.batch_rx.is_some()
             || self.pick_batch_files_rx.is_some()
@@ -642,6 +648,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         narrow_ai_config: NarrowAiConfig::from_env(),
         narrow_ai_local_ready: false,
         narrow_ai_health_rx: None,
+        local_adapt: LocalAdaptState::default(),
         narrow_ai_rx: None,
         narrow_ai_cancel: None,
         narrow_ai_started: None,

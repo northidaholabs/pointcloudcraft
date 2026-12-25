@@ -153,6 +153,7 @@ impl PccApp {
             .small()
             .color(theme::ACCENT_EMERALD),
         );
+        self.draw_active_adapter_badge(ui);
         ui.add_space(6.0);
         for wf in NarrowAiWorkflow::ALL {
             let out = theme::card_frame(Some(theme::BORDER_SUBTLE))

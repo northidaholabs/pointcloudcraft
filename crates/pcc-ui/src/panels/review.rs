@@ -345,6 +345,7 @@ impl PccApp {
                             self.focus_active_qa();
                         }
                     });
+                    self.draw_local_adapt_section(ui);
                 } else {
                     // All Features Punchcard Tab
                     let summary = self.layer_punchcard_summary();

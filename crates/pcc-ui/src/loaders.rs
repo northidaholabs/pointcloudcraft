@@ -87,6 +87,7 @@ impl PccApp {
                 };
                 self.pending_gpu_upload = Some(Arc::clone(&c.points));
                 self.qa_queue = QaQueue::default();
+                self.local_adapt.reset_for_new_cloud();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
                 self.pending_prior_artifacts = None;
@@ -169,6 +170,7 @@ impl PccApp {
                         max: bounds.max_local,
                     };
                     self.qa_queue = QaQueue::default();
+                    self.local_adapt.reset_for_new_cloud();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
                     self.pending_prior_artifacts = None;

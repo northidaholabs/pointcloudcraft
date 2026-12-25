@@ -1,3 +1,8 @@
+pub use crate::nilabs_adapt::{
+    adapt_local, build_adapt_payload_from_qa, list_local_adapters, sanitize_adapter_name,
+    AdaptGateRefusal, AdaptMetrics, AdaptOutcome, AdaptRequest, AdaptSuccess, AdapterList,
+    BgKlDrift,
+};
 pub use crate::nilabs_batch::{
     build_batch_items, preflight_narrow_ai, run_batch_fifo, BatchItemState, BatchQueueItem,
     NarrowAiPreflight,
@@ -94,7 +99,9 @@ pub struct NarrowAiConfig {
     pub local_url: String,
     pub cloud_url: String,
     pub token: Option<String>,
+    pub local_token: Option<String>,
     pub target: NarrowAiTarget,
+    pub adapter: Option<String>,
 }
 
 impl Default for NarrowAiConfig {
@@ -116,11 +123,23 @@ impl NarrowAiConfig {
         let token = std::env::var("PCC_NILABS_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let local_token = std::env::var("PCC_NILABS_LOCAL_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("NILABS_SERVER_TOKEN").ok())
+            .or_else(|| {
+                std::env::var("NILABS_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().starts_with("nilc_"))
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             local_url,
             cloud_url,
             token,
+            local_token,
             target: NarrowAiTarget::Local,
+            adapter: None,
         }
     }
 
@@ -145,6 +164,8 @@ pub struct EngineHealth {
     pub is_local: bool,
     pub endpoint: String,
     pub version: Option<String>,
+    #[serde(default)]
+    pub active_adapter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,16 +257,23 @@ pub fn probe_engine_health(base_url: &str, is_local: bool) -> EngineHealth {
         .new_agent();
     match agent.get(&health_url).call() {
         Ok(mut resp) => {
-            let version = resp
-                .body_mut()
-                .read_json::<Value>()
-                .ok()
+            let body = resp.body_mut().read_json::<Value>().ok();
+            let version = body
+                .as_ref()
                 .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from));
+            let active_adapter = body.as_ref().and_then(|v| {
+                v.get("adapter")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
             EngineHealth {
                 reachable: true,
                 is_local,
                 endpoint,
                 version,
+                active_adapter,
             }
         }
         Err(_) => EngineHealth {
@@ -253,6 +281,7 @@ pub fn probe_engine_health(base_url: &str, is_local: bool) -> EngineHealth {
             is_local,
             endpoint,
             version: None,
+            active_adapter: None,
         },
     }
 }
@@ -468,14 +497,27 @@ pub(crate) fn post_narrow_ai_job(
             obj.insert("local_path".into(), json!(input_path.to_string_lossy()));
         }
     }
+    if let Some(adapt) = cfg
+        .adapter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("options".into(), json!({ "adapter": adapt }));
+        }
+    }
     let mut req = agent
         .post(&jobs_url)
         .header("User-Agent", "pointcloudcraft/0.6");
     // Only send cloud Bearer tokens to cloud endpoints; never leak nilc_ tokens to local engine.
-    if !is_local {
-        if let Some(tok) = &cfg.token {
-            req = req.header("Authorization", format!("Bearer {}", tok));
-        }
+    let auth_tok = if is_local {
+        cfg.local_token.as_deref()
+    } else {
+        cfg.token.as_deref()
+    };
+    if let Some(tok) = auth_tok {
+        req = req.header("Authorization", format!("Bearer {}", tok));
     }
     let mut resp = req.send_json(payload).map_err(|e| {
         PccError::InvalidData(format!(
@@ -603,7 +645,9 @@ mod tests {
             local_url: "http://127.0.0.1:1/api/corridor".to_string(),
             cloud_url: format!("http://127.0.0.1:{}/api/corridor", cloud_port),
             token: Some("nilc_test_token".to_string()),
+            local_token: None,
             target: NarrowAiTarget::Local,
+            adapter: None,
         };
         let err = submit_narrow_ai_job(&cfg, NarrowAiWorkflow::Corridor, &tmp).unwrap_err();
         assert!(
@@ -811,7 +855,9 @@ mod tests {
             local_url: "http://127.0.0.1:1/api/corridor".to_string(),
             cloud_url: base,
             token: Some(otp_ver.token),
+            local_token: None,
             target: NarrowAiTarget::Cloud,
+            adapter: None,
         };
         let cancel = AtomicBool::new(false);
         let mut stages = Vec::new();
@@ -922,7 +968,9 @@ mod tests {
             local_url: "http://127.0.0.1:1/api/corridor".into(),
             cloud_url: base,
             token: Some("nilc_tok".into()),
+            local_token: None,
             target: NarrowAiTarget::Cloud,
+            adapter: None,
         };
         let cancel = AtomicBool::new(false);
         let err1 = run_narrow_ai_extraction(
@@ -1018,7 +1066,9 @@ mod tests {
             local_url: format!("http://127.0.0.1:{}/api/corridor", port),
             cloud_url: DEFAULT_CLOUD_ENGINE_URL.to_string(),
             token: None,
+            local_token: None,
             target: NarrowAiTarget::Local,
+            adapter: None,
         };
         let outcome = submit_narrow_ai_job(&cfg, NarrowAiWorkflow::Canopy, &tmp).unwrap();
         assert_eq!(outcome.job_id, "job_test_42");
@@ -1045,7 +1095,9 @@ mod tests {
             local_url: "http://127.0.0.1:1/api/corridor".into(),
             cloud_url: DEFAULT_CLOUD_ENGINE_URL.into(),
             token: None,
+            local_token: None,
             target: NarrowAiTarget::Local,
+            adapter: None,
         };
         let cancel = AtomicBool::new(false);
         let mut updates = 0usize;
@@ -1068,7 +1120,9 @@ mod tests {
             local_url: "http://127.0.0.1:1/api/corridor".into(),
             cloud_url: DEFAULT_CLOUD_ENGINE_URL.into(),
             token: None,
+            local_token: None,
             target: NarrowAiTarget::Local,
+            adapter: None,
         };
         let cancel = AtomicBool::new(false);
         let done = run_batch_fifo(&cfg, items, &cancel, |it| {
@@ -1295,7 +1349,9 @@ mod tests {
             local_url: base,
             cloud_url: DEFAULT_CLOUD_ENGINE_URL.to_string(),
             token: Some("nilc_should_not_leak_to_local".to_string()),
+            local_token: None,
             target: NarrowAiTarget::Local,
+            adapter: None,
         };
         let cancel = AtomicBool::new(false);
         let mut stages = Vec::new();
