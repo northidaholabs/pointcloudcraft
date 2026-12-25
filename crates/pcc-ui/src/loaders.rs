@@ -370,7 +370,9 @@ impl PccApp {
                 .set_file_name("pointcloudcraft_export.dxf")
                 .add_filter("AutoCAD 3D DXF", &["dxf"])
                 .save_file();
-            let _ = tx.send(out_path);
+            if tx.send(out_path).is_err() {
+                // UI closed before save dialog returned.
+            }
         });
     }
 
@@ -451,7 +453,9 @@ impl PccApp {
                         .to_string_lossy()
                 ))
             })();
-            let _ = tx.send(res);
+            if tx.send(res).is_err() {
+                // UI closed before background export finished.
+            }
         });
     }
 
