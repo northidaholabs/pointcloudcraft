@@ -205,7 +205,7 @@ impl PccApp {
         let (tx, rx) = mpsc::channel();
         self.narrow_ai_health_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(probe_engine_health(&url, true).reachable);
+            let _ = tx.send(probe_engine_health(&url, true));
         });
     }
 
@@ -265,6 +265,9 @@ impl PccApp {
         let mut cfg = self.narrow_ai_config.clone();
         if let Some(t) = target_override {
             cfg.target = t;
+        }
+        if self.local_adapt.use_base_weights_only {
+            cfg.adapter = Some("none".to_string());
         }
         let out_dir = path
             .parent()
@@ -514,6 +517,13 @@ impl PccApp {
             Instant::now(),
         ));
 
+        if artifacts.is_local
+            && artifacts.workflow == NarrowAiWorkflow::Corridor
+            && artifacts.job_id != "local-reload"
+        {
+            self.local_adapt.last_local_job_id = Some(artifacts.job_id.clone());
+        }
+
         if artifacts.job_id != "local-reload" && !artifacts.source_path.as_os_str().is_empty() {
             let attested_sha = submitted_input_sha256.or_else(|| self.cloud.input_sha256.clone());
             self.record_extraction_in_inventory(
@@ -543,6 +553,9 @@ impl PccApp {
         let mut cfg = self.narrow_ai_config.clone();
         if let Some(t) = target_override {
             cfg.target = t;
+        }
+        if self.local_adapt.use_base_weights_only {
+            cfg.adapter = Some("none".to_string());
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -649,8 +662,11 @@ impl PccApp {
         }
         if let Some(rx) = &self.narrow_ai_health_rx {
             match rx.try_recv() {
-                Ok(ready) => {
-                    self.narrow_ai_local_ready = ready;
+                Ok(health) => {
+                    self.narrow_ai_local_ready = health.reachable;
+                    if health.reachable {
+                        self.local_adapt.active_adapter = health.active_adapter;
+                    }
                     self.narrow_ai_health_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {

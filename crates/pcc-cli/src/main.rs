@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use pcc_core::{
-    audit_scan, build_batch_items, control_port_from_env, default_inventory_path,
-    normalize_control_method, parse_ctl_params, run_batch_fifo, send_control_request,
-    BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, PointCloud,
-    ProcessedInventory, QaQueue, Receipt,
+    adapt_local, audit_scan, build_batch_items, control_port_from_env, default_inventory_path,
+    normalize_control_method, parse_ctl_params, run_batch_fifo, send_control_request, AdaptOutcome,
+    AdaptRequest, BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow,
+    PointCloud, ProcessedInventory, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -64,6 +64,27 @@ enum Commands {
         /// Maximum number of recent runs to return
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Fine-tune a local corridor adapter from reviewed QA decisions (zero cloud upload)
+    Adapt {
+        /// Path to PointCloudCraft receipt.json containing Accepted/Rejected qa_decisions
+        #[arg(long)]
+        receipt: PathBuf,
+        /// Existing local corridor job_id (mutually exclusive with --cloud)
+        #[arg(long)]
+        job_id: Option<String>,
+        /// Explicit local .las/.laz point cloud path (mutually exclusive with --job-id)
+        #[arg(long)]
+        cloud: Option<PathBuf>,
+        /// Optional qa_flags.json matching the receipt decisions
+        #[arg(long)]
+        qa_flags: Option<PathBuf>,
+        /// Optional adapter name (^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$)
+        #[arg(long)]
+        name: Option<String>,
+        /// Save the adapter without activating it as the local engine default
+        #[arg(long)]
+        no_activate: bool,
     },
     /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
     Mcp,
@@ -177,6 +198,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "runs": runs,
                 }))?
             );
+        }
+        Commands::Adapt {
+            receipt,
+            job_id,
+            cloud,
+            qa_flags,
+            name,
+            no_activate,
+        } => {
+            if job_id.is_none() && cloud.is_none() {
+                return Err("Either --job-id or --cloud is required".into());
+            }
+            let receipt_val: Value = serde_json::from_str(&std::fs::read_to_string(&receipt)?)?;
+            let qa_flags_val = match qa_flags {
+                Some(p) => Some(serde_json::from_str::<Value>(&std::fs::read_to_string(
+                    &p,
+                )?)?),
+                None => None,
+            };
+            let req = AdaptRequest {
+                job_id,
+                cloud_path: cloud.map(|p| p.display().to_string()),
+                receipt: receipt_val,
+                qa_flags: qa_flags_val,
+                adapter_name: name,
+                activate: !no_activate,
+            };
+            let cfg = NarrowAiConfig::from_env();
+            let outcome = adapt_local(&cfg, &req)?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            if matches!(outcome, AdaptOutcome::GateRefused(_)) {
+                return Err("Local adaptation refused by non-regression safety gate".into());
+            }
         }
         Commands::Mcp => run_mcp_stdio()?,
     }

@@ -65,8 +65,8 @@ fn download_url_to_path(
     let mut req = agent
         .get(&full_url)
         .header("User-Agent", "pointcloudcraft/0.6");
-    // Only attach Bearer token when talking to cloud AND origin matches the API endpoint.
-    if !is_local && same_origin(&full_url, endpoint) {
+    // Only attach Bearer token when origin matches the API endpoint (never to cross-origin CDN URLs).
+    if same_origin(&full_url, endpoint) {
         if let Some(tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
@@ -509,7 +509,11 @@ where
     let sub = post_narrow_ai_job(cfg, workflow, input_path)?;
     let endpoint = sub.endpoint;
     let is_local = sub.is_local;
-    let token_ref = if is_local { None } else { cfg.token.as_deref() };
+    let token_ref = if is_local {
+        cfg.local_token.as_deref()
+    } else {
+        cfg.token.as_deref()
+    };
     let mut body = sub.body;
     let raw_job_id = body
         .get("job_id")
@@ -565,11 +569,16 @@ where
             inner: file,
             cancel,
         };
-        let upload_res = upload_agent
+        let mut upload_req = upload_agent
             .put(&upload_url)
             .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", sub.size_bytes.to_string())
-            .send(ureq::SendBody::from_reader(&mut reader));
+            .header("Content-Length", sub.size_bytes.to_string());
+        if is_local && same_origin(&upload_url, &endpoint) {
+            if let Some(tok) = token_ref {
+                upload_req = upload_req.header("Authorization", format!("Bearer {}", tok));
+            }
+        }
+        let upload_res = upload_req.send(ureq::SendBody::from_reader(&mut reader));
         if cancel.load(Ordering::Relaxed) {
             send_cancel_best_effort(&endpoint, &job_id, is_local, token_ref);
             return Err(PccError::Cancelled(format!("Job {} cancelled", job_id)));
