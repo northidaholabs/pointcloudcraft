@@ -457,7 +457,7 @@ impl PccApp {
                 } else {
                     self.overlay_dxf = Some(DxfDocument {
                         polylines: pls,
-                        points: Vec::new(),
+                        ..DxfDocument::default()
                     });
                 }
             }
@@ -487,7 +487,7 @@ impl PccApp {
         };
         let mut temp_doc = DxfDocument {
             polylines,
-            points: Vec::new(),
+            ..DxfDocument::default()
         };
         let out = op(&mut temp_doc).map_err(|e| e.to_string())?;
         self.push_undo_snapshot();
@@ -543,7 +543,7 @@ impl PccApp {
             PolylineEditTarget::Drafted => {
                 let temp = DxfDocument {
                     polylines: self.drafted_polylines.clone(),
-                    points: Vec::new(),
+                    ..DxfDocument::default()
                 };
                 find_nearest_same_layer_polyline(&temp, poly_idx)
             }

@@ -198,6 +198,10 @@ pub struct Receipt {
     pub qa_accepted: usize,
     pub qa_rejected: usize,
     pub qa_decisions: Vec<QaDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licensed_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_id: Option<String>,
 }
 
 /// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
@@ -252,6 +256,26 @@ impl Receipt {
         receipt_path: &Path,
         model_version: &str,
     ) -> Result<Self> {
+        Self::build_and_write_with_model_and_license(
+            cloud,
+            output_dxf,
+            qa,
+            receipt_path,
+            model_version,
+            None,
+            None,
+        )
+    }
+
+    pub fn build_and_write_with_model_and_license(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+        model_version: &str,
+        licensed_to: Option<&str>,
+        license_id: Option<&str>,
+    ) -> Result<Self> {
         let input_sha256 = cloud.input_sha256.clone();
         let output_sha256 = sha256_file(output_dxf)?;
         let (qa_pending, qa_accepted, qa_rejected) = qa.counts();
@@ -289,6 +313,8 @@ impl Receipt {
             qa_accepted,
             qa_rejected,
             qa_decisions,
+            licensed_to: licensed_to.map(str::to_string),
+            license_id: license_id.map(str::to_string),
         };
         let json = serde_json::to_string_pretty(&receipt)?;
         std::fs::write(receipt_path, json)?;

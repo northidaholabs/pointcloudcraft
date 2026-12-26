@@ -9,76 +9,26 @@ use crate::bev::{
     build_bev_scene_from_cloud, build_bev_scene_from_las_path_scaled,
     build_channels_with_intensity_mask, build_tiles, meters_per_linear_unit, TILE,
 };
-use crate::native_vectorize::{vectorize_bev_outputs, NativeVectorSummary, NUM_PROBS};
+use crate::license::VerifiedLicense;
+use crate::native_vectorize::{vectorize_bev_outputs_with_license, NativeVectorSummary, NUM_PROBS};
 use crate::nilabs::{ExtractionArtifacts, ExtractionProgress, NarrowAiWorkflow};
-use crate::qa::sha256_file;
 use crate::sensor_profile::{
     detect_sensor_profile_scene, ResolvedProfile, SensorProfile, SensorProfileDecision,
 };
 use crate::{PccError, PointCloud, Result};
-use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use crate::nilm::{
+    decrypt_verified_bundle_in_memory, load_and_verify_manifest, load_and_verify_manifest_with_key,
+    ModelManifest, OnnxModelEntry, VerifiedModelBundle, DEFAULT_GROUND_ONNX, DEFAULT_VERT_ONNX,
+};
 pub use crate::sensor_profile::{
     discover_native_model_dir, discover_native_model_dir_exact,
     discover_native_model_dir_for_profile, platform_model_data_dir,
     platform_model_data_dir_for_profile, platform_models_root_dir, MANIFEST_FILENAME,
 };
-pub const DEFAULT_GROUND_ONNX: &str = "corridor-ground.onnx";
-pub const DEFAULT_VERT_ONNX: &str = "corridor-vert.onnx";
 const INFER_BATCH_SIZE: usize = 4;
-
-/// Per-model file entry inside `model-manifest.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OnnxModelEntry {
-    pub file: String,
-    pub sha256: String,
-    #[serde(default)]
-    pub in_channels: Option<usize>,
-    #[serde(default)]
-    pub out_channels: Option<usize>,
-}
-
-/// Parsed `model-manifest.json` describing a native ONNX corridor bundle.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelManifest {
-    #[serde(default)]
-    pub schema: String,
-    #[serde(default = "default_manifest_version")]
-    pub version: String,
-    #[serde(default)]
-    pub profile: Option<String>,
-    #[serde(default = "default_true")]
-    pub include_rgb: bool,
-    #[serde(default = "default_true")]
-    pub include_phys: bool,
-    #[serde(default)]
-    pub include_intensity_mask: bool,
-    /// True when ONNX graphs already include Softmax (ground) / Sigmoid (vertical) outputs
-    /// (always true for `nilabs-corridor-onnx/v1`).
-    #[serde(default = "default_true")]
-    pub outputs_are_probabilities: bool,
-    pub ground: OnnxModelEntry,
-    pub vertical: OnnxModelEntry,
-}
-
-fn default_manifest_version() -> String {
-    "corridor-native-onnx".to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Verified local ONNX model bundle ready for inference.
-#[derive(Debug, Clone)]
-pub struct VerifiedModelBundle {
-    pub dir: PathBuf,
-    pub manifest: ModelManifest,
-    pub ground_path: PathBuf,
-    pub vertical_path: PathBuf,
-}
 
 /// Result of a completed native ONNX extraction run.
 #[derive(Debug, Clone)]
@@ -90,201 +40,6 @@ pub struct NativeExtractionResult {
     pub profile_decision: SensorProfileDecision,
     pub active_profile: ResolvedProfile,
     pub fallback_note: Option<String>,
-}
-
-/// Parse `model-manifest.json` (accepting canonical nested or flat Track A schemas).
-fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
-    if let Ok(m) = serde_json::from_str::<ModelManifest>(raw) {
-        return Ok(m);
-    }
-    let val: serde_json::Value = serde_json::from_str(raw)?;
-    let schema = val
-        .get("schema")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let version = val
-        .get("version")
-        .or_else(|| val.get("model_version"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("corridor-native-onnx")
-        .to_string();
-    let profile = val
-        .get("profile")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let include_rgb = val
-        .get("include_rgb")
-        .or_else(|| val.get("rgb"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let include_phys = val
-        .get("include_phys")
-        .or_else(|| val.get("phys"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let include_intensity_mask = val
-        .get("include_intensity_mask")
-        .or_else(|| val.get("intensity_mask"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let outputs_are_probabilities = val
-        .get("outputs_are_probabilities")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    let models_obj = val.get("models").unwrap_or(&val);
-    let ground_file = models_obj
-        .get("ground")
-        .and_then(|g| g.get("file").or_else(|| g.get("filename")))
-        .or_else(|| val.get("ground_onnx"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_GROUND_ONNX)
-        .to_string();
-    let ground_sha = models_obj
-        .get("ground")
-        .and_then(|g| g.get("sha256"))
-        .or_else(|| val.get("ground_sha256"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| PccError::InvalidData("model-manifest.json missing ground sha256".into()))?
-        .to_string();
-    let ground_in = models_obj
-        .get("ground")
-        .and_then(|g| g.get("in_channels"))
-        .or_else(|| val.get("ground_in_channels"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-    let ground_out = models_obj
-        .get("ground")
-        .and_then(|g| g.get("out_channels").or_else(|| g.get("outputs")))
-        .or_else(|| val.get("ground_outputs"))
-        .or_else(|| val.get("ground_out_channels"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-
-    let vert_obj = models_obj
-        .get("vertical")
-        .or_else(|| models_obj.get("vert"));
-    let vert_file = vert_obj
-        .and_then(|v| v.get("file").or_else(|| v.get("filename")))
-        .or_else(|| val.get("vert_onnx"))
-        .or_else(|| val.get("vertical_onnx"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_VERT_ONNX)
-        .to_string();
-    let vert_sha = vert_obj
-        .and_then(|v| v.get("sha256"))
-        .or_else(|| val.get("vert_sha256"))
-        .or_else(|| val.get("vertical_sha256"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| PccError::InvalidData("model-manifest.json missing vertical sha256".into()))?
-        .to_string();
-    let vert_in = vert_obj
-        .and_then(|v| v.get("in_channels"))
-        .or_else(|| val.get("vert_in_channels"))
-        .or_else(|| val.get("vertical_in_channels"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-    let vert_out = vert_obj
-        .and_then(|v| v.get("out_channels").or_else(|| v.get("outputs")))
-        .or_else(|| val.get("vert_outputs"))
-        .or_else(|| val.get("vert_out_channels"))
-        .or_else(|| val.get("vertical_out_channels"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-
-    Ok(ModelManifest {
-        schema,
-        version,
-        profile,
-        include_rgb,
-        include_phys,
-        include_intensity_mask,
-        outputs_are_probabilities,
-        ground: OnnxModelEntry {
-            file: ground_file,
-            sha256: ground_sha,
-            in_channels: ground_in,
-            out_channels: ground_out,
-        },
-        vertical: OnnxModelEntry {
-            file: vert_file,
-            sha256: vert_sha,
-            in_channels: vert_in,
-            out_channels: vert_out,
-        },
-    })
-}
-
-fn validate_safe_rel_filename(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-        || name.contains('\0')
-    {
-        return Err(PccError::InvalidData(format!(
-            "Unsafe model filename in manifest: {:?}",
-            name
-        )));
-    }
-    Ok(())
-}
-
-fn verify_sha256_strict(path: &Path, expected: &str, label: &str) -> Result<()> {
-    let expected_norm = expected.trim().to_ascii_lowercase();
-    if expected_norm.len() != 64 || !expected_norm.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(PccError::InvalidData(format!(
-            "Invalid SHA-256 in model-manifest.json for {}: {:?}",
-            label, expected
-        )));
-    }
-    if !path.is_file() {
-        return Err(PccError::InvalidData(format!(
-            "Missing {} ONNX file: {}",
-            label,
-            path.display()
-        )));
-    }
-    let actual = sha256_file(path)?;
-    if actual != expected_norm {
-        return Err(PccError::InvalidData(format!(
-            "SHA-256 mismatch for {} ({}): expected {}, got {}",
-            label,
-            path.display(),
-            expected_norm,
-            actual
-        )));
-    }
-    Ok(())
-}
-
-/// Load `model-manifest.json` from `model_dir` and verify SHA-256 of both ONNX weights.
-/// Fails closed on any missing file, malformed hash, or hash mismatch.
-pub fn load_and_verify_manifest(model_dir: &Path) -> Result<VerifiedModelBundle> {
-    let manifest_path = model_dir.join(MANIFEST_FILENAME);
-    if !manifest_path.is_file() {
-        return Err(PccError::EngineUnavailable(format!(
-            "No native model manifest found at {}",
-            manifest_path.display()
-        )));
-    }
-    let raw = std::fs::read_to_string(&manifest_path)?;
-    let manifest = parse_manifest_json(&raw)?;
-    validate_safe_rel_filename(&manifest.ground.file)?;
-    validate_safe_rel_filename(&manifest.vertical.file)?;
-
-    let ground_path = model_dir.join(&manifest.ground.file);
-    let vertical_path = model_dir.join(&manifest.vertical.file);
-    verify_sha256_strict(&ground_path, &manifest.ground.sha256, "ground")?;
-    verify_sha256_strict(&vertical_path, &manifest.vertical.sha256, "vertical")?;
-
-    Ok(VerifiedModelBundle {
-        dir: model_dir.to_path_buf(),
-        manifest,
-        ground_path,
-        vertical_path,
-    })
 }
 
 /// Run 1-click native ONNX extraction on a `.las`/`.laz` file (auto-routed sensor profile).
@@ -461,7 +216,8 @@ where
     let out_asprs_grid = parent.join(format!("{}-asprs-grid.bin", stem));
     let out_receipt = out_dxf.with_extension("receipt.json");
 
-    let summary = vectorize_bev_outputs(
+    let license_attr = bundle.license.as_ref().map(VerifiedLicense::attribution);
+    let summary = vectorize_bev_outputs_with_license(
         &scene,
         &probs,
         cloud,
@@ -470,6 +226,7 @@ where
         &out_asprs_grid,
         &out_receipt,
         &bundle.manifest.version,
+        license_attr.as_ref(),
     )?;
 
     on_progress(ExtractionProgress {
@@ -590,24 +347,48 @@ where
     use ort::value::Tensor;
 
     let env = ort_env()?;
-    let mut ground_sess = Session::builder(env)
-        .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
-        .commit_from_file(&bundle.ground_path)
-        .map_err(|e| {
-            PccError::EngineUnavailable(format!(
-                "Failed to load {}: {e}",
-                bundle.ground_path.display()
-            ))
-        })?;
-    let mut vert_sess = Session::builder(env)
-        .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
-        .commit_from_file(&bundle.vertical_path)
-        .map_err(|e| {
-            PccError::EngineUnavailable(format!(
-                "Failed to load {}: {e}",
-                bundle.vertical_path.display()
-            ))
-        })?;
+    let (mut ground_sess, mut vert_sess) = if bundle.manifest.is_nilm() {
+        let (ground_plain, vert_plain) = decrypt_verified_bundle_in_memory(bundle)?;
+        let g = Session::builder(env)
+            .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
+            .commit_from_memory(&ground_plain)
+            .map_err(|e| {
+                PccError::EngineUnavailable(format!(
+                    "Failed to load decrypted ground model {}: {e}",
+                    bundle.ground_path.display()
+                ))
+            })?;
+        let v = Session::builder(env)
+            .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
+            .commit_from_memory(&vert_plain)
+            .map_err(|e| {
+                PccError::EngineUnavailable(format!(
+                    "Failed to load decrypted vertical model {}: {e}",
+                    bundle.vertical_path.display()
+                ))
+            })?;
+        (g, v)
+    } else {
+        let g = Session::builder(env)
+            .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
+            .commit_from_file(&bundle.ground_path)
+            .map_err(|e| {
+                PccError::EngineUnavailable(format!(
+                    "Failed to load {}: {e}",
+                    bundle.ground_path.display()
+                ))
+            })?;
+        let v = Session::builder(env)
+            .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
+            .commit_from_file(&bundle.vertical_path)
+            .map_err(|e| {
+                PccError::EngineUnavailable(format!(
+                    "Failed to load {}: {e}",
+                    bundle.vertical_path.display()
+                ))
+            })?;
+        (g, v)
+    };
 
     let v_in_ch = bundle
         .manifest
@@ -763,10 +544,13 @@ mod tests {
     use super::*;
     use crate::bev::{build_bev_scene, build_bev_scene_from_las_path, build_channels, BevPoint};
     use crate::native_vectorize::{
-        CH_BUILDING, CH_CROSSWALK, CH_FENCE_BARRIER, CH_PAINT, CH_POLE, CH_ROAD, CH_SIDEWALK,
-        CH_SIGN, CH_SIGNAL, CH_VEGETATION,
+        vectorize_bev_outputs, CH_BUILDING, CH_CROSSWALK, CH_FENCE_BARRIER, CH_PAINT, CH_POLE,
+        CH_ROAD, CH_SIDEWALK, CH_SIGN, CH_SIGNAL, CH_VEGETATION,
     };
+    use crate::nilm::parse_manifest_json;
+    use crate::qa::sha256_file;
     use crate::{AsprsGrid, DxfDocument, Receipt};
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1406,5 +1190,176 @@ mod tests {
                 .all(|&p| p.is_finite() && (0.0..=1.0).contains(&p)),
             "all airborne v7 ORT output probabilities must be finite and in [0, 1]"
         );
+    }
+
+    #[test]
+    fn nilm_manifest_fails_closed_without_or_with_expired_license_and_decrypts_in_memory() {
+        use crate::license::{
+            LicenseAttribution, LicenseFile, LicensePayload, DEFAULT_LICENSE_FILENAME,
+            LICENSE_SCHEMA_V1,
+        };
+        use crate::nilm::{encrypt_nilm_bytes, sha256_bytes, NILM_FORMAT_V1};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let dir = temp_dir("nilm_integration");
+        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let vk_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let bundle_key = [0x33u8; 32];
+        let license_id = "LIC-2026-9901";
+        let model_version = "corridor-v7-nilm";
+
+        let g_plain = b"synthetic-ground-onnx-bytes-in-ram";
+        let v_plain = b"synthetic-vert-onnx-bytes-in-ram";
+        let g_ct = encrypt_nilm_bytes(
+            g_plain,
+            &bundle_key,
+            &[0x01u8; 12],
+            license_id,
+            model_version,
+            "ground",
+        )
+        .expect("encrypt ground");
+        let v_ct = encrypt_nilm_bytes(
+            v_plain,
+            &bundle_key,
+            &[0x02u8; 12],
+            license_id,
+            model_version,
+            "vert",
+        )
+        .expect("encrypt vert");
+
+        let g_path = dir.join("corridor-ground.nilm");
+        let v_path = dir.join("corridor-vert.nilm");
+        std::fs::write(&g_path, &g_ct).expect("write ground nilm");
+        std::fs::write(&v_path, &v_ct).expect("write vert nilm");
+
+        let manifest = serde_json::json!({
+            "schema": "nilabs-corridor-onnx/v1",
+            "version": model_version,
+            "format": NILM_FORMAT_V1,
+            "release_date": "2026-10-01",
+            "license_id": license_id,
+            "ground_plaintext_sha256": sha256_bytes(g_plain),
+            "vert_plaintext_sha256": sha256_bytes(v_plain),
+            "ground_component": "ground",
+            "vert_component": "vert",
+            "ground": { "file": "corridor-ground.nilm", "sha256": sha256_file(&g_path).expect("sha g") },
+            "vertical": { "file": "corridor-vert.nilm", "sha256": sha256_file(&v_path).expect("sha v") }
+        });
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        // 1. Missing nilabs.lic -> fails closed.
+        let err_missing = load_and_verify_manifest_with_key(&dir, &vk_hex)
+            .expect_err("missing nilabs.lic must fail closed");
+        assert!(
+            err_missing.to_string().contains("nilabs.lic"),
+            "unexpected error: {err_missing}"
+        );
+
+        let write_lic = |updates_until: &str| {
+            let payload = LicensePayload {
+                bundle_key_hex: hex::encode(bundle_key),
+                email: "ops@northstar-survey.example".into(),
+                firm_name: "Northstar Survey Co".into(),
+                issued_at: "2026-01-01".into(),
+                license_id: license_id.into(),
+                products: vec!["corridor".into()],
+                schema: LICENSE_SCHEMA_V1.into(),
+                tier: "offline-workstation".into(),
+                updates_until: updates_until.into(),
+            };
+            let canonical = serde_json::to_string(&payload).expect("canonical");
+            let sig = signing_key.sign(canonical.as_bytes());
+            let lic_file = LicenseFile {
+                payload,
+                payload_canonical: canonical,
+                signature_hex: hex::encode(sig.to_bytes()),
+            };
+            std::fs::write(
+                dir.join(DEFAULT_LICENSE_FILENAME),
+                serde_json::to_string_pretty(&lic_file).expect("lic json"),
+            )
+            .expect("write lic");
+        };
+
+        // 2. Expired updates_until (< release_date) -> fails closed with anti-ARR message.
+        write_lic("2026-09-30");
+        let err_expired = load_and_verify_manifest_with_key(&dir, &vk_hex)
+            .expect_err("release_date > updates_until must fail closed");
+        assert!(
+            err_expired.to_string().contains("update renewal"),
+            "unexpected error: {err_expired}"
+        );
+
+        // 3. Valid license (updates_until >= release_date) -> verifies & decrypts strictly in RAM.
+        write_lic("2026-10-01");
+        let bundle =
+            load_and_verify_manifest_with_key(&dir, &vk_hex).expect("valid nilabs.lic must pass");
+        assert!(bundle.manifest.is_nilm());
+        let lic = bundle.license.as_ref().expect("verified license attached");
+        assert_eq!(lic.firm_name(), "Northstar Survey Co");
+        let (dec_g, dec_v) =
+            decrypt_verified_bundle_in_memory(&bundle).expect("in-memory decryption must succeed");
+        assert_eq!(dec_g.as_slice(), g_plain);
+        assert_eq!(dec_v.as_slice(), v_plain);
+
+        // 4. Verify license attribution flows into DXF 999 comment header and Receipt JSON.
+        let pts = vec![
+            BevPoint {
+                x: 100.0,
+                y: 200.0,
+                z: 10.0,
+                intensity: 50.0,
+                rgb: None,
+            },
+            BevPoint {
+                x: 100.1,
+                y: 200.0,
+                z: 10.0,
+                intensity: 50.0,
+                rgb: None,
+            },
+        ];
+        let scene = build_bev_scene(&pts, false).expect("scene");
+        let probs = vec![0.0f32; scene.columns.ix.len() * NUM_PROBS];
+        let cloud = PointCloud::demo_corridor();
+        let out_dxf = dir.join("licensed.dxf");
+        let out_qa = dir.join("licensed-qa.json");
+        let out_grid = dir.join("licensed-asprs.bin");
+        let out_receipt = dir.join("licensed.receipt.json");
+        let attr = LicenseAttribution {
+            licensed_to: lic.firm_name().to_string(),
+            license_id: lic.license_id().to_string(),
+        };
+        vectorize_bev_outputs_with_license(
+            &scene,
+            &probs,
+            &cloud,
+            &out_dxf,
+            &out_qa,
+            &out_grid,
+            &out_receipt,
+            model_version,
+            Some(&attr),
+        )
+        .expect("vectorize with license");
+
+        let dxf_text = std::fs::read_to_string(&out_dxf).expect("read dxf");
+        assert!(
+            dxf_text.starts_with(
+                "999\nLicensed to Northstar Survey Co (LIC-2026-9901) — North Idaho Labs\n"
+            ),
+            "DXF must start with 999 license attribution header"
+        );
+        let receipt = Receipt::verify_file_for_dxf(&out_receipt, &out_dxf).expect("verify receipt");
+        assert_eq!(receipt.licensed_to.as_deref(), Some("Northstar Survey Co"));
+        assert_eq!(receipt.license_id.as_deref(), Some("LIC-2026-9901"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

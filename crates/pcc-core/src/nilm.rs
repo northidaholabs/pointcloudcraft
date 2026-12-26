@@ -1,0 +1,578 @@
+//! In-memory `.nilm` encrypted ONNX model decryptor (Layer 2).
+//!
+//! Wire format (matches `corridor/package_release.py` bit-for-bit):
+//! - Bytes `0..5`: magic `b"NILM\x01"`
+//! - Bytes `5..17`: 12-byte ChaCha20-Poly1305 nonce
+//! - Bytes `17..`: ciphertext + 16-byte Poly1305 authentication tag
+//! - AAD: `"{license_id}|{model_version}|{component}"` as UTF-8 bytes
+//!
+//! Decrypted ONNX bytes are returned in `Zeroizing<Vec<u8>>` so plaintext model
+//! weights are wiped from RAM on drop and never written to disk.
+
+use crate::license::{
+    active_verifying_key_hex, discover_and_verify_license_with_key,
+    try_load_verified_license_with_key, VerifiedLicense,
+};
+use crate::qa::sha256_file;
+use crate::sensor_profile::MANIFEST_FILENAME;
+use crate::{PccError, Result};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+pub const DEFAULT_GROUND_ONNX: &str = "corridor-ground.onnx";
+pub const DEFAULT_VERT_ONNX: &str = "corridor-vert.onnx";
+pub const NILM_MAGIC: &[u8; 5] = b"NILM\x01";
+pub const NILM_NONCE_LEN: usize = 12;
+pub const NILM_HEADER_LEN: usize = NILM_MAGIC.len() + NILM_NONCE_LEN;
+pub const NILM_TAG_LEN: usize = 16;
+pub const NILM_FORMAT_V1: &str = "nilm-v1";
+
+/// Build the canonical UTF-8 AAD string binding ciphertext to license, model version, and head.
+pub fn build_nilm_aad(license_id: &str, model_version: &str, component: &str) -> String {
+    format!("{license_id}|{model_version}|{component}")
+}
+
+/// Encrypt raw ONNX bytes into the `.nilm` v1 wire format using an explicit 12-byte nonce.
+pub fn encrypt_nilm_bytes(
+    plaintext: &[u8],
+    key: &[u8; 32],
+    nonce: &[u8; NILM_NONCE_LEN],
+    license_id: &str,
+    model_version: &str,
+    component: &str,
+) -> Result<Vec<u8>> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let aad = build_nilm_aad(license_id, model_version, component);
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| PccError::InvalidData("Failed to encrypt .nilm model payload".into()))?;
+
+    let mut out = Vec::with_capacity(NILM_HEADER_LEN + ciphertext.len());
+    out.extend_from_slice(NILM_MAGIC);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypt a `.nilm` v1 buffer strictly in memory into a `Zeroizing<Vec<u8>>`.
+pub fn decrypt_nilm_bytes(
+    data: &[u8],
+    key: &[u8; 32],
+    license_id: &str,
+    model_version: &str,
+    component: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if data.len() < NILM_HEADER_LEN + NILM_TAG_LEN {
+        return Err(PccError::InvalidData(format!(
+            "Truncated .nilm model ({} bytes, minimum {})",
+            data.len(),
+            NILM_HEADER_LEN + NILM_TAG_LEN
+        )));
+    }
+    if &data[..NILM_MAGIC.len()] != NILM_MAGIC {
+        return Err(PccError::InvalidData(
+            "Invalid .nilm magic header (expected NILM\\x01)".into(),
+        ));
+    }
+
+    let nonce = Nonce::from_slice(&data[NILM_MAGIC.len()..NILM_HEADER_LEN]);
+    let ciphertext = &data[NILM_HEADER_LEN..];
+    let aad = build_nilm_aad(license_id, model_version, component);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            PccError::InvalidData(format!(
+                "Failed to decrypt .nilm {component} model (invalid license key, AAD, or corrupted ciphertext)"
+            ))
+        })?;
+
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// Compute lowercase hex SHA-256 of an in-memory byte slice.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Strictly verify the lowercase hex SHA-256 of decrypted in-memory bytes.
+pub fn verify_sha256_bytes(bytes: &[u8], expected: &str, label: &str) -> Result<()> {
+    let expected_norm = expected.trim().to_ascii_lowercase();
+    if expected_norm.len() != 64 || !expected_norm.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PccError::InvalidData(format!(
+            "Invalid plaintext SHA-256 in model-manifest.json for {label}: {expected:?}"
+        )));
+    }
+    let actual = sha256_bytes(bytes);
+    if actual != expected_norm {
+        return Err(PccError::InvalidData(format!(
+            "Plaintext SHA-256 mismatch for {label}: expected {expected_norm}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Read an encrypted `.nilm` file from disk, decrypt strictly in RAM, and optionally verify
+/// the decrypted plaintext SHA-256. Plaintext bytes are never written to disk.
+pub fn decrypt_nilm_file(
+    path: &Path,
+    key: &[u8; 32],
+    license_id: &str,
+    model_version: &str,
+    component: &str,
+    expected_plaintext_sha256: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let ciphertext = std::fs::read(path)?;
+    let plaintext = decrypt_nilm_bytes(&ciphertext, key, license_id, model_version, component)?;
+    if let Some(expected_sha) = expected_plaintext_sha256 {
+        verify_sha256_bytes(&plaintext, expected_sha, component)?;
+    }
+    Ok(plaintext)
+}
+
+/// Per-model file entry inside `model-manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnnxModelEntry {
+    pub file: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub in_channels: Option<usize>,
+    #[serde(default)]
+    pub out_channels: Option<usize>,
+}
+
+/// Parsed `model-manifest.json` describing a native ONNX or `.nilm` encrypted corridor bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelManifest {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default = "default_manifest_version")]
+    pub version: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub license_id: Option<String>,
+    #[serde(default)]
+    pub ground_plaintext_sha256: Option<String>,
+    #[serde(default)]
+    pub vert_plaintext_sha256: Option<String>,
+    #[serde(default)]
+    pub ground_component: Option<String>,
+    #[serde(default)]
+    pub vert_component: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_rgb: bool,
+    #[serde(default = "default_true")]
+    pub include_phys: bool,
+    #[serde(default)]
+    pub include_intensity_mask: bool,
+    /// True when ONNX graphs already include Softmax (ground) / Sigmoid (vertical) outputs
+    /// (always true for `nilabs-corridor-onnx/v1`).
+    #[serde(default = "default_true")]
+    pub outputs_are_probabilities: bool,
+    pub ground: OnnxModelEntry,
+    pub vertical: OnnxModelEntry,
+}
+
+fn default_manifest_version() -> String {
+    "corridor-native-onnx".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ModelManifest {
+    /// True when this manifest points to `.nilm` encrypted ONNX model weights.
+    pub fn is_nilm(&self) -> bool {
+        self.format.as_deref() == Some(NILM_FORMAT_V1)
+            || self.ground.file.ends_with(".nilm")
+            || self.vertical.file.ends_with(".nilm")
+    }
+}
+
+/// Verified local ONNX / `.nilm` model bundle ready for inference.
+#[derive(Debug, Clone)]
+pub struct VerifiedModelBundle {
+    pub dir: PathBuf,
+    pub manifest: ModelManifest,
+    pub ground_path: PathBuf,
+    pub vertical_path: PathBuf,
+    pub license: Option<VerifiedLicense>,
+}
+
+/// Parse `model-manifest.json` (accepting canonical nested or flat Track A schemas).
+pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
+    if let Ok(m) = serde_json::from_str::<ModelManifest>(raw) {
+        return Ok(m);
+    }
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let schema = val
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let version = val
+        .get("version")
+        .or_else(|| val.get("model_version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("corridor-native-onnx")
+        .to_string();
+    let opt_str = |k: &str| val.get(k).and_then(|v| v.as_str()).map(String::from);
+    let profile = opt_str("profile");
+    let format = opt_str("format");
+    let release_date = opt_str("release_date");
+    let license_id = opt_str("license_id");
+    let ground_plaintext_sha256 = opt_str("ground_plaintext_sha256");
+    let vert_plaintext_sha256 = opt_str("vert_plaintext_sha256");
+    let ground_component = opt_str("ground_component");
+    let vert_component = opt_str("vert_component");
+    let include_rgb = val
+        .get("include_rgb")
+        .or_else(|| val.get("rgb"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let include_phys = val
+        .get("include_phys")
+        .or_else(|| val.get("phys"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let include_intensity_mask = val
+        .get("include_intensity_mask")
+        .or_else(|| val.get("intensity_mask"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let outputs_are_probabilities = val
+        .get("outputs_are_probabilities")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let models_obj = val.get("models").unwrap_or(&val);
+    let ground_file = models_obj
+        .get("ground")
+        .and_then(|g| g.get("file").or_else(|| g.get("filename")))
+        .or_else(|| val.get("ground_onnx"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_GROUND_ONNX)
+        .to_string();
+    let ground_sha = models_obj
+        .get("ground")
+        .and_then(|g| g.get("sha256"))
+        .or_else(|| val.get("ground_sha256"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| PccError::InvalidData("model-manifest.json missing ground sha256".into()))?
+        .to_string();
+    let ground_in = models_obj
+        .get("ground")
+        .and_then(|g| g.get("in_channels"))
+        .or_else(|| val.get("ground_in_channels"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let ground_out = models_obj
+        .get("ground")
+        .and_then(|g| g.get("out_channels").or_else(|| g.get("outputs")))
+        .or_else(|| val.get("ground_outputs"))
+        .or_else(|| val.get("ground_out_channels"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+
+    let vert_obj = models_obj
+        .get("vertical")
+        .or_else(|| models_obj.get("vert"));
+    let vert_file = vert_obj
+        .and_then(|v| v.get("file").or_else(|| v.get("filename")))
+        .or_else(|| val.get("vert_onnx"))
+        .or_else(|| val.get("vertical_onnx"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_VERT_ONNX)
+        .to_string();
+    let vert_sha = vert_obj
+        .and_then(|v| v.get("sha256"))
+        .or_else(|| val.get("vert_sha256"))
+        .or_else(|| val.get("vertical_sha256"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| PccError::InvalidData("model-manifest.json missing vertical sha256".into()))?
+        .to_string();
+    let vert_in = vert_obj
+        .and_then(|v| v.get("in_channels"))
+        .or_else(|| val.get("vert_in_channels"))
+        .or_else(|| val.get("vertical_in_channels"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let vert_out = vert_obj
+        .and_then(|v| v.get("out_channels").or_else(|| v.get("outputs")))
+        .or_else(|| val.get("vert_outputs"))
+        .or_else(|| val.get("vert_out_channels"))
+        .or_else(|| val.get("vertical_out_channels"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+
+    Ok(ModelManifest {
+        schema,
+        version,
+        profile,
+        format,
+        release_date,
+        license_id,
+        ground_plaintext_sha256,
+        vert_plaintext_sha256,
+        ground_component,
+        vert_component,
+        include_rgb,
+        include_phys,
+        include_intensity_mask,
+        outputs_are_probabilities,
+        ground: OnnxModelEntry {
+            file: ground_file,
+            sha256: ground_sha,
+            in_channels: ground_in,
+            out_channels: ground_out,
+        },
+        vertical: OnnxModelEntry {
+            file: vert_file,
+            sha256: vert_sha,
+            in_channels: vert_in,
+            out_channels: vert_out,
+        },
+    })
+}
+
+fn validate_safe_rel_filename(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err(PccError::InvalidData(format!(
+            "Unsafe model filename in manifest: {:?}",
+            name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_sha256_strict(path: &Path, expected: &str, label: &str) -> Result<()> {
+    let expected_norm = expected.trim().to_ascii_lowercase();
+    if expected_norm.len() != 64 || !expected_norm.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PccError::InvalidData(format!(
+            "Invalid SHA-256 in model-manifest.json for {}: {:?}",
+            label, expected
+        )));
+    }
+    if !path.is_file() {
+        return Err(PccError::InvalidData(format!(
+            "Missing {} ONNX file: {}",
+            label,
+            path.display()
+        )));
+    }
+    let actual = sha256_file(path)?;
+    if actual != expected_norm {
+        return Err(PccError::InvalidData(format!(
+            "SHA-256 mismatch for {} ({}): expected {}, got {}",
+            label,
+            path.display(),
+            expected_norm,
+            actual
+        )));
+    }
+    Ok(())
+}
+
+/// Load `model-manifest.json` from `model_dir` and verify SHA-256 of both model files.
+/// For `.nilm` encrypted bundles, also discovers and verifies `nilabs.lic` against the
+/// active Ed25519 verifying key and anti-ARR `release_date <= updates_until` rule.
+pub fn load_and_verify_manifest(model_dir: &Path) -> Result<VerifiedModelBundle> {
+    let vk = active_verifying_key_hex();
+    load_and_verify_manifest_with_key(model_dir, &vk)
+}
+
+/// Same as `load_and_verify_manifest`, using an explicit Ed25519 verifying key hex.
+pub fn load_and_verify_manifest_with_key(
+    model_dir: &Path,
+    verifying_key_hex: &str,
+) -> Result<VerifiedModelBundle> {
+    let manifest_path = model_dir.join(MANIFEST_FILENAME);
+    if !manifest_path.is_file() {
+        return Err(PccError::EngineUnavailable(format!(
+            "No native model manifest found at {}",
+            manifest_path.display()
+        )));
+    }
+    let raw = std::fs::read_to_string(&manifest_path)?;
+    let manifest = parse_manifest_json(&raw)?;
+    validate_safe_rel_filename(&manifest.ground.file)?;
+    validate_safe_rel_filename(&manifest.vertical.file)?;
+
+    let ground_path = model_dir.join(&manifest.ground.file);
+    let vertical_path = model_dir.join(&manifest.vertical.file);
+    verify_sha256_strict(&ground_path, &manifest.ground.sha256, "ground")?;
+    verify_sha256_strict(&vertical_path, &manifest.vertical.sha256, "vertical")?;
+
+    let license = if manifest.is_nilm() {
+        let lic = discover_and_verify_license_with_key(
+            model_dir,
+            verifying_key_hex,
+            manifest.release_date.as_deref(),
+        )?;
+        if let Some(expected_id) = manifest.license_id.as_deref() {
+            if expected_id != lic.license_id() {
+                return Err(PccError::InvalidData(format!(
+                    "License ID mismatch: bundle requires {:?}, nilabs.lic is {:?}",
+                    expected_id,
+                    lic.license_id()
+                )));
+            }
+        }
+        Some(lic)
+    } else {
+        try_load_verified_license_with_key(
+            model_dir,
+            verifying_key_hex,
+            manifest.release_date.as_deref(),
+        )
+    };
+
+    Ok(VerifiedModelBundle {
+        dir: model_dir.to_path_buf(),
+        manifest,
+        ground_path,
+        vertical_path,
+        license,
+    })
+}
+
+/// Decrypted in-memory `(ground_onnx_bytes, vert_onnx_bytes)` pair wiped on drop.
+pub type DecryptedModelPair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
+/// Decrypt a verified `.nilm` model bundle strictly in memory (`Zeroizing<Vec<u8>>`).
+/// Plaintext ONNX bytes are never written to disk and are wiped on drop.
+pub fn decrypt_verified_bundle_in_memory(
+    bundle: &VerifiedModelBundle,
+) -> Result<DecryptedModelPair> {
+    let lic = bundle.license.as_ref().ok_or_else(|| {
+        PccError::InvalidData("Missing verified nilabs.lic for encrypted .nilm model bundle".into())
+    })?;
+    let license_id = bundle
+        .manifest
+        .license_id
+        .as_deref()
+        .unwrap_or_else(|| lic.license_id());
+    let g_comp = bundle
+        .manifest
+        .ground_component
+        .as_deref()
+        .unwrap_or("ground");
+    let v_comp = bundle.manifest.vert_component.as_deref().unwrap_or("vert");
+    let ground = decrypt_nilm_file(
+        &bundle.ground_path,
+        lic.bundle_key(),
+        license_id,
+        &bundle.manifest.version,
+        g_comp,
+        bundle.manifest.ground_plaintext_sha256.as_deref(),
+    )?;
+    let vert = decrypt_nilm_file(
+        &bundle.vertical_path,
+        lic.bundle_key(),
+        license_id,
+        &bundle.manifest.version,
+        v_comp,
+        bundle.manifest.vert_plaintext_sha256.as_deref(),
+    )?;
+    Ok((ground, vert))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nilm_encrypt_decrypt_roundtrip() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let plaintext = b"fake-onnx-protobuf-weights-payload";
+        let ct = encrypt_nilm_bytes(
+            plaintext,
+            &key,
+            &nonce,
+            "LIC-2026-0001",
+            "corridor-v7-nilm",
+            "ground",
+        )
+        .expect("encrypt");
+        assert_eq!(&ct[..5], NILM_MAGIC);
+        assert_eq!(&ct[5..17], &nonce);
+
+        let dec = decrypt_nilm_bytes(&ct, &key, "LIC-2026-0001", "corridor-v7-nilm", "ground")
+            .expect("decrypt");
+        assert_eq!(dec.as_slice(), plaintext);
+    }
+
+    #[test]
+    fn nilm_rejects_wrong_key() {
+        let key = [0x11u8; 32];
+        let wrong_key = [0x99u8; 32];
+        let nonce = [0x22u8; 12];
+        let ct =
+            encrypt_nilm_bytes(b"weights", &key, &nonce, "LIC-1", "v1", "ground").expect("encrypt");
+        let err = decrypt_nilm_bytes(&ct, &wrong_key, "LIC-1", "v1", "ground")
+            .expect_err("wrong key must fail");
+        assert!(err.to_string().contains("Failed to decrypt .nilm"), "{err}");
+    }
+
+    #[test]
+    fn nilm_rejects_wrong_aad_license_version_or_component() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let ct =
+            encrypt_nilm_bytes(b"weights", &key, &nonce, "LIC-1", "v1", "ground").expect("encrypt");
+        assert!(decrypt_nilm_bytes(&ct, &key, "LIC-2", "v1", "ground").is_err());
+        assert!(decrypt_nilm_bytes(&ct, &key, "LIC-1", "v2", "ground").is_err());
+        assert!(decrypt_nilm_bytes(&ct, &key, "LIC-1", "v1", "vert").is_err());
+    }
+
+    #[test]
+    fn nilm_rejects_truncated_and_bad_magic() {
+        let key = [0x11u8; 32];
+        let err_short = decrypt_nilm_bytes(b"NILM\x01short", &key, "LIC-1", "v1", "ground")
+            .expect_err("truncated must fail");
+        assert!(
+            err_short.to_string().contains("Truncated .nilm"),
+            "{err_short}"
+        );
+
+        let mut bad_magic = vec![0u8; NILM_HEADER_LEN + NILM_TAG_LEN + 8];
+        bad_magic[..5].copy_from_slice(b"BAD!\x01");
+        let err_magic = decrypt_nilm_bytes(&bad_magic, &key, "LIC-1", "v1", "ground")
+            .expect_err("bad magic must fail");
+        assert!(
+            err_magic.to_string().contains("Invalid .nilm magic"),
+            "{err_magic}"
+        );
+    }
+}

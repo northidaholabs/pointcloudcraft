@@ -21,6 +21,7 @@ pub(crate) struct NativeAiState {
     pub(crate) model_version: Option<String>,
     pub(crate) airborne_model_dir: Option<PathBuf>,
     pub(crate) airborne_model_version: Option<String>,
+    pub(crate) license_badge: Option<String>,
     pub(crate) selected_profile: SensorProfile,
     pub(crate) pick_model_dir_rx: Option<Receiver<Option<PathBuf>>>,
 }
@@ -53,18 +54,24 @@ impl NativeAiState {
             self.explicit_model_dir.as_deref(),
             ResolvedProfile::Mls,
         );
-        self.model_version = mls_dir
+        let mls_bundle = mls_dir
             .as_deref()
-            .and_then(|d| load_and_verify_manifest(d).ok())
-            .map(|b| b.manifest.version);
+            .and_then(|d| load_and_verify_manifest(d).ok());
+        self.model_version = mls_bundle.as_ref().map(|b| b.manifest.version.clone());
         self.model_dir = mls_dir;
 
         let air_dir = discover_native_model_dir_exact(None, ResolvedProfile::Airborne);
-        self.airborne_model_version = air_dir
+        let air_bundle = air_dir
             .as_deref()
-            .and_then(|d| load_and_verify_manifest(d).ok())
-            .map(|b| b.manifest.version);
+            .and_then(|d| load_and_verify_manifest(d).ok());
+        self.airborne_model_version = air_bundle.as_ref().map(|b| b.manifest.version.clone());
         self.airborne_model_dir = air_dir;
+
+        self.license_badge = mls_bundle
+            .as_ref()
+            .and_then(|b| b.license.as_ref())
+            .or_else(|| air_bundle.as_ref().and_then(|b| b.license.as_ref()))
+            .map(|lic| lic.attribution().badge_label());
     }
 }
 
@@ -382,6 +389,11 @@ impl PccApp {
                                 .small()
                                 .color(theme::ACCENT_EMERALD),
                             );
+                            if let Some(badge) = &self.native_ai.license_badge {
+                                ui.label(
+                                    egui::RichText::new(badge).small().color(theme::TEXT_MUTED),
+                                );
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
