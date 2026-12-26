@@ -248,15 +248,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out,
             model_dir,
         } => {
+            let out_dxf = resolve_extract_native_out_path(&cloud, &out);
             let cancel = AtomicBool::new(false);
-            let res =
-                run_native_extraction_path(&cloud, &out, model_dir.as_deref(), &cancel, |prog| {
+            let res = run_native_extraction_path(
+                &cloud,
+                &out_dxf,
+                model_dir.as_deref(),
+                &cancel,
+                |prog| {
                     if let Some(pct) = prog.percent {
                         eprintln!("[native {:3.0}%] {}", pct, prog.message);
                     } else {
                         eprintln!("[native] {}", prog.message);
                     }
-                })?;
+                },
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -276,6 +282,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Mcp => run_mcp_stdio()?,
     }
     Ok(())
+}
+
+fn resolve_extract_native_out_path(cloud: &std::path::Path, out: &std::path::Path) -> PathBuf {
+    if out.is_dir() {
+        let stem = cloud
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("corridor");
+        out.join(format!("{}.dxf", stem))
+    } else {
+        out.to_path_buf()
+    }
 }
 
 fn mcp_tool_result(id: Value, res: std::result::Result<Value, String>) -> Value {
@@ -855,5 +874,24 @@ mod tests {
             parse_ctl_params("pcc.ui", r#"{"show_extract":true,"extract_tab":"batch"}"#).unwrap();
         assert_eq!(ui_params["show_extract"], true);
         assert_eq!(ui_params["extract_tab"], "batch");
+    }
+
+    #[test]
+    fn resolve_extract_native_out_path_handles_directory_and_file() {
+        let dir = std::env::temp_dir().join(format!("pcc_out_dir_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cloud = PathBuf::from("/data/boreas_200m.laz");
+
+        // Passing an existing directory resolves to <dir>/<stem>.dxf instead of failing with IsADirectory.
+        assert_eq!(
+            resolve_extract_native_out_path(&cloud, &dir),
+            dir.join("boreas_200m.dxf")
+        );
+
+        // Explicit file path is preserved unchanged.
+        let explicit = dir.join("custom_out.dxf");
+        assert_eq!(resolve_extract_native_out_path(&cloud, &explicit), explicit);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
