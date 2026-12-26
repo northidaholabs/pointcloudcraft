@@ -191,19 +191,23 @@ struct DxfOverlayIndex {
     wire_segments: Vec<WireSegment>,
     wire_min: [f64; 3],
     wire_max: [f64; 3],
+    wire_max_dist: f64,
     pole_xy: Vec<[f64; 2]>,
     pole_min: [f64; 2],
     pole_max: [f64; 2],
+    pole_max_dist_2d: f64,
 }
 
 impl DxfOverlayIndex {
-    fn from_dxf(doc: Option<&DxfDocument>) -> Self {
+    fn from_dxf(doc: Option<&DxfDocument>, units_per_meter: f64) -> Self {
         let mut wire_segments = Vec::new();
         let mut wire_min = [f64::INFINITY; 3];
         let mut wire_max = [f64::NEG_INFINITY; 3];
         let mut pole_xy = Vec::new();
         let mut pole_min = [f64::INFINITY; 2];
         let mut pole_max = [f64::NEG_INFINITY; 2];
+        let wire_max_dist = WIRE_MAX_DIST_M * units_per_meter;
+        let pole_max_dist_2d = POLE_MAX_DIST_2D_M * units_per_meter;
 
         if let Some(dxf) = doc {
             for pl in &dxf.polylines {
@@ -212,7 +216,7 @@ impl DxfOverlayIndex {
                     continue;
                 }
                 for pair in pl.vertices.windows(2) {
-                    let seg = WireSegment::new(pair[0], pair[1], WIRE_MAX_DIST_M);
+                    let seg = WireSegment::new(pair[0], pair[1], wire_max_dist);
                     for i in 0..3 {
                         wire_min[i] = wire_min[i].min(seg.min[i]);
                         wire_max[i] = wire_max[i].max(seg.max[i]);
@@ -221,7 +225,7 @@ impl DxfOverlayIndex {
                 }
                 if pl.closed && pl.vertices.len() >= 3 {
                     if let Some(&last) = pl.vertices.last() {
-                        let seg = WireSegment::new(last, pl.vertices[0], WIRE_MAX_DIST_M);
+                        let seg = WireSegment::new(last, pl.vertices[0], wire_max_dist);
                         for i in 0..3 {
                             wire_min[i] = wire_min[i].min(seg.min[i]);
                             wire_max[i] = wire_max[i].max(seg.max[i]);
@@ -235,10 +239,10 @@ impl DxfOverlayIndex {
                 let upper = pt.layer.to_ascii_uppercase();
                 if matches!(upper.as_str(), "POLE" | "SIGN" | "SUGGEST_POLE") {
                     let xy = [pt.pos[0], pt.pos[1]];
-                    pole_min[0] = pole_min[0].min(xy[0] - POLE_MAX_DIST_2D_M);
-                    pole_min[1] = pole_min[1].min(xy[1] - POLE_MAX_DIST_2D_M);
-                    pole_max[0] = pole_max[0].max(xy[0] + POLE_MAX_DIST_2D_M);
-                    pole_max[1] = pole_max[1].max(xy[1] + POLE_MAX_DIST_2D_M);
+                    pole_min[0] = pole_min[0].min(xy[0] - pole_max_dist_2d);
+                    pole_min[1] = pole_min[1].min(xy[1] - pole_max_dist_2d);
+                    pole_max[0] = pole_max[0].max(xy[0] + pole_max_dist_2d);
+                    pole_max[1] = pole_max[1].max(xy[1] + pole_max_dist_2d);
                     pole_xy.push(xy);
                 }
             }
@@ -248,9 +252,11 @@ impl DxfOverlayIndex {
             wire_segments,
             wire_min,
             wire_max,
+            wire_max_dist,
             pole_xy,
             pole_min,
             pole_max,
+            pole_max_dist_2d,
         }
     }
 
@@ -266,7 +272,7 @@ impl DxfOverlayIndex {
         {
             return false;
         }
-        let max_sq = WIRE_MAX_DIST_M * WIRE_MAX_DIST_M;
+        let max_sq = self.wire_max_dist * self.wire_max_dist;
         self.wire_segments
             .iter()
             .any(|seg| seg.contains_aabb(x, y, z) && seg.dist_sq_to_point(x, y, z) <= max_sq)
@@ -282,7 +288,7 @@ impl DxfOverlayIndex {
         {
             return false;
         }
-        let max_sq = POLE_MAX_DIST_2D_M * POLE_MAX_DIST_2D_M;
+        let max_sq = self.pole_max_dist_2d * self.pole_max_dist_2d;
         self.pole_xy.iter().any(|p| {
             let dx = x - p[0];
             let dy = y - p[1];
@@ -303,7 +309,8 @@ pub fn apply_asprs_grid_to_cloud(
 ) -> usize {
     let origin = cloud.origin_world;
     let inv_cell = 1.0 / (grid.cell_size_m as f64);
-    let overlay = DxfOverlayIndex::from_dxf(overlay_dxf);
+    let meters_per_unit = crate::bev::meters_per_linear_unit(&cloud.crs.units);
+    let overlay = DxfOverlayIndex::from_dxf(overlay_dxf, 1.0 / meters_per_unit);
     let points = Arc::make_mut(&mut cloud.points);
 
     let classified_count: usize = points
@@ -317,13 +324,13 @@ pub fn apply_asprs_grid_to_cloud(
             let iy = ((world_y - grid.origin_y) * inv_cell).floor() as i32;
 
             if let Some(&(ground_z, ground_cls, above_cls)) = grid.cells.get(&(ix, iy)) {
-                let dz = world_z - (grid.origin_z + ground_z as f64);
-                let mut cls = if dz <= GROUND_DZ_THRESHOLD_M {
+                let dz_m = (world_z - (grid.origin_z + ground_z as f64)) * meters_per_unit;
+                let mut cls = if dz_m <= GROUND_DZ_THRESHOLD_M {
                     ground_cls
                 } else if above_cls == 5 {
-                    if dz < LOW_VEG_DZ_THRESHOLD_M {
+                    if dz_m < LOW_VEG_DZ_THRESHOLD_M {
                         3
-                    } else if dz < MED_VEG_DZ_THRESHOLD_M {
+                    } else if dz_m < MED_VEG_DZ_THRESHOLD_M {
                         4
                     } else {
                         5
@@ -332,9 +339,9 @@ pub fn apply_asprs_grid_to_cloud(
                     above_cls
                 };
 
-                if dz >= WIRE_MIN_DZ_M && overlay.near_wire(world_x, world_y, world_z) {
+                if dz_m >= WIRE_MIN_DZ_M && overlay.near_wire(world_x, world_y, world_z) {
                     cls = 14;
-                } else if dz > GROUND_DZ_THRESHOLD_M && overlay.near_pole(world_x, world_y) {
+                } else if dz_m > GROUND_DZ_THRESHOLD_M && overlay.near_pole(world_x, world_y) {
                     cls = 15;
                 }
 

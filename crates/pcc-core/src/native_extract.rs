@@ -6,7 +6,8 @@
 //! Glass-Box `qa_flags.json`, and SHA-256 `receipt.json`.
 
 use crate::bev::{
-    build_bev_scene_from_cloud, build_bev_scene_from_las_path, build_channels, build_tiles, TILE,
+    build_bev_scene_from_cloud, build_bev_scene_from_las_path_scaled, build_channels, build_tiles,
+    meters_per_linear_unit, TILE,
 };
 use crate::native_vectorize::{vectorize_bev_outputs, NativeVectorSummary, NUM_PROBS};
 use crate::nilabs::{ExtractionArtifacts, ExtractionProgress, NarrowAiWorkflow};
@@ -406,6 +407,7 @@ where
         message: "Building 10 cm BEV grid…".into(),
         percent: Some(10.0),
     });
+    let meters_per_unit = meters_per_linear_unit(&cloud.crs.units);
     let scene = match cloud.source_path.as_deref() {
         Some(p)
             if p.is_file()
@@ -413,7 +415,7 @@ where
                     e.eq_ignore_ascii_case("las") || e.eq_ignore_ascii_case("laz")
                 }) =>
         {
-            build_bev_scene_from_las_path(p, bundle.manifest.include_rgb)?
+            build_bev_scene_from_las_path_scaled(p, bundle.manifest.include_rgb, meters_per_unit)?
         }
         _ => build_bev_scene_from_cloud(cloud)?,
     };
@@ -698,7 +700,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bev::{build_bev_scene, BevPoint};
+    use crate::bev::{build_bev_scene, build_bev_scene_from_las_path, BevPoint};
     use crate::native_vectorize::{
         CH_BUILDING, CH_CROSSWALK, CH_FENCE_BARRIER, CH_PAINT, CH_POLE, CH_ROAD, CH_SIDEWALK,
         CH_SIGN, CH_SIGNAL, CH_VEGETATION,
@@ -883,6 +885,209 @@ mod tests {
         assert!(grid.cells.values().any(|&(_, _, a)| a == 15)); // Pole/Sign/Signal
 
         Receipt::verify_file_for_dxf(&out_receipt, &out_dxf).expect("receipt sha256 valid");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn us_survey_feet_vectorize_maps_dxf_qa_and_asprs_back_to_state_plane_feet() {
+        use crate::{apply_asprs_grid_to_cloud, CloudBounds, CloudPointGpu, CrsInfo, QaQueue};
+        use glam::DVec3;
+        use std::sync::Arc;
+
+        let dir = temp_dir("usft_vectorize");
+        let m_per_us_ft = meters_per_linear_unit("us-ft");
+        let us_ft_per_m = 1.0 / m_per_us_ft;
+        let origin = DVec3::new(2_415_200.0, 1_842_600.0, 2_150.0);
+
+        let mut gpu_pts = Vec::new();
+        for ix in 0..100 {
+            for iy in 0..80 {
+                let lx_ft = ((ix as f64 * 0.10 + 0.05) * us_ft_per_m) as f32;
+                let ly_ft = ((iy as f64 * 0.10 + 0.05) * us_ft_per_m) as f32;
+                gpu_pts.push(CloudPointGpu::new(
+                    [lx_ft, ly_ft, 0.0],
+                    0.5,
+                    [128, 128, 128, 255],
+                    1,
+                ));
+            }
+        }
+        // Add elevated vegetation points at +1.0 m (low), +2.0 m (med), +4.0 m (high) in US Survey Feet.
+        let veg_x_ft = ((90.0 * 0.10 + 0.05) * us_ft_per_m) as f32;
+        let veg_y_ft = ((70.0 * 0.10 + 0.05) * us_ft_per_m) as f32;
+        for z_m in [1.0, 2.0, 4.0] {
+            gpu_pts.push(CloudPointGpu::new(
+                [veg_x_ft, veg_y_ft, (z_m * us_ft_per_m) as f32],
+                0.4,
+                [40, 140, 40, 255],
+                1,
+            ));
+        }
+
+        let mut cloud = PointCloud {
+            source_path: None,
+            input_sha256: None,
+            name: "idaho_west_usft.laz".into(),
+            is_demo: false,
+            origin_world: origin,
+            bounds: CloudBounds {
+                min_world: [origin.x, origin.y, origin.z],
+                max_world: [
+                    origin.x + 10.0 * us_ft_per_m,
+                    origin.y + 8.0 * us_ft_per_m,
+                    origin.z + 4.0 * us_ft_per_m,
+                ],
+                min_local: [0.0, 0.0, 0.0],
+                max_local: [
+                    (10.0 * us_ft_per_m) as f32,
+                    (8.0 * us_ft_per_m) as f32,
+                    (4.0 * us_ft_per_m) as f32,
+                ],
+            },
+            crs: CrsInfo {
+                label: "EPSG:2243".into(),
+                units: "us-ft".into(),
+                wkt: None,
+            },
+            has_rgb: false,
+            has_classifications: false,
+            points: Arc::new(gpu_pts),
+        };
+
+        let scene = build_bev_scene_from_cloud(&cloud).expect("us-ft bev scene");
+        assert_eq!(scene.columns.ix.len(), 100 * 80);
+
+        let nc = scene.columns.ix.len();
+        let mut probs = vec![0.0f32; nc * NUM_PROBS];
+        let min_ix = scene.columns.ix.iter().copied().min().unwrap_or(0);
+        let min_iy = scene.columns.iy.iter().copied().min().unwrap_or(0);
+
+        for c in 0..nc {
+            let rx = scene.columns.ix[c] - min_ix;
+            let ry = scene.columns.iy[c] - min_iy;
+            let p = &mut probs[c * NUM_PROBS..(c + 1) * NUM_PROBS];
+            if (20..=50).contains(&ry) {
+                p[CH_ROAD] = 0.92;
+            }
+            if ry == 35 && (10..=80).contains(&rx) {
+                p[CH_PAINT] = 0.88;
+            }
+            if (85..=95).contains(&rx) && (65..=75).contains(&ry) {
+                p[CH_VEGETATION] = 0.90;
+            }
+            // High-confidence pole at rx in 15..=16, ry in 15..=17 (center at 1.60 m, 1.65 m)
+            if (15..=16).contains(&rx) && (15..=17).contains(&ry) {
+                p[CH_POLE] = 0.95;
+            }
+            // Low-confidence pole QA flag at rx in 55..=56, ry in 15..=17 (center at 5.60 m, 1.65 m)
+            if (55..=56).contains(&rx) && (15..=17).contains(&ry) {
+                p[CH_POLE] = 0.72;
+            }
+        }
+
+        let out_dxf = dir.join("usft.dxf");
+        let out_qa = dir.join("usft-qa.json");
+        let out_asprs = dir.join("usft-asprs-grid.bin");
+        let out_receipt = dir.join("usft.receipt.json");
+
+        let summary = vectorize_bev_outputs(
+            &scene,
+            &probs,
+            &cloud,
+            &out_dxf,
+            &out_qa,
+            &out_asprs,
+            &out_receipt,
+            "corridor-v6.2-onnx",
+        )
+        .expect("vectorize us-ft");
+
+        assert!(summary.polyline_count >= 2);
+        assert_eq!(summary.point_count, 1);
+        assert_eq!(summary.qa_flag_count, 1);
+
+        // Verify DXF pole world coordinate maps cleanly back to US Survey Feet within < 1e-3 ft.
+        let dxf = DxfDocument::from_dxf_path(&out_dxf).expect("read usft dxf");
+        let pole = dxf
+            .points
+            .iter()
+            .find(|p| p.layer == "POLE")
+            .expect("POLE point");
+        let expected_pole_x = origin.x + 1.60 * us_ft_per_m;
+        let expected_pole_y = origin.y + 1.65 * us_ft_per_m;
+        assert!(
+            (pole.pos[0] - expected_pole_x).abs() < 1e-3,
+            "pole x={} expected={}",
+            pole.pos[0],
+            expected_pole_x
+        );
+        assert!(
+            (pole.pos[1] - expected_pole_y).abs() < 1e-3,
+            "pole y={} expected={}",
+            pole.pos[1],
+            expected_pole_y
+        );
+        assert!(
+            (pole.pos[2] - origin.z).abs() < 1e-3,
+            "pole z={} expected={}",
+            pole.pos[2],
+            origin.z
+        );
+
+        // Verify DXF polylines are in State Plane US Survey Feet range (not meters!).
+        for pl in &dxf.polylines {
+            for v in &pl.vertices {
+                assert!(
+                    v[0] >= origin.x - 1.0 && v[0] <= origin.x + 10.5 * us_ft_per_m,
+                    "polyline x={} out of US Survey Feet bounds",
+                    v[0]
+                );
+                assert!(
+                    v[1] >= origin.y - 1.0 && v[1] <= origin.y + 8.5 * us_ft_per_m,
+                    "polyline y={} out of US Survey Feet bounds",
+                    v[1]
+                );
+                assert!((v[2] - origin.z).abs() < 1e-3);
+            }
+        }
+
+        // Verify QA flag world & local coordinates map cleanly back to US Survey Feet within < 1e-3 ft.
+        let qa = QaQueue::from_corridor_qa_json(&out_qa, origin).expect("load qa");
+        assert_eq!(qa.flags.len(), 1);
+        let expected_qa_lx = (5.60 * us_ft_per_m) as f32;
+        let expected_qa_ly = (1.65 * us_ft_per_m) as f32;
+        assert!(
+            (qa.flags[0].pos_local[0] - expected_qa_lx).abs() < 1e-3,
+            "qa lx={} expected={}",
+            qa.flags[0].pos_local[0],
+            expected_qa_lx
+        );
+        assert!(
+            (qa.flags[0].pos_local[1] - expected_qa_ly).abs() < 1e-3,
+            "qa ly={} expected={}",
+            qa.flags[0].pos_local[1],
+            expected_qa_ly
+        );
+
+        // Verify ASPRS grid cell size and classification in US Survey Feet (including height-sliced veg 3/4/5).
+        let grid = AsprsGrid::from_path(&out_asprs).expect("load asprs grid");
+        assert!(
+            (grid.cell_size_m as f64 - 0.10 * us_ft_per_m).abs() < 1e-5,
+            "grid cell_size={} expected={}",
+            grid.cell_size_m,
+            0.10 * us_ft_per_m
+        );
+        let n_pts = cloud.points.len();
+        assert_eq!(summary.asprs_classes[n_pts - 3], 3); // +1.0 m -> Low Veg
+        assert_eq!(summary.asprs_classes[n_pts - 2], 4); // +2.0 m -> Med Veg
+        assert_eq!(summary.asprs_classes[n_pts - 1], 5); // +4.0 m -> High Veg
+
+        let applied = apply_asprs_grid_to_cloud(&mut cloud, &grid, Some(&dxf));
+        assert!(applied >= 8000);
+        assert_eq!(cloud.points[n_pts - 3].classification(), 3);
+        assert_eq!(cloud.points[n_pts - 2].classification(), 4);
+        assert_eq!(cloud.points[n_pts - 1].classification(), 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

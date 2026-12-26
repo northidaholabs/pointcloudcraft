@@ -1418,7 +1418,7 @@ fn parse_wkt_vlr(data: &[u8]) -> CrsInfo {
     }
 }
 
-fn extract_crs_from_header(header: &las::Header) -> CrsInfo {
+pub(crate) fn extract_crs_from_header(header: &las::Header) -> CrsInfo {
     // 1. Prefer OGC WKT VLR (record_id 2112) in both VLRs and LAS 1.4 EVLRs.
     for vlr in header.vlrs().iter().chain(header.evlrs().iter()) {
         if vlr.user_id.eq_ignore_ascii_case("LASF_Projection") && vlr.record_id == 2112 {
