@@ -228,6 +228,13 @@ impl PointCloud {
         {
             return Self::from_ply_path_cancellable(path, cancel);
         }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tzf"))
+        {
+            return crate::tzf::load_tzf_path(path, cancel);
+        }
         let meta_before = std::fs::metadata(path)?;
         if !meta_before.is_file() {
             return Err(PccError::InvalidData(format!(
@@ -522,6 +529,59 @@ impl PointCloud {
                 }
                 Err(e) => {
                     let _ = tx.send(LoadStreamEvent::Error(e));
+                }
+            }
+            return;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tzf"))
+        {
+            match crate::tzf::load_tzf_path(path, cancel) {
+                Ok(c) => {
+                    let expected = c.points.len() as u64;
+                    if tx
+                        .send(LoadStreamEvent::Header {
+                            source_path: path.to_path_buf(),
+                            name: c.name.clone(),
+                            expected_points: expected,
+                            origin_world: c.origin_world,
+                            bounds: c.bounds.clone(),
+                            crs: c.crs.clone(),
+                            copc_node_count: None,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let points = Arc::try_unwrap(c.points).unwrap_or_else(|arc| (*arc).clone());
+                    if tx
+                        .send(LoadStreamEvent::Chunk {
+                            points,
+                            has_rgb: c.has_rgb,
+                            has_classifications: c.has_classifications,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if tx
+                        .send(LoadStreamEvent::Finished {
+                            input_sha256: c.input_sha256.unwrap_or_default(),
+                            bounds: c.bounds,
+                            has_rgb: c.has_rgb,
+                            has_classifications: c.has_classifications,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    if tx.send(LoadStreamEvent::Error(e)).is_err() {
+                        return;
+                    }
                 }
             }
             return;

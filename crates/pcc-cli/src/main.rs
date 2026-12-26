@@ -470,6 +470,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "show_extract": { "type": "boolean" },
                                 "show_mcp_connect": { "type": "boolean" },
+                                "show_x9_scanner": { "type": "boolean" },
                                 "extract_tab": { "type": "string", "description": "single | batch | history" },
                                 "show_palette": { "type": "boolean" },
                                 "show_guide": { "type": "boolean" },
@@ -480,6 +481,31 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "reset_class_mask": { "type": "boolean" },
                                 "solo_class_bits": { "type": "integer" },
                                 "toggle_class_bits": { "type": "integer" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_x9_status",
+                        "description": "Query or refresh live Trimble X9 Bridge status, projects, registration verdicts, mission coverage, and next-station plan in PointCloudCraft.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "bridge_url": { "type": "string", "description": "Optional X9 bridge base URL (default http://127.0.0.1:8795/v1)" },
+                                "token": { "type": "string", "description": "Optional bearer token" },
+                                "project_id": { "type": "string", "description": "Optional project_id to focus" },
+                                "refresh": { "type": "boolean", "description": "Probe live bridge before returning (default true)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_x9_sync",
+                        "description": "Download registered .tzf stations from the X9 Bridge, merge levelled 3D clouds into the live PointCloudCraft viewport, and place 3D station and next-station tripod markers.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "bridge_url": { "type": "string", "description": "Optional X9 bridge base URL" },
+                                "token": { "type": "string", "description": "Optional bearer token" },
+                                "project_id": { "type": "string", "description": "Optional project_id to sync" }
                             }
                         }
                     }
@@ -564,6 +590,15 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 "pcc_live_ui" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.ui", args_val).map_err(|e| e.to_string()),
+                ),
+                "pcc_x9_status" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.x9_status", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
+                "pcc_x9_sync" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.x9_sync", args_val).map_err(|e| e.to_string()),
                 ),
                 "pcc_extract" => mcp_tool_result(
                     id,
@@ -767,7 +802,9 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_edit_feature"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_adapt_local"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_extract_native"));
-        assert_eq!(tools.len(), 21);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_x9_sync"));
+        assert_eq!(tools.len(), 23);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

@@ -17,6 +17,8 @@ pub mod nilabs_adapt;
 pub mod nilabs_batch;
 pub mod nilabs_extract;
 pub mod qa;
+pub mod tzf;
+pub mod x9;
 
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
@@ -76,6 +78,20 @@ pub use nilabs::{
     LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+pub use tzf::{
+    build_point_cloud_from_world_points, decode_tzf_points_world, load_tzf_bytes, load_tzf_path,
+    tzf_crs_info, TZF_CRS_LABEL,
+};
+pub use x9::{
+    download_x9_scan_tzf, fetch_x9_mission, fetch_x9_next_station_plan, fetch_x9_projects,
+    fetch_x9_registration, fetch_x9_scans, fetch_x9_status, probe_x9_health,
+    propose_x9_next_station, sign_off_x9_mission, trigger_x9_scan, x9_endpoint_url, X9BridgeConfig,
+    X9BridgeInfo, X9FaceCoverage, X9Health, X9Job, X9Landmark, X9Leveling, X9Mission,
+    X9MissionTarget, X9NextStation, X9NextStationCandidate, X9NextStationMarker, X9NextStationPlan,
+    X9NextStationRequest, X9Project, X9RegisteredStation, X9Registration, X9RegistrationPair,
+    X9ScanRequest, X9ScanSummary, X9ScannerInfo, X9StationChecks, X9Status, X9Wall,
+    DEFAULT_X9_BRIDGE_URL,
+};
 
 use thiserror::Error;
 

@@ -13,6 +13,7 @@ mod rpc_ui;
 mod theme;
 mod viewport;
 mod workspace;
+mod x9_bridge;
 
 use adapt_bridge::LocalAdaptState;
 use ai_bridge::{CloudOtpEvent, ExternalAgentActivity, NarrowAiWorkerEvent};
@@ -100,6 +101,7 @@ struct PccApp {
     narrow_ai_health_rx: Option<Receiver<EngineHealth>>,
     local_adapt: LocalAdaptState,
     native_ai: native_bridge::NativeAiState,
+    x9_scanner: x9_bridge::X9ScannerState,
     narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
     narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
@@ -293,6 +295,7 @@ impl PccApp {
             narrow_ai_health_rx: None,
             local_adapt: LocalAdaptState::default(),
             native_ai: native_bridge::NativeAiState::detect(),
+            x9_scanner: x9_bridge::X9ScannerState::default(),
             narrow_ai_rx: None,
             narrow_ai_cancel: None,
             narrow_ai_started: None,
@@ -373,6 +376,7 @@ impl eframe::App for PccApp {
         self.poll_background_narrow_ai();
         self.poll_background_adapt();
         self.poll_native_ai();
+        self.poll_x9_scanner();
         self.poll_control_requests(ctx);
 
         // Drag-and-drop .las/.laz directly onto the window
@@ -518,8 +522,9 @@ impl eframe::App for PccApp {
         // Narrow AI Extraction Drawer (Corridor Linework AI + Canopy & Tree AI)
         self.draw_extract_window(ctx);
 
-        // Connect AI Agent (MCP) Modal
+        // Connect AI Agent (MCP) Modal & X9 Scanner 3D Cockpit
         self.draw_mcp_connect_window(ctx);
+        self.draw_x9_scanner_window(ctx);
 
         // Cmd/Ctrl+K Unified Command Palette & AI Copilot
         self.draw_command_palette(ctx);
@@ -537,6 +542,7 @@ impl eframe::App for PccApp {
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()
             || self.native_ai.pick_model_dir_rx.is_some()
+            || self.x9_scanner.has_bg_work()
             || self.narrow_ai_health_rx.is_some()
             || self.local_adapt.in_flight.is_some()
             || self.local_adapt.adapters_rx.is_some()
@@ -664,6 +670,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         narrow_ai_health_rx: None,
         local_adapt: LocalAdaptState::default(),
         native_ai: native_bridge::NativeAiState::default(),
+        x9_scanner: x9_bridge::X9ScannerState::default(),
         narrow_ai_rx: None,
         narrow_ai_cancel: None,
         narrow_ai_started: None,

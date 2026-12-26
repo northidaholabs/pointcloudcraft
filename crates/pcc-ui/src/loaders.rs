@@ -321,8 +321,8 @@ impl PccApp {
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
                 .add_filter(
-                    "Point Cloud (.laz, .las, .ply)",
-                    &["laz", "las", "ply", "LAZ", "LAS", "PLY"],
+                    "Point Cloud (.laz, .las, .tzf, .ply)",
+                    &["laz", "las", "tzf", "ply", "LAZ", "LAS", "TZF", "PLY"],
                 )
                 .pick_file();
             if tx.send(picked).is_err() {
@@ -340,8 +340,8 @@ impl PccApp {
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
                 .add_filter(
-                    "Point Clouds (.laz, .las, .ply)",
-                    &["las", "laz", "ply", "LAS", "LAZ", "PLY"],
+                    "Point Clouds (.laz, .las, .tzf, .ply)",
+                    &["las", "laz", "tzf", "ply", "LAS", "LAZ", "TZF", "PLY"],
                 )
                 .pick_files();
             if tx.send(picked).is_err() {

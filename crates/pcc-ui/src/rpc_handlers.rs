@@ -73,6 +73,8 @@ impl PccApp {
                     "profile_sync_3d": self.profile_sync_3d,
                     "show_extract": self.show_narrow_ai,
                     "show_mcp_connect": self.show_mcp_connect,
+                    "show_x9_scanner": self.x9_scanner.show_window,
+                    "x9_connected": self.x9_scanner.connected,
                     "show_palette": self.show_palette,
                     "show_guide": self.show_guide,
                     "show_profile": self.show_profile,
@@ -321,6 +323,8 @@ impl PccApp {
             }
             "pcc.measure" => self.handle_rpc_measure(id, params),
             "pcc.draft" => self.handle_rpc_draft(id, params),
+            "pcc.x9_status" => self.handle_rpc_x9_status(id, params),
+            "pcc.x9_sync" => self.handle_rpc_x9_sync(id, params),
             "pcc.save_workspace" => {
                 let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
                     return err(-32602, "Invalid params: expected string 'path'");
