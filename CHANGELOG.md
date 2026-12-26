@@ -2,6 +2,11 @@
 
 All notable changes to PointCloudCraft are documented in this file.
 
+## [0.5.1] - 2026-12-26
+
+### Changed
+- **Production Ed25519 verifying key**: compiled the North Idaho Labs production release Ed25519 public key into `pcc-core` (`DEFAULT_VERIFYING_KEY_HEX`) so offline `nilabs.lic` + encrypted `.nilm` bundles verify out of the box without setting `NILABS_VERIFYING_KEY_HEX`.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
