@@ -6,18 +6,25 @@
 //! Glass-Box `qa_flags.json`, and SHA-256 `receipt.json`.
 
 use crate::bev::{
-    build_bev_scene_from_cloud, build_bev_scene_from_las_path_scaled, build_channels, build_tiles,
-    meters_per_linear_unit, TILE,
+    build_bev_scene_from_cloud, build_bev_scene_from_las_path_scaled,
+    build_channels_with_intensity_mask, build_tiles, meters_per_linear_unit, TILE,
 };
 use crate::native_vectorize::{vectorize_bev_outputs, NativeVectorSummary, NUM_PROBS};
 use crate::nilabs::{ExtractionArtifacts, ExtractionProgress, NarrowAiWorkflow};
 use crate::qa::sha256_file;
+use crate::sensor_profile::{
+    detect_sensor_profile_scene, ResolvedProfile, SensorProfile, SensorProfileDecision,
+};
 use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const MANIFEST_FILENAME: &str = "model-manifest.json";
+pub use crate::sensor_profile::{
+    discover_native_model_dir, discover_native_model_dir_exact,
+    discover_native_model_dir_for_profile, platform_model_data_dir,
+    platform_model_data_dir_for_profile, platform_models_root_dir, MANIFEST_FILENAME,
+};
 pub const DEFAULT_GROUND_ONNX: &str = "corridor-ground.onnx";
 pub const DEFAULT_VERT_ONNX: &str = "corridor-vert.onnx";
 const INFER_BATCH_SIZE: usize = 4;
@@ -40,10 +47,14 @@ pub struct ModelManifest {
     pub schema: String,
     #[serde(default = "default_manifest_version")]
     pub version: String,
+    #[serde(default)]
+    pub profile: Option<String>,
     #[serde(default = "default_true")]
     pub include_rgb: bool,
     #[serde(default = "default_true")]
     pub include_phys: bool,
+    #[serde(default)]
+    pub include_intensity_mask: bool,
     /// True when ONNX graphs already include Softmax (ground) / Sigmoid (vertical) outputs
     /// (always true for `nilabs-corridor-onnx/v1`).
     #[serde(default = "default_true")]
@@ -76,88 +87,9 @@ pub struct NativeExtractionResult {
     pub summary: NativeVectorSummary,
     pub model_version: String,
     pub tile_count: usize,
-}
-
-/// Discover a local native ONNX model directory containing `model-manifest.json`.
-///
-/// Search order:
-/// 1. `explicit` path (if provided)
-/// 2. `PCC_MODEL_DIR` environment variable
-/// 3. `<exe_dir>/models/corridor`
-/// 4. Platform user data dir (`~/.local/share/pointcloudcraft/models/corridor` on Linux,
-///    `~/Library/Application Support/pointcloudcraft/models/corridor` on macOS,
-///    `%LOCALAPPDATA%\pointcloudcraft\models\corridor` on Windows).
-pub fn discover_native_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        if has_manifest(dir) {
-            return Some(dir.to_path_buf());
-        }
-    }
-    if let Ok(raw) = std::env::var("PCC_MODEL_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if has_manifest(&p) {
-                return Some(p);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let candidate = exe_dir.join("models").join("corridor");
-            if has_manifest(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(data_dir) = platform_model_data_dir() {
-        if has_manifest(&data_dir) {
-            return Some(data_dir);
-        }
-    }
-    None
-}
-
-/// Default platform user data directory where native corridor ONNX models are stored.
-pub fn platform_model_data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|d| d.join("pointcloudcraft").join("models").join("corridor"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(PathBuf::from).map(|h| {
-            h.join("Library")
-                .join("Application Support")
-                .join("pointcloudcraft")
-                .join("models")
-                .join("corridor")
-        })
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(xdg)
-                    .join("pointcloudcraft")
-                    .join("models")
-                    .join("corridor"),
-            );
-        }
-        std::env::var_os("HOME").map(PathBuf::from).map(|h| {
-            h.join(".local")
-                .join("share")
-                .join("pointcloudcraft")
-                .join("models")
-                .join("corridor")
-        })
-    }
-}
-
-fn has_manifest(dir: &Path) -> bool {
-    dir.join(MANIFEST_FILENAME).is_file()
+    pub profile_decision: SensorProfileDecision,
+    pub active_profile: ResolvedProfile,
+    pub fallback_note: Option<String>,
 }
 
 /// Parse `model-manifest.json` (accepting canonical nested or flat Track A schemas).
@@ -177,6 +109,10 @@ fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
         .and_then(|v| v.as_str())
         .unwrap_or("corridor-native-onnx")
         .to_string();
+    let profile = val
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let include_rgb = val
         .get("include_rgb")
         .or_else(|| val.get("rgb"))
@@ -187,6 +123,11 @@ fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
         .or_else(|| val.get("phys"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let include_intensity_mask = val
+        .get("include_intensity_mask")
+        .or_else(|| val.get("intensity_mask"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let outputs_are_probabilities = val
         .get("outputs_are_probabilities")
         .and_then(|v| v.as_bool())
@@ -255,8 +196,10 @@ fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
     Ok(ModelManifest {
         schema,
         version,
+        profile,
         include_rgb,
         include_phys,
+        include_intensity_mask,
         outputs_are_probabilities,
         ground: OnnxModelEntry {
             file: ground_file,
@@ -344,12 +287,33 @@ pub fn load_and_verify_manifest(model_dir: &Path) -> Result<VerifiedModelBundle>
     })
 }
 
-/// Run 1-click native ONNX extraction on a `.las`/`.laz` file, writing `out_dxf` plus sibling
-/// `*-qa.json`, `*-asprs-grid.bin`, and `*.receipt.json`.
+/// Run 1-click native ONNX extraction on a `.las`/`.laz` file (auto-routed sensor profile).
 pub fn run_native_extraction_path<F>(
     input_path: &Path,
     out_dxf: &Path,
     model_dir: Option<&Path>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<NativeExtractionResult>
+where
+    F: FnMut(ExtractionProgress),
+{
+    run_native_extraction_path_with_profile(
+        input_path,
+        out_dxf,
+        model_dir,
+        SensorProfile::Auto,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Run 1-click native ONNX extraction on a `.las`/`.laz` file with explicit sensor profile routing.
+pub fn run_native_extraction_path_with_profile<F>(
+    input_path: &Path,
+    out_dxf: &Path,
+    model_dir: Option<&Path>,
+    profile: SensorProfile,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<NativeExtractionResult>
@@ -366,14 +330,43 @@ where
         percent: Some(2.0),
     });
     let cloud = PointCloud::from_las_path_cancellable(input_path, cancel)?;
-    run_native_extraction_cloud(&cloud, out_dxf, model_dir, cancel, on_progress)
+    run_native_extraction_cloud_with_profile(
+        &cloud,
+        out_dxf,
+        model_dir,
+        profile,
+        cancel,
+        on_progress,
+    )
 }
 
-/// Run 1-click native ONNX extraction on an already-loaded `PointCloud`.
+/// Run 1-click native ONNX extraction on an already-loaded `PointCloud` (auto-routed sensor profile).
 pub fn run_native_extraction_cloud<F>(
     cloud: &PointCloud,
     out_dxf: &Path,
     model_dir: Option<&Path>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<NativeExtractionResult>
+where
+    F: FnMut(ExtractionProgress),
+{
+    run_native_extraction_cloud_with_profile(
+        cloud,
+        out_dxf,
+        model_dir,
+        SensorProfile::Auto,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Run 1-click native ONNX extraction on an already-loaded `PointCloud` with sensor profile routing.
+pub fn run_native_extraction_cloud_with_profile<F>(
+    cloud: &PointCloud,
+    out_dxf: &Path,
+    model_dir: Option<&Path>,
+    profile: SensorProfile,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<NativeExtractionResult>
@@ -383,29 +376,11 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(PccError::Cancelled("Native extraction cancelled".into()));
     }
-    let resolved_dir = discover_native_model_dir(model_dir).ok_or_else(|| {
-        PccError::EngineUnavailable(
-            "Native ONNX model bundle not found. Set PCC_MODEL_DIR or select a model folder containing model-manifest.json."
-                .into(),
-        )
-    })?;
-
-    on_progress(ExtractionProgress {
-        job_id: "native-onnx".into(),
-        stage: "verify".into(),
-        message: "Verifying ONNX model SHA-256…".into(),
-        percent: Some(5.0),
-    });
-    let bundle = load_and_verify_manifest(&resolved_dir)?;
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(PccError::Cancelled("Native extraction cancelled".into()));
-    }
     on_progress(ExtractionProgress {
         job_id: "native-onnx".into(),
         stage: "bev".into(),
-        message: "Building 10 cm BEV grid…".into(),
-        percent: Some(10.0),
+        message: "Building 10 cm BEV grid & routing sensor profile…".into(),
+        percent: Some(6.0),
     });
     let meters_per_unit = meters_per_linear_unit(&cloud.crs.units);
     let scene = match cloud.source_path.as_deref() {
@@ -415,14 +390,44 @@ where
                     e.eq_ignore_ascii_case("las") || e.eq_ignore_ascii_case("laz")
                 }) =>
         {
-            build_bev_scene_from_las_path_scaled(p, bundle.manifest.include_rgb, meters_per_unit)?
+            build_bev_scene_from_las_path_scaled(p, true, meters_per_unit)?
         }
         _ => build_bev_scene_from_cloud(cloud)?,
     };
-    let (channels, n_ch) = build_channels(
+    let profile_decision = detect_sensor_profile_scene(&scene, profile);
+    let (resolved_dir, active_profile, fallback_note) =
+        discover_native_model_dir_for_profile(model_dir, profile_decision.profile).ok_or_else(
+            || {
+                PccError::EngineUnavailable(
+                    "Native ONNX model bundle not found. Set PCC_MODEL_DIR or select a model folder containing model-manifest.json."
+                        .into(),
+                )
+            },
+        )?;
+    if let Some(note) = &fallback_note {
+        eprintln!("[pcc-native] {note}");
+    }
+
+    on_progress(ExtractionProgress {
+        job_id: "native-onnx".into(),
+        stage: "verify".into(),
+        message: format!(
+            "Profile {} ({}) · Verifying ONNX SHA-256…",
+            active_profile.display_name(),
+            profile_decision.reason
+        ),
+        percent: Some(12.0),
+    });
+    let bundle = load_and_verify_manifest(&resolved_dir)?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PccError::Cancelled("Native extraction cancelled".into()));
+    }
+    let (channels, n_ch) = build_channels_with_intensity_mask(
         &scene,
         bundle.manifest.include_rgb,
         bundle.manifest.include_phys,
+        bundle.manifest.include_intensity_mask,
     );
     let tiles = build_tiles(&scene);
     let tile_count = tiles.len();
@@ -475,6 +480,21 @@ where
     });
 
     let source_path = cloud.source_path.clone().unwrap_or_default();
+    let msg = match &fallback_note {
+        Some(note) => format!(
+            "Native ONNX ({} · {} · {}; {})",
+            bundle.manifest.version,
+            active_profile.as_str(),
+            profile_decision.reason,
+            note
+        ),
+        None => format!(
+            "Native ONNX ({} · {} · {})",
+            bundle.manifest.version,
+            active_profile.as_str(),
+            profile_decision.reason
+        ),
+    };
     let artifacts = ExtractionArtifacts {
         job_id: "native-onnx".into(),
         workflow: NarrowAiWorkflow::Corridor,
@@ -487,7 +507,7 @@ where
         asprs_grid_path: Some(out_asprs_grid),
         gpkg_path: None,
         csv_path: None,
-        message: format!("Native ONNX ({})", bundle.manifest.version),
+        message: msg,
     };
 
     Ok(NativeExtractionResult {
@@ -495,7 +515,48 @@ where
         summary,
         model_version: bundle.manifest.version,
         tile_count,
+        profile_decision,
+        active_profile,
+        fallback_note,
     })
+}
+
+/// Slice `[bs, n_ch, H*W]` ground tensor to `[bs, v_in_ch, H*W]` for the vertical head,
+/// matching `corridor/bev.py::_vert_input`:
+/// when `include_intensity_mask` is true and `v_in_ch < n_ch`, preserves the trailing
+/// `has_continuous_intensity` channel (`n_ch - 1`) while omitting ground-only `phys` channels.
+pub fn slice_vert_tile_input(
+    g_input: &[f32],
+    bs: usize,
+    n_ch: usize,
+    v_in_ch: usize,
+    hw: usize,
+    include_intensity_mask: bool,
+) -> Vec<f32> {
+    if v_in_ch >= n_ch {
+        return g_input.to_vec();
+    }
+    let mut sliced = vec![0.0f32; bs * v_in_ch * hw];
+    if include_intensity_mask && v_in_ch >= 1 {
+        let base_v = v_in_ch - 1;
+        for b in 0..bs {
+            let src_off = b * n_ch * hw;
+            let dst_off = b * v_in_ch * hw;
+            sliced[dst_off..dst_off + base_v * hw]
+                .copy_from_slice(&g_input[src_off..src_off + base_v * hw]);
+            let src_mask = src_off + (n_ch - 1) * hw;
+            let dst_mask = dst_off + base_v * hw;
+            sliced[dst_mask..dst_mask + hw].copy_from_slice(&g_input[src_mask..src_mask + hw]);
+        }
+    } else {
+        for b in 0..bs {
+            let src_off = b * n_ch * hw;
+            let dst_off = b * v_in_ch * hw;
+            sliced[dst_off..dst_off + v_in_ch * hw]
+                .copy_from_slice(&g_input[src_off..src_off + v_in_ch * hw]);
+        }
+    }
+    sliced
 }
 
 #[cfg(feature = "native-ai")]
@@ -594,14 +655,14 @@ where
         let g_out_ch = g_shape.get(1).copied().unwrap_or(3) as usize;
 
         let v_input = if v_in_ch < n_ch {
-            let mut sliced = vec![0.0f32; bs * v_in_ch * hw];
-            for b in 0..bs {
-                let src_off = b * n_ch * hw;
-                let dst_off = b * v_in_ch * hw;
-                sliced[dst_off..dst_off + v_in_ch * hw]
-                    .copy_from_slice(&g_input[src_off..src_off + v_in_ch * hw]);
-            }
-            sliced
+            slice_vert_tile_input(
+                &g_input,
+                bs,
+                n_ch,
+                v_in_ch,
+                hw,
+                bundle.manifest.include_intensity_mask,
+            )
         } else {
             g_input
         };
@@ -700,7 +761,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bev::{build_bev_scene, build_bev_scene_from_las_path, BevPoint};
+    use crate::bev::{build_bev_scene, build_bev_scene_from_las_path, build_channels, BevPoint};
     use crate::native_vectorize::{
         CH_BUILDING, CH_CROSSWALK, CH_FENCE_BARRIER, CH_PAINT, CH_POLE, CH_ROAD, CH_SIDEWALK,
         CH_SIGN, CH_SIGNAL, CH_VEGETATION,
@@ -1167,6 +1228,183 @@ mod tests {
         assert!(
             max_prob_diff < 1e-4,
             "first_10_columns prob drift too large: {max_prob_diff}"
+        );
+    }
+
+    #[test]
+    fn build_channels_24ch_intensity_mask_continuous_and_binary() {
+        // Continuous multi-level intensity -> 24 channels, mask ch[23] == 1.0, intensity ch[1] > 0.
+        let mut cont_pts = Vec::new();
+        for ix in 0..20 {
+            for iy in 0..20 {
+                cont_pts.push(BevPoint {
+                    x: 100.0 + ix as f64 * 0.10 + 0.05,
+                    y: 200.0 + iy as f64 * 0.10 + 0.05,
+                    z: 10.0,
+                    intensity: 30.0 + ((ix * 7 + iy * 11) % 180) as f64,
+                    rgb: Some([0.4, 0.5, 0.6]),
+                });
+            }
+        }
+        // Add an elevated pole/sign return in [1.5, 4.5 m] to exercise band & phys sign intensity.
+        cont_pts.push(BevPoint {
+            x: 100.55,
+            y: 200.55,
+            z: 12.2,
+            intensity: 190.0,
+            rgb: Some([0.9, 0.9, 0.9]),
+        });
+        let cont_scene = build_bev_scene(&cont_pts, true).expect("cont scene");
+        let (cont_ch, cont_n) = build_channels_with_intensity_mask(&cont_scene, true, true, true);
+        assert_eq!(cont_n, 24);
+        assert!(cont_ch.iter().all(|v| v.is_finite()));
+        for c in 0..cont_scene.columns.ix.len() {
+            assert_eq!(cont_ch[c * 24 + 23], 1.0, "continuous mask must be 1.0");
+        }
+        assert!(
+            (0..cont_scene.columns.ix.len()).any(|c| cont_ch[c * 24 + 1] > 0.0),
+            "continuous ground intensity must be preserved"
+        );
+
+        // Binary {0, 1} Geiger-mode intensity -> 24 channels, mask ch[23] == 0.0 and all intensity
+        // channels (1, 7, 9, 11, 13, 22) must be cleanly zeroed (matching corridor/bev.py).
+        let bin_pts: Vec<BevPoint> = cont_pts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| BevPoint {
+                intensity: if i % 2 == 0 { 1.0 } else { 0.0 },
+                ..*p
+            })
+            .collect();
+        let bin_scene = build_bev_scene(&bin_pts, true).expect("bin scene");
+        let (bin_ch, bin_n) = build_channels_with_intensity_mask(&bin_scene, true, true, true);
+        assert_eq!(bin_n, 24);
+        assert!(bin_ch.iter().all(|v| v.is_finite()));
+        for c in 0..bin_scene.columns.ix.len() {
+            let base = c * 24;
+            assert_eq!(bin_ch[base + 1], 0.0, "ground intensity must be zeroed");
+            assert_eq!(bin_ch[base + 7], 0.0, "band0 intensity must be zeroed");
+            assert_eq!(bin_ch[base + 9], 0.0, "band1 intensity must be zeroed");
+            assert_eq!(bin_ch[base + 11], 0.0, "band2 intensity must be zeroed");
+            assert_eq!(bin_ch[base + 13], 0.0, "band3 intensity must be zeroed");
+            assert_eq!(bin_ch[base + 22], 0.0, "phys sign intensity must be zeroed");
+            assert_eq!(bin_ch[base + 23], 0.0, "binary intensity mask must be 0.0");
+        }
+    }
+
+    #[test]
+    fn slice_vert_tile_input_preserves_trailing_intensity_mask_for_v7() {
+        let bs = 2usize;
+        let n_ch = 24usize;
+        let v_in_ch = 20usize;
+        let hw = 4usize;
+        let mut g_input = vec![0.0f32; bs * n_ch * hw];
+        for b in 0..bs {
+            for c in 0..n_ch {
+                for p in 0..hw {
+                    g_input[(b * n_ch + c) * hw + p] = (b * 100 + c) as f32 + p as f32 * 0.01;
+                }
+            }
+        }
+        let v_in = slice_vert_tile_input(&g_input, bs, n_ch, v_in_ch, hw, true);
+        assert_eq!(v_in.len(), bs * v_in_ch * hw);
+        for b in 0..bs {
+            // Channels 0..19 preserved verbatim (15 base + 4 RGB)
+            for c in 0..19 {
+                let got = v_in[(b * v_in_ch + c) * hw];
+                let exp = (b * 100 + c) as f32;
+                assert_eq!(got, exp, "b={b} c={c}");
+            }
+            // Channel 19 of vertical input must be channel 23 (intensity_mask), skipping phys 19..22!
+            let got_mask = v_in[(b * v_in_ch + 19) * hw];
+            let exp_mask = (b * 100 + 23) as f32;
+            assert_eq!(got_mask, exp_mask, "b={b} trailing intensity_mask");
+        }
+    }
+
+    #[test]
+    fn parse_airborne_v7_manifest_fields() {
+        let raw = r#"{
+            "schema": "nilabs-corridor-onnx/v1",
+            "version": "v7-any-sensor",
+            "profile": "airborne",
+            "ground_onnx": "corridor-ground.onnx",
+            "ground_sha256": "5f782a3cd944f8eb731be622e55e2b6fad9d39fb3372029bbd6b8e52ed4e4af5",
+            "ground_in_channels": 24,
+            "ground_outputs": 6,
+            "vert_onnx": "corridor-vert.onnx",
+            "vert_sha256": "c0d263d88a2e6007f48c50978cf8a9498655beaf3d38ec89d0b6180e7ac36a62",
+            "vert_in_channels": 20,
+            "vert_outputs": 6,
+            "include_rgb": true,
+            "include_phys": true,
+            "include_intensity_mask": true
+        }"#;
+        let m = parse_manifest_json(raw).expect("parse v7 manifest");
+        assert_eq!(m.version, "v7-any-sensor");
+        assert_eq!(m.profile.as_deref(), Some("airborne"));
+        assert!(m.include_intensity_mask);
+        assert_eq!(m.ground.in_channels, Some(24));
+        assert_eq!(m.vertical.in_channels, Some(20));
+    }
+
+    #[cfg(feature = "native-ai")]
+    #[test]
+    fn airborne_v7_ort_inference_smoke_when_installed() {
+        let Some(air_dir) = discover_native_model_dir_exact(None, ResolvedProfile::Airborne) else {
+            eprintln!("Skipping airborne_v7_ort_inference_smoke_when_installed: corridor-airborne bundle not installed");
+            return;
+        };
+        let bundle = load_and_verify_manifest(&air_dir).expect("verify airborne manifest");
+        assert_eq!(bundle.manifest.profile.as_deref(), Some("airborne"));
+        assert!(bundle.manifest.include_intensity_mask);
+        assert_eq!(bundle.manifest.ground.in_channels, Some(24));
+        assert_eq!(bundle.manifest.vertical.in_channels, Some(20));
+
+        // Build a synthetic sparse airborne corridor (binary intensity -> auto-routes to Airborne).
+        let mut pts = Vec::new();
+        for ix in 0..40 {
+            for iy in 0..20 {
+                pts.push(BevPoint {
+                    x: 500_000.0 + ix as f64 * 0.40 + 0.05,
+                    y: 4_900_000.0 + iy as f64 * 0.40 + 0.05,
+                    z: 100.0,
+                    intensity: if (ix + iy) % 2 == 0 { 1.0 } else { 0.0 },
+                    rgb: Some([0.3, 0.3, 0.3]),
+                });
+            }
+        }
+        let scene = build_bev_scene(&pts, true).expect("scene");
+        let decision = detect_sensor_profile_scene(&scene, SensorProfile::Auto);
+        assert_eq!(decision.profile, ResolvedProfile::Airborne);
+
+        let (channels, n_ch) = build_channels_with_intensity_mask(
+            &scene,
+            bundle.manifest.include_rgb,
+            bundle.manifest.include_phys,
+            bundle.manifest.include_intensity_mask,
+        );
+        assert_eq!(n_ch, 24);
+        let tiles = build_tiles(&scene);
+        assert!(!tiles.is_empty());
+
+        let cancel = AtomicBool::new(false);
+        let probs = infer_tiles_onnx(
+            &bundle,
+            &channels,
+            n_ch,
+            scene.columns.ix.len(),
+            &tiles,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("airborne v7 ORT inference");
+        assert_eq!(probs.len(), scene.columns.ix.len() * NUM_PROBS);
+        assert!(
+            probs
+                .iter()
+                .all(|&p| p.is_finite() && (0.0..=1.0).contains(&p)),
+            "all airborne v7 ORT output probabilities must be finite and in [0, 1]"
         );
     }
 }

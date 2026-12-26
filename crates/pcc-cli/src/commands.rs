@@ -1,7 +1,8 @@
 use pcc_core::{
     adapt_local, build_batch_items, default_inventory_path, load_and_verify_manifest,
-    run_batch_fifo, run_native_extraction_path, AdaptOutcome, AdaptRequest, BatchItemState,
-    NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, ProcessedInventory,
+    run_batch_fifo, run_native_extraction_path_with_profile, AdaptOutcome, AdaptRequest,
+    BatchItemState, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, ProcessedInventory,
+    SensorProfile,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -152,21 +153,35 @@ pub(crate) fn run_extract_native_cmd(
     cloud: PathBuf,
     out: PathBuf,
     model_dir: Option<PathBuf>,
+    profile: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let parsed_profile = SensorProfile::from_str_loose(&profile)
+        .ok_or_else(|| format!("Unknown profile '{}' (expected auto|mls|airborne)", profile))?;
     let out_dxf = resolve_extract_native_out_path(&cloud, &out);
     let cancel = AtomicBool::new(false);
-    let res =
-        run_native_extraction_path(&cloud, &out_dxf, model_dir.as_deref(), &cancel, |prog| {
+    let res = run_native_extraction_path_with_profile(
+        &cloud,
+        &out_dxf,
+        model_dir.as_deref(),
+        parsed_profile,
+        &cancel,
+        |prog| {
             if let Some(pct) = prog.percent {
                 eprintln!("[native {:3.0}%] {}", pct, prog.message);
             } else {
                 eprintln!("[native] {}", prog.message);
             }
-        })?;
+        },
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "model_version": res.model_version,
+            "sensor_profile": res.active_profile.as_str(),
+            "profile_requested": res.profile_decision.requested.as_str(),
+            "profile_reason": res.profile_decision.reason,
+            "profile_metrics": res.profile_decision.metrics,
+            "profile_fallback_note": res.fallback_note,
             "tile_count": res.tile_count,
             "dxf_path": res.artifacts.dxf_path,
             "qa_json_path": res.artifacts.qa_json_path,
@@ -185,7 +200,13 @@ pub(crate) fn run_headless_extract_native_mcp(
     cloud: &Path,
     out_dxf: Option<&Path>,
     model_dir: Option<&Path>,
+    profile: Option<&str>,
 ) -> std::result::Result<Value, String> {
+    let parsed_profile = match profile {
+        None => SensorProfile::Auto,
+        Some(raw) => SensorProfile::from_str_loose(raw)
+            .ok_or_else(|| format!("Unknown profile '{}' (expected auto|mls|airborne)", raw))?,
+    };
     if let Some(explicit_dir) = model_dir {
         load_and_verify_manifest(explicit_dir).map_err(|e| e.to_string())?;
     }
@@ -194,8 +215,15 @@ pub(crate) fn run_headless_extract_native_mcp(
         None => default_headless_native_out_path(cloud),
     };
     let cancel = AtomicBool::new(false);
-    let res = run_native_extraction_path(cloud, &resolved_out, model_dir, &cancel, |_| {})
-        .map_err(|e| e.to_string())?;
+    let res = run_native_extraction_path_with_profile(
+        cloud,
+        &resolved_out,
+        model_dir,
+        parsed_profile,
+        &cancel,
+        |_| {},
+    )
+    .map_err(|e| e.to_string())?;
     Ok(json!({
         "ok": true,
         "mode": "headless",
@@ -204,6 +232,11 @@ pub(crate) fn run_headless_extract_native_mcp(
         "receipt_path": res.artifacts.receipt_path,
         "asprs_grid_path": res.artifacts.asprs_grid_path,
         "model_version": res.model_version,
+        "sensor_profile": res.active_profile.as_str(),
+        "profile_requested": res.profile_decision.requested.as_str(),
+        "profile_reason": res.profile_decision.reason,
+        "profile_metrics": res.profile_decision.metrics,
+        "profile_fallback_note": res.fallback_note,
         "tile_count": res.tile_count,
         "polyline_count": res.summary.polyline_count,
         "point_count": res.summary.point_count,

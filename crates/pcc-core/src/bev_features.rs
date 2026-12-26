@@ -1,10 +1,11 @@
-//! BEV feature channel builder (15 base + 4 RGB + 4 phys = 23 ch for v6.2) and
-//! overlapping 256x256 tile partitioner matching `corridor/bev.py`.
+//! BEV feature channel builder (15 base + 4 RGB + 4 phys + optional 1 intensity_mask = 23/24 ch)
+//! and overlapping 256x256 tile partitioner matching `corridor/bev.py`.
 
 use crate::bev::{
-    BevScene, BevTile, TileEntry, BANDS, BASE_CHANNELS, CELL, MARGIN, PHYS_CHANNELS, RGB_CHANNELS,
-    STRIDE, TILE,
+    BevScene, BevTile, TileEntry, BANDS, BASE_CHANNELS, CELL, INTENSITY_MASK_CHANNELS, MARGIN,
+    PHYS_CHANNELS, RGB_CHANNELS, STRIDE, TILE,
 };
+use crate::sensor_profile::detect_continuous_intensity_scene;
 use std::collections::HashMap;
 
 /// Robust per-cloud intensity scale (percentile of positive masked returns), matching `corridor/bev.py`.
@@ -38,11 +39,32 @@ pub fn build_channels(
     include_rgb: bool,
     include_phys: bool,
 ) -> (Vec<f32>, usize) {
+    build_channels_with_intensity_mask(scene, include_rgb, include_phys, false)
+}
+
+/// Build the per-column BEV feature matrix (`n_cols x n_ch`, row-major `f32`), matching `corridor/bev.py`.
+///
+/// Layout: 15 base + optional 4 RGB + optional 4 phys + optional 1 `has_continuous_intensity` mask
+/// (23 ch for v6.2 MLS; 24 ch for v7-any-sensor Airborne).
+/// When `include_intensity_mask` is true and the scene lacks continuous multi-level intensity,
+/// all intensity-derived channels (ch 1, band top intensities 7/9/11/13, and phys sign intensity)
+/// are zeroed and the trailing mask channel is set to `0.0` (matching `corridor/bev.py`).
+pub fn build_channels_with_intensity_mask(
+    scene: &BevScene,
+    include_rgb: bool,
+    include_phys: bool,
+    include_intensity_mask: bool,
+) -> (Vec<f32>, usize) {
     let cols = &scene.columns;
     let count = cols.ix.len();
     let n_ch = BASE_CHANNELS
         + if include_rgb { RGB_CHANNELS } else { 0 }
-        + if include_phys { PHYS_CHANNELS } else { 0 };
+        + if include_phys { PHYS_CHANNELS } else { 0 }
+        + if include_intensity_mask {
+            INTENSITY_MASK_CHANNELS
+        } else {
+            0
+        };
     let mut out = vec![0.0f32; count * n_ch];
     if count == 0 {
         return (out, n_ch);
@@ -51,6 +73,11 @@ pub fn build_channels(
     let g_scale = scale_intensity(&cols.intensity, &cols.ground, 50.0, 15.0) * 3.3;
     let above_mask: Vec<bool> = scene.above.iter().map(|&a| a >= BANDS[0].0).collect();
     let s_scale = scale_intensity(&scene.voxel_top, &above_mask, 99.5, 255.0);
+    let has_continuous_intensity = if include_intensity_mask {
+        detect_continuous_intensity_scene(scene)
+    } else {
+        true
+    };
 
     for c in 0..count {
         let base = c * n_ch;
@@ -128,6 +155,7 @@ pub fn build_channels(
             }
             offset += RGB_CHANNELS;
         }
+        let phys_offset = offset;
         if include_phys {
             out[base + offset] = (curb_cnt as f64 / ((0.50 - 0.05) / CELL)).clamp(0.0, 2.0) as f32;
             out[base + offset + 1] = (curb_max_z / 0.50).clamp(0.0, 1.0) as f32;
@@ -141,6 +169,21 @@ pub fn build_channels(
             } else {
                 0.0
             };
+            offset += PHYS_CHANNELS;
+        }
+        if include_intensity_mask {
+            if has_continuous_intensity {
+                out[base + offset] = 1.0;
+            } else {
+                out[base + 1] = 0.0;
+                for bi in 0..BANDS.len() {
+                    out[base + 6 + 2 * bi + 1] = 0.0;
+                }
+                if include_phys {
+                    out[base + phys_offset + 3] = 0.0;
+                }
+                out[base + offset] = 0.0;
+            }
         }
     }
 

@@ -86,6 +86,7 @@ enum Commands {
         no_activate: bool,
     },
     /// Run 1-click native ONNX corridor extraction (zero Docker, zero Python)
+    #[command(visible_alias = "extract")]
     ExtractNative {
         /// Input .las or .laz point cloud file
         cloud: PathBuf,
@@ -95,6 +96,9 @@ enum Commands {
         /// Optional native ONNX model directory containing model-manifest.json
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        /// Sensor profile routing: auto (default), mls, or airborne
+        #[arg(long, default_value = "auto")]
+        profile: String,
     },
     /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
     Mcp,
@@ -150,7 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cloud,
             out,
             model_dir,
-        } => commands::run_extract_native_cmd(cloud, out, model_dir)?,
+            profile,
+        } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
         Commands::Mcp => run_mcp_stdio()?,
     }
     Ok(())
@@ -458,6 +463,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "path": { "type": "string", "description": "Optional local .las/.laz path (runs headless when provided and live!=true)" },
                                 "out_dxf": { "type": "string", "description": "Optional output R12 3D .dxf file path or directory" },
                                 "model_dir": { "type": "string", "description": "Optional local ONNX model directory containing model-manifest.json" },
+                                "profile": { "type": "string", "description": "Sensor profile routing: auto (default) | mls | airborne" },
                                 "live": { "type": "boolean", "description": "Force routing to live PointCloudCraft window even when path is provided" }
                             }
                         }
@@ -652,6 +658,17 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             }));
                         }
                     };
+                    let profile = match args_val.get("profile") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                        Some(_) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'profile' must be a non-empty string (auto|mls|airborne)" }
+                            }));
+                        }
+                    };
                     let live = match args_val.get("live") {
                         None | Some(Value::Null) => None,
                         Some(Value::Bool(b)) => Some(*b),
@@ -671,6 +688,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 cloud_path,
                                 out_dxf.as_deref(),
                                 model_dir.as_deref(),
+                                profile.as_deref(),
                             ),
                         )
                     } else {
@@ -683,6 +701,9 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                         if let Some(m) = model_dir {
                             rpc_args.insert("model_dir".into(), json!(m.display().to_string()));
+                        }
+                        if let Some(pr) = profile {
+                            rpc_args.insert("profile".into(), json!(pr));
                         }
                         mcp_tool_result(
                             id,

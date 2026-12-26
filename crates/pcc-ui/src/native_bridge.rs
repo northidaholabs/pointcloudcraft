@@ -3,8 +3,9 @@ use crate::theme;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    discover_native_model_dir, load_and_verify_manifest, run_native_extraction_cloud,
-    run_native_extraction_path,
+    discover_native_model_dir_exact, load_and_verify_manifest,
+    run_native_extraction_cloud_with_profile, run_native_extraction_path_with_profile,
+    ResolvedProfile, SensorProfile,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -15,8 +16,12 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct NativeAiState {
+    pub(crate) explicit_model_dir: Option<PathBuf>,
     pub(crate) model_dir: Option<PathBuf>,
     pub(crate) model_version: Option<String>,
+    pub(crate) airborne_model_dir: Option<PathBuf>,
+    pub(crate) airborne_model_version: Option<String>,
+    pub(crate) selected_profile: SensorProfile,
     pub(crate) pick_model_dir_rx: Option<Receiver<Option<PathBuf>>>,
 }
 
@@ -27,14 +32,39 @@ impl NativeAiState {
         s
     }
 
+    pub(crate) fn has_any_model(&self) -> bool {
+        self.model_version.is_some() || self.airborne_model_version.is_some()
+    }
+
+    pub(crate) fn summary_label(&self) -> String {
+        match (&self.model_version, &self.airborne_model_version) {
+            (Some(mls), Some(air)) => format!("MLS {} · Airborne {}", mls, air),
+            (Some(mls), None) => format!("MLS {}", mls),
+            (None, Some(air)) => format!("Airborne {}", air),
+            (None, None) => "none".into(),
+        }
+    }
+
     pub(crate) fn refresh(&mut self, explicit: Option<PathBuf>) {
-        let candidate = explicit.or_else(|| self.model_dir.clone());
-        let found = discover_native_model_dir(candidate.as_deref());
-        self.model_version = found
+        if let Some(dir) = explicit {
+            self.explicit_model_dir = Some(dir);
+        }
+        let mls_dir = discover_native_model_dir_exact(
+            self.explicit_model_dir.as_deref(),
+            ResolvedProfile::Mls,
+        );
+        self.model_version = mls_dir
             .as_deref()
             .and_then(|d| load_and_verify_manifest(d).ok())
             .map(|b| b.manifest.version);
-        self.model_dir = found;
+        self.model_dir = mls_dir;
+
+        let air_dir = discover_native_model_dir_exact(None, ResolvedProfile::Airborne);
+        self.airborne_model_version = air_dir
+            .as_deref()
+            .and_then(|d| load_and_verify_manifest(d).ok())
+            .map(|b| b.manifest.version);
+        self.airborne_model_dir = air_dir;
     }
 }
 
@@ -112,13 +142,31 @@ impl PccApp {
                 )
             }
         };
+        let profile = match params.get("profile") {
+            None | Some(Value::Null) => self.native_ai.selected_profile,
+            Some(Value::String(s)) => match SensorProfile::from_str_loose(s) {
+                Some(p) => p,
+                None => {
+                    return err(
+                        -32602,
+                        "Invalid params: 'profile' must be one of auto|mls|airborne",
+                    )
+                }
+            },
+            Some(_) => {
+                return err(
+                    -32602,
+                    "Invalid params: 'profile' must be a string (auto|mls|airborne)",
+                )
+            }
+        };
 
         if let Some(explicit_dir) = &model_dir_param {
             if let Err(e) = load_and_verify_manifest(explicit_dir) {
                 return err(-32000, &e.to_string());
             }
         }
-        let model_dir = model_dir_param.or_else(|| self.native_ai.model_dir.clone());
+        let model_dir = model_dir_param.or_else(|| self.native_ai.explicit_model_dir.clone());
         let matches_open_cloud = match &cloud_path_param {
             None => true,
             Some(cp) => self.cloud.source_path.as_deref() == Some(cp.as_path()),
@@ -133,20 +181,29 @@ impl PccApp {
         let cancel = AtomicBool::new(false);
 
         let result = if matches_open_cloud {
-            run_native_extraction_cloud(
+            run_native_extraction_cloud_with_profile(
                 &self.cloud,
                 &out_dxf,
                 model_dir.as_deref(),
+                profile,
                 &cancel,
                 |_| {},
             )
         } else if let Some(cp) = &cloud_path_param {
-            run_native_extraction_path(cp, &out_dxf, model_dir.as_deref(), &cancel, |_| {})
+            run_native_extraction_path_with_profile(
+                cp,
+                &out_dxf,
+                model_dir.as_deref(),
+                profile,
+                &cancel,
+                |_| {},
+            )
         } else {
-            run_native_extraction_cloud(
+            run_native_extraction_cloud_with_profile(
                 &self.cloud,
                 &out_dxf,
                 model_dir.as_deref(),
+                profile,
                 &cancel,
                 |_| {},
             )
@@ -164,6 +221,11 @@ impl PccApp {
                     "receipt_path": res.artifacts.receipt_path,
                     "asprs_grid_path": res.artifacts.asprs_grid_path,
                     "model_version": res.model_version,
+                    "sensor_profile": res.active_profile.as_str(),
+                    "profile_requested": res.profile_decision.requested.as_str(),
+                    "profile_reason": res.profile_decision.reason,
+                    "profile_metrics": res.profile_decision.metrics,
+                    "profile_fallback_note": res.fallback_note,
                     "tile_count": res.tile_count,
                     "polyline_count": res.summary.polyline_count,
                     "point_count": res.summary.point_count,
@@ -223,12 +285,14 @@ impl PccApp {
             self.status_msg = "An AI extraction job is already running…".into();
             return;
         }
-        let Some(model_dir) = self.native_ai.model_dir.clone() else {
+        if !self.native_ai.has_any_model() {
             let msg = "Select a local ONNX model folder first".to_string();
             self.narrow_ai_last_msg = msg.clone();
             self.status_msg = msg;
             return;
-        };
+        }
+        let explicit_dir = self.native_ai.explicit_model_dir.clone();
+        let selected_profile = self.native_ai.selected_profile;
         let cloud = self.cloud.clone();
         let out_dxf = if let Some(src) = &cloud.source_path {
             let stem = src
@@ -254,18 +318,28 @@ impl PccApp {
         self.narrow_ai_cancel = Some(cancel);
         self.narrow_ai_started = Some(Instant::now());
         self.narrow_ai_started_sha256 = self.cloud.input_sha256.clone();
-        self.narrow_ai_active_label = "Native ONNX Extraction".into();
-        self.narrow_ai_progress_text = "Native ONNX · Starting…".into();
+        self.narrow_ai_active_label = format!(
+            "Native ONNX Extraction ({})",
+            selected_profile.display_name()
+        );
+        self.narrow_ai_progress_text = format!(
+            "Native ONNX ({}) · Starting…",
+            selected_profile.display_name()
+        );
         self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
-        self.status_msg = "Running Native ONNX Extraction…".into();
+        self.status_msg = format!(
+            "Running Native ONNX Extraction ({})…",
+            selected_profile.display_name()
+        );
         self.show_narrow_ai = false;
 
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
-            let res = run_native_extraction_cloud(
+            let res = run_native_extraction_cloud_with_profile(
                 &cloud,
                 &out_dxf,
-                Some(&model_dir),
+                explicit_dir.as_deref(),
+                selected_profile,
                 &cancel_worker,
                 |prog| {
                     if let Err(err) = tx_prog.send(NarrowAiWorkerEvent::Progress(prog)) {
@@ -282,7 +356,8 @@ impl PccApp {
 
     pub(crate) fn draw_native_extract_card(&mut self, ui: &mut egui::Ui) {
         let busy = self.narrow_ai_rx.is_some();
-        if let Some(ver) = self.native_ai.model_version.clone() {
+        if self.native_ai.has_any_model() {
+            let summary = self.native_ai.summary_label();
             let out = theme::card_frame(Some(theme::ACCENT_EMERALD))
                 .inner_margin(egui::Margin {
                     left: 13,
@@ -301,8 +376,8 @@ impl PccApp {
                             );
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Model {} · Zero Docker · Zero Python · 100% Offline",
-                                    ver
+                                    "{} · Zero Docker · Zero Python · 100% Offline",
+                                    summary
                                 ))
                                 .small()
                                 .color(theme::ACCENT_EMERALD),
@@ -326,6 +401,32 @@ impl PccApp {
                                 self.open_native_model_folder_dialog_async();
                             }
                         });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Sensor Profile:")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        for prof in [
+                            SensorProfile::Auto,
+                            SensorProfile::Mls,
+                            SensorProfile::Airborne,
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    theme::pill_button(
+                                        prof.display_name(),
+                                        self.native_ai.selected_profile == prof,
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.native_ai.selected_profile = prof;
+                            }
+                        }
                     });
                 });
             theme::paint_card_stripe(ui, out.response.rect, theme::ACCENT_EMERALD);
@@ -364,12 +465,15 @@ mod tests {
         let mut app = test_app(false);
         app.native_ai.model_dir = None;
         app.native_ai.model_version = None;
+        app.native_ai.airborne_model_dir = None;
+        app.native_ai.airborne_model_version = None;
 
         let state = app
             .handle_control_rpc(json!(1), "pcc.state", &json!({}))
             .unwrap();
         assert_eq!(state["result"]["native_model_ready"], false);
         assert!(state["result"]["native_model_version"].is_null());
+        assert_eq!(state["result"]["native_sensor_profile"], "auto");
 
         app.native_ai.model_version = Some("corridor-v3-onnx".into());
         let state_ready = app
@@ -391,6 +495,15 @@ mod tests {
             .handle_control_rpc(json!(4), "pcc.extract_native", &json!({"model_dir": ""}))
             .unwrap();
         assert_eq!(bad_model["error"]["code"], -32602);
+
+        let bad_profile = app
+            .handle_control_rpc(
+                json!(41),
+                "pcc.extract_native",
+                &json!({"profile": "satellite"}),
+            )
+            .unwrap();
+        assert_eq!(bad_profile["error"]["code"], -32602);
 
         // Non-existent model_dir fails closed with -32000.
         let missing = app
