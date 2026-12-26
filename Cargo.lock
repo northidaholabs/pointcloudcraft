@@ -2921,7 +2921,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pcc-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "clap",
  "las",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "pcc-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "chacha20poly1305",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "pcc-render"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "pcc-ui"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "egui",

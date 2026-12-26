@@ -402,11 +402,34 @@ impl DxfDocument {
         writeln!(w, "0\nENDTAB")?;
         writeln!(w, "0\nTABLE\n2\nLAYER\n70\n{}", layers.len())?;
         for layer in &layers {
-            writeln!(w, "0\nLAYER\n2\n{}\n70\n0\n62\n7\n6\nCONTINUOUS", layer)?;
+            let color = match layer.as_str() {
+                "ADA_CURB_RAMP" => 6,
+                "STORM_INLET" => 4,
+                _ => 7,
+            };
+            writeln!(
+                w,
+                "0\nLAYER\n2\n{}\n70\n0\n62\n{}\n6\nCONTINUOUS",
+                layer, color
+            )?;
         }
         writeln!(w, "0\nENDTAB\n0\nENDSEC")?;
 
-        // ENTITIES section with 3D POLYLINE entities
+        // Optional BLOCKS section for ADA_CURB_RAMP and STORM_INLET CAD block symbols
+        let has_ramp = self.points.iter().any(|p| p.layer == "ADA_CURB_RAMP");
+        let has_inlet = self.points.iter().any(|p| p.layer == "STORM_INLET");
+        if has_ramp || has_inlet {
+            writeln!(w, "0\nSECTION\n2\nBLOCKS")?;
+            if has_inlet {
+                write_topo_block_def(&mut w, "STORM_INLET")?;
+            }
+            if has_ramp {
+                write_topo_block_def(&mut w, "ADA_CURB_RAMP")?;
+            }
+            writeln!(w, "0\nENDSEC")?;
+        }
+
+        // ENTITIES section with 3D POLYLINE, POINT, and optional BLOCK INSERT entities
         writeln!(w, "0\nSECTION\n2\nENTITIES")?;
         for pl in &self.polylines {
             let flags = if pl.closed { 9 } else { 8 }; // 8 = 3D polyline, 1 = closed
@@ -427,11 +450,62 @@ impl DxfDocument {
                 "0\nPOINT\n8\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}",
                 pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
             )?;
+            if matches!(pt.layer.as_str(), "ADA_CURB_RAMP" | "STORM_INLET") {
+                writeln!(
+                    w,
+                    "0\nINSERT\n8\n{}\n2\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}\n41\n1.0\n42\n1.0\n43\n1.0\n50\n0.0",
+                    pt.layer, pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
+                )?;
+            }
         }
         writeln!(w, "0\nENDSEC\n0\nEOF")?;
         w.flush()?;
         Ok(())
     }
+}
+
+fn write_topo_block_def<W: Write>(w: &mut W, block_name: &str) -> Result<()> {
+    writeln!(
+        w,
+        "0\nBLOCK\n8\n0\n2\n{}\n70\n0\n10\n0.0\n20\n0.0\n30\n0.0\n3\n{}",
+        block_name, block_name
+    )?;
+    if block_name == "STORM_INLET" {
+        let h = 0.30;
+        for (x1, y1, x2, y2) in [
+            (-h, -h, h, -h),
+            (h, -h, h, h),
+            (h, h, -h, h),
+            (-h, h, -h, -h),
+            (-h, -h, h, h),
+            (-h, h, h, -h),
+        ] {
+            writeln!(
+                w,
+                "0\nLINE\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0.0\n11\n{:.4}\n21\n{:.4}\n31\n0.0",
+                x1, y1, x2, y2
+            )?;
+        }
+    } else {
+        let h = 0.50;
+        for (x1, y1, x2, y2) in [
+            (-h, -h, h, -h),
+            (h, -h, h, h),
+            (h, h, -h, h),
+            (-h, h, -h, -h),
+            (-0.30, -0.25, 0.0, 0.25),
+            (0.0, 0.25, 0.30, -0.25),
+        ] {
+            writeln!(
+                w,
+                "0\nLINE\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0.0\n11\n{:.4}\n21\n{:.4}\n31\n0.0",
+                x1, y1, x2, y2
+            )?;
+        }
+        writeln!(w, "0\nCIRCLE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n40\n0.2000")?;
+    }
+    writeln!(w, "0\nENDBLK\n8\n0")?;
+    Ok(())
 }
 
 #[cfg(test)]

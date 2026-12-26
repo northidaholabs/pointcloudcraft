@@ -106,6 +106,36 @@ pub fn vectorize_bev_outputs_with_license(
     model_version: &str,
     license: Option<&LicenseAttribution>,
 ) -> Result<NativeVectorSummary> {
+    vectorize_bev_outputs_with_license_and_topo(
+        scene,
+        probs,
+        cloud,
+        out_dxf,
+        out_qa,
+        out_asprs_grid,
+        out_receipt,
+        model_version,
+        license,
+        None,
+    )
+}
+
+/// Same as `vectorize_bev_outputs_with_license`, optionally running Stage-2 `TopoPatchNet`
+/// ONNX inference (`topo_head_onnx`) along `PAVEMENT_EDGE` to emit `ADA_CURB_RAMP` &
+/// `STORM_INLET` DXF block inserts and QA flags.
+#[allow(clippy::too_many_arguments)]
+pub fn vectorize_bev_outputs_with_license_and_topo(
+    scene: &BevScene,
+    probs: &[f32],
+    cloud: &PointCloud,
+    out_dxf: &Path,
+    out_qa: &Path,
+    out_asprs_grid: &Path,
+    out_receipt: &Path,
+    model_version: &str,
+    license: Option<&LicenseAttribution>,
+    topo_head_onnx: Option<&Path>,
+) -> Result<NativeVectorSummary> {
     let nc = scene.columns.ix.len();
     let mut cell_to_col: HashMap<(i64, i64), usize> = HashMap::with_capacity(nc);
     for c in 0..nc {
@@ -271,6 +301,49 @@ pub fn vectorize_bev_outputs_with_license(
             doc.add_point(d.layer, d.pos)?;
         } else {
             qa_items.push(qa_flag_json(&d));
+        }
+    }
+
+    // Optional Stage-2 TopoPatchNet ONNX inference -> ADA_CURB_RAMP & STORM_INLET DXF blocks
+    if let Some(topo_path) = topo_head_onnx {
+        let guide_m: Vec<Vec<[f64; 3]>> = doc
+            .polylines
+            .iter()
+            .filter(|p| p.layer == "PAVEMENT_EDGE")
+            .map(|p| {
+                p.vertices
+                    .iter()
+                    .map(|&v| scale_xyz(v, meters_per_unit))
+                    .collect()
+            })
+            .collect();
+        match crate::topo_head::detect_scene_topo_assets(
+            scene,
+            topo_path,
+            &guide_m,
+            crate::topo_head::TOPO_QA_MIN_CONF,
+            crate::topo_head::TOPO_STRIDE_M,
+        ) {
+            Ok(dets) => {
+                for det in dets {
+                    let pos = scale_xyz(det.pos_m, units_per_meter);
+                    if det.confidence >= crate::topo_head::TOPO_MIN_CONF {
+                        doc.add_point(det.layer, pos)?;
+                    } else {
+                        qa_items.push(json!({
+                            "layer": det.layer,
+                            "kind": det.cad_block,
+                            "x": pos[0],
+                            "y": pos[1],
+                            "z": pos[2],
+                            "confidence": det.confidence,
+                        }));
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[pcc-native] topo_head skipped: {err}");
+            }
         }
     }
 

@@ -10,7 +10,11 @@ use crate::bev::{
     build_channels_with_intensity_mask, build_tiles, meters_per_linear_unit, TILE,
 };
 use crate::license::VerifiedLicense;
-use crate::native_vectorize::{vectorize_bev_outputs_with_license, NativeVectorSummary, NUM_PROBS};
+#[cfg(test)]
+use crate::native_vectorize::vectorize_bev_outputs_with_license;
+use crate::native_vectorize::{
+    vectorize_bev_outputs_with_license_and_topo, NativeVectorSummary, NUM_PROBS,
+};
 use crate::nilabs::{ExtractionArtifacts, ExtractionProgress, NarrowAiWorkflow};
 use crate::sensor_profile::{
     detect_sensor_profile_scene, ResolvedProfile, SensorProfile, SensorProfileDecision,
@@ -217,7 +221,8 @@ where
     let out_receipt = out_dxf.with_extension("receipt.json");
 
     let license_attr = bundle.license.as_ref().map(VerifiedLicense::attribution);
-    let summary = vectorize_bev_outputs_with_license(
+    let topo_onnx = crate::topo_head::discover_topo_head_onnx(Some(&resolved_dir));
+    let summary = vectorize_bev_outputs_with_license_and_topo(
         &scene,
         &probs,
         cloud,
@@ -227,6 +232,7 @@ where
         &out_receipt,
         &bundle.manifest.version,
         license_attr.as_ref(),
+        topo_onnx.as_deref(),
     )?;
 
     on_progress(ExtractionProgress {
@@ -314,6 +320,11 @@ pub fn slice_vert_tile_input(
         }
     }
     sliced
+}
+
+#[cfg(feature = "native-ai")]
+pub(crate) fn ort_env_shared() -> Result<&'static ort::environment::Environment> {
+    ort_env()
 }
 
 #[cfg(feature = "native-ai")]

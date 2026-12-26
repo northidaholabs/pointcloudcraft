@@ -20,6 +20,7 @@ pub mod nilabs_extract;
 pub mod nilm;
 pub mod qa;
 pub mod sensor_profile;
+pub mod topo_head;
 pub mod tzf;
 pub mod x9;
 
@@ -101,6 +102,12 @@ pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
     detect_sensor_profile_scene, inspect_intensity_continuity, ResolvedProfile, SensorProfile,
     SensorProfileDecision, SensorProfileMetrics, MLS_MIN_DENSITY_PTS_PER_M2, MLS_MIN_OCC_10CM_PCT,
+};
+pub use topo_head::{
+    detect_scene_topo_assets, discover_topo_head_onnx, nms_topo_detections,
+    sample_polyline_candidates, TopoAssetDetection, DEFAULT_TOPO_HEAD_FILENAME,
+    DEFAULT_TOPO_MODEL_SUBDIR, ENV_TOPO_HEAD_ONNX, TOPO_CLASSES, TOPO_MIN_CONF, TOPO_NMS_RADIUS_M,
+    TOPO_QA_MIN_CONF, TOPO_STRIDE_M,
 };
 pub use tzf::{
     build_point_cloud_from_world_points, decode_tzf_points_world, load_tzf_bytes, load_tzf_path,
