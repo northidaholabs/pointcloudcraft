@@ -15,11 +15,10 @@ pub const DEFAULT_LICENSE_FILENAME: &str = "nilabs.lic";
 pub const ENV_VERIFYING_KEY_HEX: &str = "NILABS_VERIFYING_KEY_HEX";
 pub const ENV_LICENSE_PATH: &str = "NILABS_LICENSE_PATH";
 
-/// Placeholder default Ed25519 verifying (public) key hex.
-/// Production releases inject the North Idaho Labs release public key at build time
-/// or via the `NILABS_VERIFYING_KEY_HEX` environment variable.
+/// Production Ed25519 verifying (public) key hex for North Idaho Labs `nilabs.lic` verification.
+/// May be overridden at runtime via the `NILABS_VERIFYING_KEY_HEX` environment variable for testing.
 pub const DEFAULT_VERIFYING_KEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "876e18281bdc658d8935ee9761aff6fd13e3ab7ec2e8e213b4ac3ec1e3925a69";
 
 /// Signed payload inside `nilabs.lic` (matches `corridor/package_release.py` bit-for-bit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +373,18 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("work offline forever"), "{msg}");
         assert!(msg.contains("update renewal"), "{msg}");
+    }
+
+    #[test]
+    fn default_verifying_key_is_valid_non_zero_ed25519_key() {
+        let bytes = decode_hex_array::<32>(DEFAULT_VERIFYING_KEY_HEX, "default verifying key")
+            .expect("DEFAULT_VERIFYING_KEY_HEX must decode to 32 bytes");
+        assert_ne!(
+            bytes, [0u8; 32],
+            "DEFAULT_VERIFYING_KEY_HEX must not be the all-zeros placeholder"
+        );
+        VerifyingKey::from_bytes(&bytes)
+            .expect("DEFAULT_VERIFYING_KEY_HEX must be a valid Ed25519 public key");
     }
 
     #[test]
