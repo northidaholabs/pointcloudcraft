@@ -2812,6 +2812,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "trimble-tzf",
  "ureq",
 ]
 
@@ -3841,6 +3842,16 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+
+[[package]]
+name = "trimble-tzf"
+version = "0.2.0"
+source = "git+https://github.com/northidaholabs/trimble-tzf.git?rev=c5951f3ca42980df3e91f2f162e5da405652e656#c5951f3ca42980df3e91f2f162e5da405652e656"
+dependencies = [
+ "flate2",
+ "memmap2",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "ttf-parser"

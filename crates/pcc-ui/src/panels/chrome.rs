@@ -102,6 +102,18 @@ impl PccApp {
                                 self.refresh_lines();
                             }
                             if ui
+                                .add(theme::pill_button("X9 Scanner", self.x9_scanner.show_window))
+                                .on_hover_text(
+                                    "Open Live X9 Scanner 3D Field Cockpit (HTTP bridge + .tzf sync)",
+                                )
+                                .clicked()
+                            {
+                                self.x9_scanner.show_window = !self.x9_scanner.show_window;
+                                if self.x9_scanner.show_window && !self.x9_scanner.connected {
+                                    self.start_x9_refresh();
+                                }
+                            }
+                            if ui
                                 .add(theme::pill_button("Copilot", self.show_copilot))
                                 .on_hover_text(
                                     "Toggle local-first Foundation LLM Copilot (Cmd/Ctrl+I)",

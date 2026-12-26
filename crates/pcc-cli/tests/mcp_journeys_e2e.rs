@@ -129,7 +129,7 @@ fn write_synthetic_epsg2243_usft_las(path: &Path) -> ([f64; 3], [f64; 3], usize)
 }
 
 #[test]
-fn mcp_initialize_and_tools_list_register_all_21_tools_with_valid_schemas() {
+fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
     let reqs = vec![
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_21_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 21, "expected exactly 21 MCP tools");
+    assert_eq!(tools.len(), 23, "expected exactly 23 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -170,6 +170,8 @@ fn mcp_initialize_and_tools_list_register_all_21_tools_with_valid_schemas() {
         "pcc_adapt_local",
         "pcc_extract_native",
         "pcc_live_ui",
+        "pcc_x9_status",
+        "pcc_x9_sync",
     ]
     .into_iter()
     .collect();

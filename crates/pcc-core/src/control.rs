@@ -25,10 +25,11 @@ pub fn normalize_control_method(method: &str) -> String {
     } else {
         format!("pcc.{}", trimmed)
     };
-    if normalized == "pcc.extract-native" {
-        "pcc.extract_native".to_string()
-    } else {
-        normalized
+    match normalized.as_str() {
+        "pcc.extract-native" => "pcc.extract_native".to_string(),
+        "pcc.x9-status" => "pcc.x9_status".to_string(),
+        "pcc.x9-sync" => "pcc.x9_sync".to_string(),
+        _ => normalized,
     }
 }
 
@@ -60,10 +61,22 @@ pub fn parse_ctl_params(normalized_method: &str, raw_params: &str) -> Result<Val
             }
             "pcc.extract_native" => {
                 let lower = trimmed.to_ascii_lowercase();
-                if lower.ends_with(".las") || lower.ends_with(".laz") {
+                if lower.ends_with(".las")
+                    || lower.ends_with(".laz")
+                    || lower.ends_with(".tzf")
+                    || lower.ends_with(".ply")
+                {
                     return Ok(json!({ "cloud_path": trimmed }));
                 }
                 return Ok(json!({ "out_dxf": trimmed }));
+            }
+            "pcc.x9_status" => {
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    return Ok(json!({ "bridge_url": trimmed, "refresh": true }));
+                }
+            }
+            "pcc.x9_sync" => {
+                return Ok(json!({ "project_id": trimmed }));
             }
             "pcc.adapt" => {
                 return Ok(json!({ "adapter_name": trimmed }));
