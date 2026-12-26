@@ -21,8 +21,9 @@ pub mod qa;
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
 pub use bev::{
-    build_bev_scene, build_bev_scene_from_cloud, build_bev_scene_from_las_path, build_channels,
-    build_tiles, scale_intensity, BevColumns, BevPoint, BevScene, BevTile, TileEntry,
+    build_bev_scene, build_bev_scene_from_cloud, build_bev_scene_from_las_path,
+    build_bev_scene_from_las_path_scaled, build_channels, build_tiles, meters_per_linear_unit,
+    scale_intensity, BevColumns, BevPoint, BevScene, BevTile, TileEntry,
 };
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
 pub use control::{

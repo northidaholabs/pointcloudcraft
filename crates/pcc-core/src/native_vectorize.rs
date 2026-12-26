@@ -2,7 +2,7 @@
 //! `PCCASPR1` ASPRS classification grids, Glass-Box `qa_flags.json`, and SHA-256 `receipt.json`.
 
 use crate::asprs_grid::{AsprsGrid, ASPRS_GRID_MAGIC};
-use crate::bev::{BevScene, CELL};
+use crate::bev::{meters_per_linear_unit, BevScene, CELL};
 use crate::{DxfDocument, PointCloud, QaQueue, Receipt, Result};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -83,6 +83,8 @@ pub fn vectorize_bev_outputs(
         cell_to_col.insert((scene.columns.ix[c], scene.columns.iy[c]), c);
     }
 
+    let meters_per_unit = meters_per_linear_unit(&cloud.crs.units);
+    let units_per_meter = 1.0 / meters_per_unit;
     let mut doc = DxfDocument::default();
     let mut qa_items: Vec<serde_json::Value> = Vec::new();
 
@@ -100,6 +102,7 @@ pub fn vectorize_bev_outputs(
         scene,
         "PAVEMENT_EDGE",
         12,
+        units_per_meter,
         &mut doc,
     )?;
 
@@ -108,7 +111,15 @@ pub fn vectorize_bev_outputs(
         .filter(|&c| probs[c * NUM_PROBS + CH_PAINT] >= PAINT_THRESH)
         .map(|c| (scene.columns.ix[c], scene.columns.iy[c]))
         .collect();
-    add_chain_polylines(&paint_cells, &cell_to_col, scene, "MARKING", 6, &mut doc)?;
+    add_chain_polylines(
+        &paint_cells,
+        &cell_to_col,
+        scene,
+        "MARKING",
+        6,
+        units_per_meter,
+        &mut doc,
+    )?;
 
     // 3. Sidewalk edges -> SIDEWALK_EDGE
     let sidewalk_cells: HashSet<(i64, i64)> = (0..nc)
@@ -121,6 +132,7 @@ pub fn vectorize_bev_outputs(
         scene,
         "SIDEWALK_EDGE",
         10,
+        units_per_meter,
         &mut doc,
     )?;
 
@@ -135,6 +147,7 @@ pub fn vectorize_bev_outputs(
         scene,
         "CROSSWALK",
         8,
+        units_per_meter,
         &mut doc,
     )?;
 
@@ -149,6 +162,7 @@ pub fn vectorize_bev_outputs(
         scene,
         "FENCE_BARRIER",
         8,
+        units_per_meter,
         &mut doc,
     )?;
 
@@ -163,6 +177,7 @@ pub fn vectorize_bev_outputs(
         scene,
         "BUILDING_FOOTPRINT",
         16,
+        units_per_meter,
         &mut doc,
     )?;
 
@@ -178,7 +193,8 @@ pub fn vectorize_bev_outputs(
         "POLE",
         "pole",
     );
-    for d in poles {
+    for mut d in poles {
+        d.pos = scale_xyz(d.pos, units_per_meter);
         if d.confidence >= POLE_THRESH {
             doc.add_point(d.layer, d.pos)?;
         } else {
@@ -197,7 +213,8 @@ pub fn vectorize_bev_outputs(
         "SIGN",
         "sign",
     );
-    for d in signs {
+    for mut d in signs {
+        d.pos = scale_xyz(d.pos, units_per_meter);
         if d.confidence >= SIGN_THRESH {
             doc.add_point(d.layer, d.pos)?;
         } else {
@@ -216,7 +233,8 @@ pub fn vectorize_bev_outputs(
         "SIGNAL",
         "signal",
     );
-    for d in signals {
+    for mut d in signals {
+        d.pos = scale_xyz(d.pos, units_per_meter);
         if d.confidence >= SIGNAL_THRESH {
             doc.add_point(d.layer, d.pos)?;
         } else {
@@ -240,7 +258,7 @@ pub fn vectorize_bev_outputs(
     std::fs::write(out_qa, serde_json::to_string_pretty(&qa_payload)?)?;
 
     // Build and write PCCASPR1 ASPRS grid + per-point ASPRS class array
-    let grid = build_asprs_grid(scene, probs);
+    let grid = build_asprs_grid_scaled(scene, probs, meters_per_unit);
     write_asprs_grid_file(&grid, out_asprs_grid)?;
     let (asprs_classes, classified_points) = classify_cloud_points(cloud, &grid);
 
@@ -268,9 +286,20 @@ fn qa_flag_json(d: &PointDetection) -> serde_json::Value {
     })
 }
 
-/// Build a `PCCASPR1` `AsprsGrid` from BEV columns and 12-channel probabilities.
+#[inline]
+fn scale_xyz(p: [f64; 3], factor: f64) -> [f64; 3] {
+    [p[0] * factor, p[1] * factor, p[2] * factor]
+}
+
+/// Build a `PCCASPR1` `AsprsGrid` from BEV columns and 12-channel probabilities in meters.
 pub fn build_asprs_grid(scene: &BevScene, probs: &[f32]) -> AsprsGrid {
+    build_asprs_grid_scaled(scene, probs, 1.0)
+}
+
+/// Build a `PCCASPR1` `AsprsGrid` scaled back into the cloud's native CRS linear units.
+pub fn build_asprs_grid_scaled(scene: &BevScene, probs: &[f32], meters_per_unit: f64) -> AsprsGrid {
     let nc = scene.columns.ix.len();
+    let inv_scale = 1.0 / meters_per_unit;
     let ox_m = scene.origin[0] as f64 * CELL;
     let oy_m = scene.origin[1] as f64 * CELL;
     let oz_m = scene.origin[2] as f64 * CELL;
@@ -297,7 +326,7 @@ pub fn build_asprs_grid(scene: &BevScene, probs: &[f32]) -> AsprsGrid {
             1 // Unassigned
         };
 
-        let ground_z_rel = (scene.columns.level[c] - oz_m) as f32;
+        let ground_z_rel = ((scene.columns.level[c] - oz_m) * inv_scale) as f32;
         cells.insert(
             (scene.columns.ix[c] as i32, scene.columns.iy[c] as i32),
             (ground_z_rel, ground_cls, above_cls),
@@ -305,10 +334,10 @@ pub fn build_asprs_grid(scene: &BevScene, probs: &[f32]) -> AsprsGrid {
     }
 
     AsprsGrid {
-        cell_size_m: CELL as f32,
-        origin_x: ox_m,
-        origin_y: oy_m,
-        origin_z: oz_m,
+        cell_size_m: (CELL * inv_scale) as f32,
+        origin_x: ox_m * inv_scale,
+        origin_y: oy_m * inv_scale,
+        origin_z: oz_m * inv_scale,
         cells,
     }
 }
@@ -338,6 +367,7 @@ pub fn write_asprs_grid_file(grid: &AsprsGrid, path: &Path) -> Result<()> {
 pub fn classify_cloud_points(cloud: &PointCloud, grid: &AsprsGrid) -> (Vec<u8>, usize) {
     let o = cloud.origin_world;
     let inv_cell = 1.0 / grid.cell_size_m as f64;
+    let meters_per_unit = meters_per_linear_unit(&cloud.crs.units);
     let mut classes = Vec::with_capacity(cloud.points.len());
     let mut classified = 0usize;
     for pt in cloud.points.iter() {
@@ -347,13 +377,13 @@ pub fn classify_cloud_points(cloud: &PointCloud, grid: &AsprsGrid) -> (Vec<u8>, 
         let ix = ((wx - grid.origin_x) * inv_cell).floor() as i32;
         let iy = ((wy - grid.origin_y) * inv_cell).floor() as i32;
         let cls = if let Some(&(gz, g_cls, a_cls)) = grid.cells.get(&(ix, iy)) {
-            let dz = wz - (grid.origin_z + gz as f64);
-            if dz <= GROUND_DZ_THRESHOLD_M {
+            let dz_m = (wz - (grid.origin_z + gz as f64)) * meters_per_unit;
+            if dz_m <= GROUND_DZ_THRESHOLD_M {
                 g_cls
             } else if a_cls == 5 {
-                if dz < LOW_VEG_DZ_THRESHOLD_M {
+                if dz_m < LOW_VEG_DZ_THRESHOLD_M {
                     3
-                } else if dz < MED_VEG_DZ_THRESHOLD_M {
+                } else if dz_m < MED_VEG_DZ_THRESHOLD_M {
                     4
                 } else {
                     5
@@ -447,6 +477,7 @@ fn add_boundary_polylines(
     scene: &BevScene,
     layer: &str,
     min_cells: usize,
+    units_per_meter: f64,
     doc: &mut DxfDocument,
 ) -> Result<()> {
     let mut boundary: HashSet<(i64, i64)> = HashSet::new();
@@ -459,7 +490,15 @@ fn add_boundary_polylines(
             boundary.insert((ix, iy));
         }
     }
-    add_chain_polylines(&boundary, cell_to_col, scene, layer, min_cells, doc)
+    add_chain_polylines(
+        &boundary,
+        cell_to_col,
+        scene,
+        layer,
+        min_cells,
+        units_per_meter,
+        doc,
+    )
 }
 
 fn add_chain_polylines(
@@ -468,6 +507,7 @@ fn add_chain_polylines(
     scene: &BevScene,
     layer: &str,
     min_cells: usize,
+    units_per_meter: f64,
     doc: &mut DxfDocument,
 ) -> Result<()> {
     for comp in connected_components_8(cells) {
@@ -488,7 +528,15 @@ fn add_chain_polylines(
             .collect();
         let simplified = simplify_rdp_3d(&pts, 0.15);
         if simplified.len() >= 2 {
-            doc.add_polyline(layer, simplified, false)?;
+            let scaled = if (units_per_meter - 1.0).abs() > f64::EPSILON {
+                simplified
+                    .into_iter()
+                    .map(|p| scale_xyz(p, units_per_meter))
+                    .collect()
+            } else {
+                simplified
+            };
+            doc.add_polyline(layer, scaled, false)?;
         }
     }
     Ok(())
