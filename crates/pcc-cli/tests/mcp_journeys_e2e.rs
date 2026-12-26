@@ -1,0 +1,441 @@
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn pcc_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pcc")
+}
+
+/// Spawn `pcc mcp` in an isolated environment (no live desktop token, unused port, no cloud token),
+/// send newline-delimited JSON-RPC messages over stdin, and collect parsed JSON responses from stdout.
+fn run_mcp_session(raw_lines: &[String], extra_env: &[(&str, &str)]) -> Vec<Value> {
+    let isolated_runtime = std::env::temp_dir().join(format!(
+        "pcc_mcp_e2e_rt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&isolated_runtime).expect("create isolated runtime dir");
+
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &isolated_runtime)
+        .env("PCC_CONTROL_PORT", "19999")
+        .env_remove("NILABS_CLOUD_TOKEN")
+        .env_remove("PCC_CLOUD_TOKEN")
+        .env_remove("PCC_MODEL_DIR");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().expect("spawn pcc mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("mcp stdin");
+        for line in raw_lines {
+            writeln!(stdin, "{}", line).expect("write mcp line");
+        }
+        stdin.flush().expect("flush mcp stdin");
+    }
+
+    let out = child.wait_with_output().expect("wait pcc mcp");
+    std::fs::remove_dir_all(&isolated_runtime).ok();
+    assert!(
+        out.status.success(),
+        "pcc mcp exited with {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8(out.stdout).expect("utf8 stdout");
+    stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l)
+                .unwrap_or_else(|e| panic!("invalid JSON line from pcc mcp: {} -> {}", e, l))
+        })
+        .collect()
+}
+
+fn write_synthetic_epsg2243_usft_las(path: &Path) -> ([f64; 3], [f64; 3], usize) {
+    // Idaho West State Plane (EPSG:2243), US Survey Feet (GeoKey 3076 = 9003).
+    let ox = 2_450_123.456_f64;
+    let oy = 1_980_654.321_f64;
+    let oz = 2_150.250_f64;
+
+    let mut builder = las::Builder::from((1, 2));
+    builder.point_format = las::point::Format::new(0).expect("LAS point format 0");
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: ox,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: oy,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: oz,
+        },
+    };
+    // GeoKeyDirectoryTag: header (1, 1, 0, 2 keys), 3072 -> 2243 (EPSG:2243), 3076 -> 9003 (US Survey Foot).
+    let shorts: [u16; 12] = [1, 1, 0, 2, 3072, 0, 1, 2243, 3076, 0, 1, 9003];
+    let mut vlr_data = Vec::with_capacity(shorts.len() * 2);
+    for s in shorts {
+        vlr_data.extend_from_slice(&s.to_le_bytes());
+    }
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Projection".into(),
+        record_id: 34735,
+        description: "GeoKeyDirectoryTag".into(),
+        data: vlr_data,
+    });
+
+    let header = builder.into_header().expect("LAS header");
+    let nx = 20usize;
+    let ny = 20usize;
+    let step = 0.5_f64; // 0.5 US Survey Feet spacing (~10 ft x 10 ft patch)
+    let mut writer = las::Writer::from_path(path, header).expect("LAS writer");
+    for ix in 0..nx {
+        for iy in 0..ny {
+            let pt = las::Point {
+                x: ox + ix as f64 * step,
+                y: oy + iy as f64 * step,
+                z: oz + (ix as f64) * 0.02,
+                intensity: 180,
+                classification: las::point::Classification::Ground,
+                ..Default::default()
+            };
+            writer.write_point(pt).expect("write LAS point");
+        }
+    }
+    writer.close().expect("close LAS writer");
+
+    let min_world = [ox, oy, oz];
+    let max_world = [
+        ox + (nx - 1) as f64 * step,
+        oy + (ny - 1) as f64 * step,
+        oz + (nx - 1) as f64 * 0.02,
+    ];
+    (min_world, max_world, nx * ny)
+}
+
+#[test]
+fn mcp_initialize_and_tools_list_register_all_21_tools_with_valid_schemas() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }).to_string(),
+    ];
+
+    let resps = run_mcp_session(&reqs, &[]);
+    // Notification must produce no response -> exactly 2 responses.
+    assert_eq!(resps.len(), 2);
+
+    assert_eq!(resps[0]["id"], 1);
+    assert_eq!(resps[0]["result"]["serverInfo"]["name"], "pointcloudcraft");
+    assert_eq!(resps[0]["result"]["protocolVersion"], "2024-11-05");
+
+    assert_eq!(resps[1]["id"], 2);
+    let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 21, "expected exactly 21 MCP tools");
+
+    let expected: BTreeSet<&str> = [
+        "pcc_inspect_cloud",
+        "pcc_audit_scan",
+        "pcc_live_state",
+        "pcc_live_audit",
+        "pcc_live_open",
+        "pcc_live_view",
+        "pcc_live_screenshot",
+        "pcc_extract",
+        "pcc_run_narrow_ai",
+        "pcc_batch_submit",
+        "pcc_batch_status",
+        "pcc_load_overlay",
+        "pcc_measure",
+        "pcc_draft_polyline",
+        "pcc_save_workspace",
+        "pcc_load_workspace",
+        "pcc_review_feature",
+        "pcc_edit_feature",
+        "pcc_adapt_local",
+        "pcc_extract_native",
+        "pcc_live_ui",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut actual = BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name string");
+        assert!(
+            !tool["description"].as_str().unwrap_or("").trim().is_empty(),
+            "tool {} missing description",
+            name
+        );
+        let schema = tool["inputSchema"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool {} missing inputSchema object", name));
+        assert_eq!(
+            schema.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "tool {} inputSchema.type must be 'object'",
+            name
+        );
+        assert!(
+            schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .is_some(),
+            "tool {} inputSchema.properties must be an object",
+            name
+        );
+        actual.insert(name);
+    }
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn mcp_headless_inspect_and_audit_detect_us_survey_feet_epsg2243_and_f64_bounds() {
+    let las_path =
+        std::env::temp_dir().join(format!("pcc_mcp_e2e_epsg2243_{}.las", std::process::id()));
+    let (min_w, max_w, expected_pts) = write_synthetic_epsg2243_usft_las(&las_path);
+    let las_str = las_path.to_string_lossy().to_string();
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_inspect_cloud",
+                "arguments": { "path": las_str }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_audit_scan",
+                "arguments": { "path": las_str }
+            }
+        })
+        .to_string(),
+    ];
+
+    let resps = run_mcp_session(&reqs, &[]);
+    std::fs::remove_file(&las_path).ok();
+    assert_eq!(resps.len(), 2);
+
+    // 1. Inspect result checks: EPSG:2243, us-ft, exact f64 world bounds.
+    assert!(resps[0]["result"]["isError"].is_null());
+    let insp_text = resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("inspect text");
+    let insp: Value = serde_json::from_str(insp_text).expect("inspect JSON");
+    assert_eq!(insp["point_count"].as_u64(), Some(expected_pts as u64));
+    assert_eq!(insp["crs"]["label"], "EPSG:2243");
+    assert_eq!(insp["crs"]["units"], "us-ft");
+
+    let min_arr = insp["bounds"]["min_world"]
+        .as_array()
+        .expect("bounds.min_world array");
+    let max_arr = insp["bounds"]["max_world"]
+        .as_array()
+        .expect("bounds.max_world array");
+    for i in 0..3 {
+        let got_min = min_arr[i].as_f64().expect("f64 min_world");
+        let got_max = max_arr[i].as_f64().expect("f64 max_world");
+        assert!(
+            (got_min - min_w[i]).abs() < 0.01,
+            "min_world[{}] mismatch: got {}, expected {}",
+            i,
+            got_min,
+            min_w[i]
+        );
+        assert!(
+            (got_max - max_w[i]).abs() < 0.01,
+            "max_world[{}] mismatch: got {}, expected {}",
+            i,
+            got_max,
+            max_w[i]
+        );
+    }
+
+    // 2. Audit result checks: point_count matches and density is finite & positive.
+    assert!(resps[1]["result"]["isError"].is_null());
+    let aud_text = resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("audit text");
+    let aud: Value = serde_json::from_str(aud_text).expect("audit JSON");
+    assert_eq!(aud["point_count"].as_u64(), Some(expected_pts as u64));
+    assert_eq!(aud["crs_units"], "us-ft");
+    assert!(aud["mean_density_per_sq_m"].as_f64().unwrap_or(0.0) > 0.0);
+}
+
+#[test]
+fn mcp_guardrail_air_gap_fails_closed_without_live_server_or_cloud_opt_in() {
+    let las_path =
+        std::env::temp_dir().join(format!("pcc_mcp_e2e_airgap_{}.las", std::process::id()));
+    write_synthetic_epsg2243_usft_las(&las_path);
+    let las_str = las_path.to_string_lossy().to_string();
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_run_narrow_ai",
+                "arguments": { "workflow": "corridor" }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_extract",
+                "arguments": { "workflow": "corridor" }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_extract_native",
+                "arguments": {
+                    "path": las_str,
+                    "model_dir": "/tmp/pcc_nonexistent_model_dir_airgap_test"
+                }
+            }
+        })
+        .to_string(),
+    ];
+
+    let resps = run_mcp_session(&reqs, &[]);
+    std::fs::remove_file(&las_path).ok();
+    assert_eq!(resps.len(), 3);
+
+    for (idx, resp) in resps.iter().enumerate() {
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "guardrail call {} must fail closed with isError:true: {}",
+            idx,
+            resp
+        );
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !msg.trim().is_empty(),
+            "guardrail call {} must include actionable error text",
+            idx
+        );
+    }
+}
+
+#[test]
+fn guardrail_demo_export_receipt_preserves_provenance_and_never_claims_sealed_survey() {
+    let out_dxf: PathBuf = std::env::temp_dir().join(format!(
+        "pcc_mcp_e2e_demo_export_{}.dxf",
+        std::process::id()
+    ));
+    let receipt_path = out_dxf.with_extension("receipt.json");
+    std::fs::remove_file(&out_dxf).ok();
+    std::fs::remove_file(&receipt_path).ok();
+
+    let out = Command::new(pcc_bin())
+        .args(["demo-export", "--out", &out_dxf.to_string_lossy()])
+        .output()
+        .expect("run pcc demo-export");
+    assert!(
+        out.status.success(),
+        "pcc demo-export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let receipt_raw = std::fs::read_to_string(&receipt_path).expect("read receipt.json");
+    std::fs::remove_file(&out_dxf).ok();
+    std::fs::remove_file(&receipt_path).ok();
+
+    assert!(
+        !receipt_raw.to_ascii_lowercase().contains("sealed"),
+        "receipt must never claim a sealed survey: {}",
+        receipt_raw
+    );
+
+    let receipt: Value = serde_json::from_str(&receipt_raw).expect("parse receipt JSON");
+    assert_eq!(receipt["tool"], "PointCloudCraft");
+    assert!(!receipt["version"].as_str().unwrap_or("").is_empty());
+    assert!(!receipt["model_version"].as_str().unwrap_or("").is_empty());
+    let sha = receipt["output_sha256"].as_str().unwrap_or("");
+    assert_eq!(sha.len(), 64, "output_sha256 must be 64 hex chars");
+    assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(receipt["crs"].is_object());
+    assert_eq!(receipt["origin_world"].as_array().map(|a| a.len()), Some(3));
+    assert!(receipt["qa_decisions"].is_array());
+}
+
+#[test]
+fn mcp_protocol_robustness_handles_unknown_tools_bad_args_and_notifications() {
+    let reqs = vec![
+        // Notifications must produce zero output.
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }).to_string(),
+        // Unknown tool -> -32601.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "pcc_does_not_exist", "arguments": {} }
+        })
+        .to_string(),
+        // Missing params -> -32602.
+        json!({ "jsonrpc": "2.0", "id": 102, "method": "tools/call" }).to_string(),
+        // Invalid arguments type -> -32602.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": { "name": "pcc_extract_native", "arguments": { "live": "yes" } }
+        })
+        .to_string(),
+        // Invalid JSON -> -32700.
+        "{not valid json".to_string(),
+        // Non-object request -> -32600.
+        "[]".to_string(),
+    ];
+
+    let resps = run_mcp_session(&reqs, &[]);
+    assert_eq!(resps.len(), 5, "notifications must not emit responses");
+
+    assert_eq!(resps[0]["id"], 101);
+    assert_eq!(resps[0]["error"]["code"], -32601);
+
+    assert_eq!(resps[1]["id"], 102);
+    assert_eq!(resps[1]["error"]["code"], -32602);
+
+    assert_eq!(resps[2]["id"], 103);
+    assert_eq!(resps[2]["error"]["code"], -32602);
+
+    assert!(resps[3]["id"].is_null());
+    assert_eq!(resps[3]["error"]["code"], -32700);
+
+    assert!(resps[4]["id"].is_null());
+    assert_eq!(resps[4]["error"]["code"], -32600);
+}
