@@ -76,7 +76,7 @@ impl PccApp {
                 ui.horizontal(|ui| {
                     theme::status_badge(
                         ui,
-                        "20 Local MCP Tools · Zero Cloud Telemetry",
+                        "21 Local MCP Tools · Zero Cloud Telemetry",
                         theme::ACCENT_CYAN,
                         theme::CYAN_TINT,
                     );
@@ -202,7 +202,7 @@ impl PccApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("20 MCP Tools Included:")
+                    egui::RichText::new("21 MCP Tools Included:")
                         .small()
                         .strong()
                         .color(theme::TEXT_PRIMARY),
@@ -210,7 +210,7 @@ impl PccApp {
                 for line in [
                     "• Inspect & Audit: pcc_inspect_cloud, pcc_audit_scan, pcc_live_state, pcc_live_audit",
                     "• Viewport & UI: pcc_live_open, pcc_live_view, pcc_live_screenshot, pcc_live_ui, pcc_load_overlay",
-                    "• Narrow AI & Batch: pcc_extract, pcc_run_narrow_ai, pcc_batch_submit, pcc_batch_status, pcc_adapt_local",
+                    "• Narrow AI & Batch: pcc_extract_native, pcc_extract, pcc_run_narrow_ai, pcc_batch_submit, pcc_batch_status, pcc_adapt_local",
                     "• Review, CAD & Workspace: pcc_review_feature, pcc_edit_feature, pcc_draft_polyline, pcc_measure, pcc_save_workspace, pcc_load_workspace",
                 ] {
                     ui.label(

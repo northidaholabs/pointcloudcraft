@@ -17,10 +17,18 @@ pub const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// `"open"` -> `"pcc.open"`) so both CLI shorthand and canonical JSON-RPC names resolve identically.
 pub fn normalize_control_method(method: &str) -> String {
     let trimmed = method.trim();
-    if trimmed.is_empty() || trimmed.contains('.') {
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if trimmed.contains('.') {
         trimmed.to_string()
     } else {
         format!("pcc.{}", trimmed)
+    };
+    if normalized == "pcc.extract-native" {
+        "pcc.extract_native".to_string()
+    } else {
+        normalized
     }
 }
 
@@ -49,6 +57,13 @@ pub fn parse_ctl_params(normalized_method: &str, raw_params: &str) -> Result<Val
             }
             "pcc.extract" | "pcc.run_ai" => {
                 return Ok(json!({ "workflow": trimmed }));
+            }
+            "pcc.extract_native" => {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.ends_with(".las") || lower.ends_with(".laz") {
+                    return Ok(json!({ "cloud_path": trimmed }));
+                }
+                return Ok(json!({ "out_dxf": trimmed }));
             }
             "pcc.adapt" => {
                 return Ok(json!({ "adapter_name": trimmed }));
@@ -414,6 +429,26 @@ mod tests {
         assert_eq!(
             parse_ctl_params("pcc.extract", "corridor").unwrap(),
             json!({ "workflow": "corridor" })
+        );
+        assert_eq!(
+            normalize_control_method("extract-native"),
+            "pcc.extract_native"
+        );
+        assert_eq!(
+            normalize_control_method("extract_native"),
+            "pcc.extract_native"
+        );
+        assert_eq!(
+            normalize_control_method("pcc.extract-native"),
+            "pcc.extract_native"
+        );
+        assert_eq!(
+            parse_ctl_params("pcc.extract_native", "/tmp/out.dxf").unwrap(),
+            json!({ "out_dxf": "/tmp/out.dxf" })
+        );
+        assert_eq!(
+            parse_ctl_params("pcc.extract_native", "/data/site.laz").unwrap(),
+            json!({ "cloud_path": "/data/site.laz" })
         );
         assert_eq!(parse_ctl_params("pcc.state", "{}").unwrap(), json!({}));
         assert!(parse_ctl_params("pcc.state", "not-json").is_err());

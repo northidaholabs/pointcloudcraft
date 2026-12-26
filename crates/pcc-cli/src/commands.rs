@@ -1,0 +1,214 @@
+use pcc_core::{
+    adapt_local, build_batch_items, default_inventory_path, load_and_verify_manifest,
+    run_batch_fifo, run_native_extraction_path, AdaptOutcome, AdaptRequest, BatchItemState,
+    NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, ProcessedInventory,
+};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+pub(crate) fn run_batch_cmd(
+    workflows: Vec<String>,
+    target: String,
+    files: Vec<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut parsed_wfs = Vec::new();
+    for w in &workflows {
+        let wf = NarrowAiWorkflow::from_str_loose(w)
+            .ok_or_else(|| format!("Unknown workflow '{}' (expected corridor|canopy)", w))?;
+        if !parsed_wfs.contains(&wf) {
+            parsed_wfs.push(wf);
+        }
+    }
+    let tgt = NarrowAiTarget::from_str_loose(&target)
+        .ok_or_else(|| format!("Unknown target '{}' (expected local|cloud|auto)", target))?;
+    let mut cfg = NarrowAiConfig::from_env();
+    cfg.target = tgt;
+    let items = build_batch_items(&files, &parsed_wfs);
+    let cancel = AtomicBool::new(false);
+    let done = run_batch_fifo(&cfg, items, &cancel, |it| {
+        eprintln!(
+            "[batch #{}] {:?} {} ({})",
+            it.id,
+            it.state,
+            it.workflow.display_name(),
+            it.file.display()
+        );
+    });
+    let completed = done
+        .iter()
+        .filter(|i| i.state == BatchItemState::Completed)
+        .count();
+    let failed = done
+        .iter()
+        .filter(|i| i.state == BatchItemState::Failed)
+        .count();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "total": done.len(),
+            "completed": completed,
+            "failed": failed,
+            "items": done,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn run_history_cmd(limit: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let path = default_inventory_path()?;
+    let inv = ProcessedInventory::load(&path)?;
+    let runs: Vec<Value> = inv
+        .runs
+        .iter()
+        .take(limit)
+        .map(|r| {
+            let mut val = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("cloud_exists".into(), json!(r.cloud_path.is_file()));
+                obj.insert(
+                    "dxf_exists".into(),
+                    json!(r.dxf_path.as_ref().is_some_and(|p| p.is_file())),
+                );
+            }
+            val
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "inventory_path": path,
+            "total": inv.runs.len(),
+            "shown": runs.len(),
+            "runs": runs,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn run_adapt_cmd(
+    receipt: PathBuf,
+    job_id: Option<String>,
+    cloud: Option<PathBuf>,
+    qa_flags: Option<PathBuf>,
+    name: Option<String>,
+    no_activate: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if job_id.is_none() && cloud.is_none() {
+        return Err("Either --job-id or --cloud is required".into());
+    }
+    let receipt_val: Value = serde_json::from_str(&std::fs::read_to_string(&receipt)?)?;
+    let qa_flags_val = match qa_flags {
+        Some(p) => Some(serde_json::from_str::<Value>(&std::fs::read_to_string(
+            &p,
+        )?)?),
+        None => None,
+    };
+    let req = AdaptRequest {
+        job_id,
+        cloud_path: cloud.map(|p| p.display().to_string()),
+        receipt: receipt_val,
+        qa_flags: qa_flags_val,
+        adapter_name: name,
+        activate: !no_activate,
+    };
+    let cfg = NarrowAiConfig::from_env();
+    let outcome = adapt_local(&cfg, &req)?;
+    println!("{}", serde_json::to_string_pretty(&outcome)?);
+    if matches!(outcome, AdaptOutcome::GateRefused(_)) {
+        return Err("Local adaptation refused by non-regression safety gate".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_extract_native_out_path(cloud: &Path, out: &Path) -> PathBuf {
+    if out.is_dir() {
+        let stem = cloud
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("corridor");
+        out.join(format!("{}.dxf", stem))
+    } else {
+        out.to_path_buf()
+    }
+}
+
+fn default_headless_native_out_path(cloud: &Path) -> PathBuf {
+    let stem = cloud
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("corridor");
+    let parent = cloud
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("pcc_extract"));
+    parent.join(format!("{}-native.dxf", stem))
+}
+
+pub(crate) fn run_extract_native_cmd(
+    cloud: PathBuf,
+    out: PathBuf,
+    model_dir: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let out_dxf = resolve_extract_native_out_path(&cloud, &out);
+    let cancel = AtomicBool::new(false);
+    let res =
+        run_native_extraction_path(&cloud, &out_dxf, model_dir.as_deref(), &cancel, |prog| {
+            if let Some(pct) = prog.percent {
+                eprintln!("[native {:3.0}%] {}", pct, prog.message);
+            } else {
+                eprintln!("[native] {}", prog.message);
+            }
+        })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "model_version": res.model_version,
+            "tile_count": res.tile_count,
+            "dxf_path": res.artifacts.dxf_path,
+            "qa_json_path": res.artifacts.qa_json_path,
+            "asprs_grid_path": res.artifacts.asprs_grid_path,
+            "receipt_path": res.artifacts.receipt_path,
+            "polyline_count": res.summary.polyline_count,
+            "point_count": res.summary.point_count,
+            "qa_flag_count": res.summary.qa_flag_count,
+            "classified_points": res.summary.classified_points,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn run_headless_extract_native_mcp(
+    cloud: &Path,
+    out_dxf: Option<&Path>,
+    model_dir: Option<&Path>,
+) -> std::result::Result<Value, String> {
+    if let Some(explicit_dir) = model_dir {
+        load_and_verify_manifest(explicit_dir).map_err(|e| e.to_string())?;
+    }
+    let resolved_out = match out_dxf {
+        Some(p) => resolve_extract_native_out_path(cloud, p),
+        None => default_headless_native_out_path(cloud),
+    };
+    let cancel = AtomicBool::new(false);
+    let res = run_native_extraction_path(cloud, &resolved_out, model_dir, &cancel, |_| {})
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "mode": "headless",
+        "dxf_path": res.artifacts.dxf_path,
+        "qa_path": res.artifacts.qa_json_path,
+        "receipt_path": res.artifacts.receipt_path,
+        "asprs_grid_path": res.artifacts.asprs_grid_path,
+        "model_version": res.model_version,
+        "tile_count": res.tile_count,
+        "polyline_count": res.summary.polyline_count,
+        "point_count": res.summary.point_count,
+        "qa_flag_count": res.summary.qa_flag_count,
+        "classified_points": res.summary.classified_points,
+        "disclaimer": "Drafting aid for licensed QA review — not a sealed survey."
+    }))
+}

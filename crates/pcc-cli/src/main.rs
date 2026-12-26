@@ -1,14 +1,13 @@
+mod commands;
+
 use clap::{Parser, Subcommand};
 use pcc_core::{
-    adapt_local, audit_scan, build_batch_items, control_port_from_env, default_inventory_path,
-    normalize_control_method, parse_ctl_params, run_batch_fifo, run_native_extraction_path,
-    send_control_request, AdaptOutcome, AdaptRequest, BatchItemState, DxfDocument, NarrowAiConfig,
-    NarrowAiTarget, NarrowAiWorkflow, PointCloud, ProcessedInventory, QaQueue, Receipt,
+    audit_scan, control_port_from_env, normalize_control_method, parse_ctl_params,
+    send_control_request, DxfDocument, PointCloud, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
 #[command(
@@ -137,79 +136,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             workflows,
             target,
             files,
-        } => {
-            let mut parsed_wfs = Vec::new();
-            for w in &workflows {
-                let wf = NarrowAiWorkflow::from_str_loose(w).ok_or_else(|| {
-                    format!("Unknown workflow '{}' (expected corridor|canopy)", w)
-                })?;
-                if !parsed_wfs.contains(&wf) {
-                    parsed_wfs.push(wf);
-                }
-            }
-            let tgt = NarrowAiTarget::from_str_loose(&target).ok_or_else(|| {
-                format!("Unknown target '{}' (expected local|cloud|auto)", target)
-            })?;
-            let mut cfg = NarrowAiConfig::from_env();
-            cfg.target = tgt;
-            let items = build_batch_items(&files, &parsed_wfs);
-            let cancel = AtomicBool::new(false);
-            let done = run_batch_fifo(&cfg, items, &cancel, |it| {
-                eprintln!(
-                    "[batch #{}] {:?} {} ({})",
-                    it.id,
-                    it.state,
-                    it.workflow.display_name(),
-                    it.file.display()
-                );
-            });
-            let completed = done
-                .iter()
-                .filter(|i| i.state == BatchItemState::Completed)
-                .count();
-            let failed = done
-                .iter()
-                .filter(|i| i.state == BatchItemState::Failed)
-                .count();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "total": done.len(),
-                    "completed": completed,
-                    "failed": failed,
-                    "items": done,
-                }))?
-            );
-        }
-        Commands::History { limit } => {
-            let path = default_inventory_path()?;
-            let inv = ProcessedInventory::load(&path)?;
-            let runs: Vec<Value> = inv
-                .runs
-                .iter()
-                .take(limit)
-                .map(|r| {
-                    let mut val = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("cloud_exists".into(), json!(r.cloud_path.is_file()));
-                        obj.insert(
-                            "dxf_exists".into(),
-                            json!(r.dxf_path.as_ref().is_some_and(|p| p.is_file())),
-                        );
-                    }
-                    val
-                })
-                .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "inventory_path": path,
-                    "total": inv.runs.len(),
-                    "shown": runs.len(),
-                    "runs": runs,
-                }))?
-            );
-        }
+        } => commands::run_batch_cmd(workflows, target, files)?,
+        Commands::History { limit } => commands::run_history_cmd(limit)?,
         Commands::Adapt {
             receipt,
             job_id,
@@ -217,84 +145,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             qa_flags,
             name,
             no_activate,
-        } => {
-            if job_id.is_none() && cloud.is_none() {
-                return Err("Either --job-id or --cloud is required".into());
-            }
-            let receipt_val: Value = serde_json::from_str(&std::fs::read_to_string(&receipt)?)?;
-            let qa_flags_val = match qa_flags {
-                Some(p) => Some(serde_json::from_str::<Value>(&std::fs::read_to_string(
-                    &p,
-                )?)?),
-                None => None,
-            };
-            let req = AdaptRequest {
-                job_id,
-                cloud_path: cloud.map(|p| p.display().to_string()),
-                receipt: receipt_val,
-                qa_flags: qa_flags_val,
-                adapter_name: name,
-                activate: !no_activate,
-            };
-            let cfg = NarrowAiConfig::from_env();
-            let outcome = adapt_local(&cfg, &req)?;
-            println!("{}", serde_json::to_string_pretty(&outcome)?);
-            if matches!(outcome, AdaptOutcome::GateRefused(_)) {
-                return Err("Local adaptation refused by non-regression safety gate".into());
-            }
-        }
+        } => commands::run_adapt_cmd(receipt, job_id, cloud, qa_flags, name, no_activate)?,
         Commands::ExtractNative {
             cloud,
             out,
             model_dir,
-        } => {
-            let out_dxf = resolve_extract_native_out_path(&cloud, &out);
-            let cancel = AtomicBool::new(false);
-            let res = run_native_extraction_path(
-                &cloud,
-                &out_dxf,
-                model_dir.as_deref(),
-                &cancel,
-                |prog| {
-                    if let Some(pct) = prog.percent {
-                        eprintln!("[native {:3.0}%] {}", pct, prog.message);
-                    } else {
-                        eprintln!("[native] {}", prog.message);
-                    }
-                },
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "model_version": res.model_version,
-                    "tile_count": res.tile_count,
-                    "dxf_path": res.artifacts.dxf_path,
-                    "qa_json_path": res.artifacts.qa_json_path,
-                    "asprs_grid_path": res.artifacts.asprs_grid_path,
-                    "receipt_path": res.artifacts.receipt_path,
-                    "polyline_count": res.summary.polyline_count,
-                    "point_count": res.summary.point_count,
-                    "qa_flag_count": res.summary.qa_flag_count,
-                    "classified_points": res.summary.classified_points,
-                }))?
-            );
-        }
+        } => commands::run_extract_native_cmd(cloud, out, model_dir)?,
         Commands::Mcp => run_mcp_stdio()?,
     }
     Ok(())
-}
-
-fn resolve_extract_native_out_path(cloud: &std::path::Path, out: &std::path::Path) -> PathBuf {
-    if out.is_dir() {
-        let stem = cloud
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("corridor");
-        out.join(format!("{}.dxf", stem))
-    } else {
-        out.to_path_buf()
-    }
 }
 
 fn mcp_tool_result(id: Value, res: std::result::Result<Value, String>) -> Value {
@@ -591,6 +450,19 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "pcc_extract_native",
+                        "description": "Run 1-click native ONNX corridor extraction (zero Docker, zero Python, 100% offline). Pass path (with live!=true) to extract headlessly without a GUI window, or omit path / pass live:true to extract on the live PointCloudCraft window and overlay results.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Optional local .las/.laz path (runs headless when provided and live!=true)" },
+                                "out_dxf": { "type": "string", "description": "Optional output R12 3D .dxf file path or directory" },
+                                "model_dir": { "type": "string", "description": "Optional local ONNX model directory containing model-manifest.json" },
+                                "live": { "type": "boolean", "description": "Force routing to live PointCloudCraft window even when path is provided" }
+                            }
+                        }
+                    },
+                    {
                         "name": "pcc_live_ui",
                         "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, and window size (or pass {} to query UI state).",
                         "inputSchema": {
@@ -746,6 +618,83 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.adapt", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_extract_native" => {
+                    let path = match args_val.get("path") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+                        Some(_) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'path' must be a non-empty string" }
+                            }));
+                        }
+                    };
+                    let out_dxf = match args_val.get("out_dxf") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+                        Some(_) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'out_dxf' must be a non-empty string" }
+                            }));
+                        }
+                    };
+                    let model_dir = match args_val.get("model_dir") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+                        Some(_) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'model_dir' must be a non-empty string" }
+                            }));
+                        }
+                    };
+                    let live = match args_val.get("live") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Bool(b)) => Some(*b),
+                        Some(_) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: 'live' must be a boolean" }
+                            }));
+                        }
+                    };
+
+                    if let (Some(cloud_path), false) = (&path, live == Some(true)) {
+                        mcp_tool_result(
+                            id,
+                            commands::run_headless_extract_native_mcp(
+                                cloud_path,
+                                out_dxf.as_deref(),
+                                model_dir.as_deref(),
+                            ),
+                        )
+                    } else {
+                        let mut rpc_args = serde_json::Map::new();
+                        if let Some(p) = path {
+                            rpc_args.insert("cloud_path".into(), json!(p.display().to_string()));
+                        }
+                        if let Some(o) = out_dxf {
+                            rpc_args.insert("out_dxf".into(), json!(o.display().to_string()));
+                        }
+                        if let Some(m) = model_dir {
+                            rpc_args.insert("model_dir".into(), json!(m.display().to_string()));
+                        }
+                        mcp_tool_result(
+                            id,
+                            send_control_request(
+                                port,
+                                "pcc.extract_native",
+                                Value::Object(rpc_args),
+                            )
+                            .map_err(|e| e.to_string()),
+                        )
+                    }
+                }
                 _ => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -817,7 +766,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_review_feature"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_edit_feature"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_adapt_local"));
-        assert_eq!(tools.len(), 20);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_extract_native"));
+        assert_eq!(tools.len(), 21);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
@@ -884,13 +834,16 @@ mod tests {
 
         // Passing an existing directory resolves to <dir>/<stem>.dxf instead of failing with IsADirectory.
         assert_eq!(
-            resolve_extract_native_out_path(&cloud, &dir),
+            commands::resolve_extract_native_out_path(&cloud, &dir),
             dir.join("boreas_200m.dxf")
         );
 
         // Explicit file path is preserved unchanged.
         let explicit = dir.join("custom_out.dxf");
-        assert_eq!(resolve_extract_native_out_path(&cloud, &explicit), explicit);
+        assert_eq!(
+            commands::resolve_extract_native_out_path(&cloud, &explicit),
+            explicit
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

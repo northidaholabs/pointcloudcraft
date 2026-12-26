@@ -79,6 +79,8 @@ impl PccApp {
                     "active_adapter": self.local_adapt.active_adapter,
                     "available_adapters": self.local_adapt.available_adapters,
                     "last_local_job_id": self.local_adapt.last_local_job_id,
+                    "native_model_ready": self.native_ai.model_version.is_some(),
+                    "native_model_version": self.native_ai.model_version,
                     "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
                     "qa_flags": self.qa_queue.flags,
                 }))
@@ -359,6 +361,7 @@ impl PccApp {
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),
             "pcc.adapt" => self.handle_rpc_adapt(id, params),
+            "pcc.extract_native" => self.handle_rpc_extract_native(id, params),
             "pcc.ui" => self.handle_rpc_ui(id, params, None),
             _ => err(-32601, "Method not found"),
         }

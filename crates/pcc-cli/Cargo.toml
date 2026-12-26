@@ -16,3 +16,6 @@ clap.workspace = true
 pcc-core = { path = "../pcc-core" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+las.workspace = true
