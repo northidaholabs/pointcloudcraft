@@ -128,7 +128,7 @@ impl PccApp {
                 },
             )
             .map(|r| r.artifacts);
-            let _ = tx.send(NarrowAiWorkerEvent::Finished(res));
+            let _ = tx.send(NarrowAiWorkerEvent::Finished(Box::new(res)));
         });
     }
 
