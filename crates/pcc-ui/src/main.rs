@@ -3,6 +3,7 @@ mod ai_bridge;
 mod control_server;
 mod inventory_bridge;
 mod loaders;
+mod native_bridge;
 mod palette;
 mod panels;
 mod profile;
@@ -98,6 +99,7 @@ struct PccApp {
     narrow_ai_local_ready: bool,
     narrow_ai_health_rx: Option<Receiver<EngineHealth>>,
     local_adapt: LocalAdaptState,
+    native_ai: native_bridge::NativeAiState,
     narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
     narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
@@ -290,6 +292,7 @@ impl PccApp {
             narrow_ai_local_ready: false,
             narrow_ai_health_rx: None,
             local_adapt: LocalAdaptState::default(),
+            native_ai: native_bridge::NativeAiState::detect(),
             narrow_ai_rx: None,
             narrow_ai_cancel: None,
             narrow_ai_started: None,
@@ -369,6 +372,7 @@ impl eframe::App for PccApp {
         self.poll_background_copilot();
         self.poll_background_narrow_ai();
         self.poll_background_adapt();
+        self.poll_native_ai();
         self.poll_control_requests(ctx);
 
         // Drag-and-drop .las/.laz directly onto the window
@@ -532,6 +536,7 @@ impl eframe::App for PccApp {
             || self.profile_inflight.is_some()
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()
+            || self.native_ai.pick_model_dir_rx.is_some()
             || self.narrow_ai_health_rx.is_some()
             || self.local_adapt.in_flight.is_some()
             || self.local_adapt.adapters_rx.is_some()
@@ -658,6 +663,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         narrow_ai_local_ready: false,
         narrow_ai_health_rx: None,
         local_adapt: LocalAdaptState::default(),
+        native_ai: native_bridge::NativeAiState::default(),
         narrow_ai_rx: None,
         narrow_ai_cancel: None,
         narrow_ai_started: None,

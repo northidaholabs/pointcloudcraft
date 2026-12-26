@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use pcc_core::{
     adapt_local, audit_scan, build_batch_items, control_port_from_env, default_inventory_path,
-    normalize_control_method, parse_ctl_params, run_batch_fifo, send_control_request, AdaptOutcome,
-    AdaptRequest, BatchItemState, DxfDocument, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow,
-    PointCloud, ProcessedInventory, QaQueue, Receipt,
+    normalize_control_method, parse_ctl_params, run_batch_fifo, run_native_extraction_path,
+    send_control_request, AdaptOutcome, AdaptRequest, BatchItemState, DxfDocument, NarrowAiConfig,
+    NarrowAiTarget, NarrowAiWorkflow, PointCloud, ProcessedInventory, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -85,6 +85,17 @@ enum Commands {
         /// Save the adapter without activating it as the local engine default
         #[arg(long)]
         no_activate: bool,
+    },
+    /// Run 1-click native ONNX corridor extraction (zero Docker, zero Python)
+    ExtractNative {
+        /// Input .las or .laz point cloud file
+        cloud: PathBuf,
+        /// Output R12 3D .dxf file path
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Optional native ONNX model directory containing model-manifest.json
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
     },
     /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
     Mcp,
@@ -231,6 +242,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(outcome, AdaptOutcome::GateRefused(_)) {
                 return Err("Local adaptation refused by non-regression safety gate".into());
             }
+        }
+        Commands::ExtractNative {
+            cloud,
+            out,
+            model_dir,
+        } => {
+            let cancel = AtomicBool::new(false);
+            let res =
+                run_native_extraction_path(&cloud, &out, model_dir.as_deref(), &cancel, |prog| {
+                    if let Some(pct) = prog.percent {
+                        eprintln!("[native {:3.0}%] {}", pct, prog.message);
+                    } else {
+                        eprintln!("[native] {}", prog.message);
+                    }
+                })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "model_version": res.model_version,
+                    "tile_count": res.tile_count,
+                    "dxf_path": res.artifacts.dxf_path,
+                    "qa_json_path": res.artifacts.qa_json_path,
+                    "asprs_grid_path": res.artifacts.asprs_grid_path,
+                    "receipt_path": res.artifacts.receipt_path,
+                    "polyline_count": res.summary.polyline_count,
+                    "point_count": res.summary.point_count,
+                    "qa_flag_count": res.summary.qa_flag_count,
+                    "classified_points": res.summary.classified_points,
+                }))?
+            );
         }
         Commands::Mcp => run_mcp_stdio()?,
     }

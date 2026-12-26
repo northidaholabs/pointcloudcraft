@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) enum NarrowAiWorkerEvent {
     Progress(ExtractionProgress),
-    Finished(pcc_core::Result<ExtractionArtifacts>),
+    Finished(Box<pcc_core::Result<ExtractionArtifacts>>),
 }
 
 pub(crate) enum CloudOtpEvent {
@@ -301,7 +301,10 @@ impl PccApp {
                     }
                 },
             );
-            if tx.send(NarrowAiWorkerEvent::Finished(res)).is_err() {
+            if tx
+                .send(NarrowAiWorkerEvent::Finished(Box::new(res)))
+                .is_err()
+            {
                 // UI closed before extraction completed.
             }
         });
@@ -703,26 +706,28 @@ impl PccApp {
                     self.narrow_ai_progress_text = format!("{}{}", prog.message, pct_str);
                     self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
                 }
-                NarrowAiWorkerEvent::Finished(Ok(artifacts)) => {
-                    self.narrow_ai_rx = None;
-                    self.narrow_ai_cancel = None;
-                    self.narrow_ai_started = None;
-                    let submitted_sha = self.narrow_ai_started_sha256.take();
-                    self.narrow_ai_progress_text.clear();
-                    self.apply_extraction_artifacts_with_sha(artifacts, submitted_sha);
-                    return;
-                }
-                NarrowAiWorkerEvent::Finished(Err(e)) => {
-                    self.narrow_ai_rx = None;
-                    self.narrow_ai_cancel = None;
-                    self.narrow_ai_started = None;
-                    self.narrow_ai_started_sha256 = None;
-                    self.narrow_ai_progress_text.clear();
-                    let msg = e.to_string();
-                    self.narrow_ai_last_msg = msg.clone();
-                    self.status_msg = msg;
-                    return;
-                }
+                NarrowAiWorkerEvent::Finished(res) => match *res {
+                    Ok(artifacts) => {
+                        self.narrow_ai_rx = None;
+                        self.narrow_ai_cancel = None;
+                        self.narrow_ai_started = None;
+                        let submitted_sha = self.narrow_ai_started_sha256.take();
+                        self.narrow_ai_progress_text.clear();
+                        self.apply_extraction_artifacts_with_sha(artifacts, submitted_sha);
+                        return;
+                    }
+                    Err(e) => {
+                        self.narrow_ai_rx = None;
+                        self.narrow_ai_cancel = None;
+                        self.narrow_ai_started = None;
+                        self.narrow_ai_started_sha256 = None;
+                        self.narrow_ai_progress_text.clear();
+                        let msg = e.to_string();
+                        self.narrow_ai_last_msg = msg.clone();
+                        self.status_msg = msg;
+                        return;
+                    }
+                },
             }
         }
         if disconnected {
@@ -1419,7 +1424,7 @@ mod tests {
             csv_path: None,
             message: "Roadway Extraction AI completed".into(),
         };
-        tx.send(NarrowAiWorkerEvent::Finished(Ok(artifacts)))
+        tx.send(NarrowAiWorkerEvent::Finished(Box::new(Ok(artifacts))))
             .unwrap();
 
         app.poll_background_narrow_ai();

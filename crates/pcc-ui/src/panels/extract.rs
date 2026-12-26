@@ -109,6 +109,7 @@ impl PccApp {
 
                 match self.extract_tab {
                     ExtractTab::Single => {
+                        self.draw_native_extract_card(ui);
                         if self.narrow_ai_local_ready {
                             self.draw_local_extract_cards(ui);
                         } else {
