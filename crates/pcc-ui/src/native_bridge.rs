@@ -70,7 +70,9 @@ impl PccApp {
             let picked = rfd::FileDialog::new()
                 .set_title("Select Native ONNX Model Folder (model-manifest.json)")
                 .pick_folder();
-            let _ = tx.send(picked);
+            if let Err(err) = tx.send(picked) {
+                eprintln!("[pcc-ui] native model folder picker receiver dropped: {err}");
+            }
         });
     }
 
@@ -124,11 +126,15 @@ impl PccApp {
                 Some(&model_dir),
                 &cancel_worker,
                 |prog| {
-                    let _ = tx_prog.send(NarrowAiWorkerEvent::Progress(prog));
+                    if let Err(err) = tx_prog.send(NarrowAiWorkerEvent::Progress(prog)) {
+                        eprintln!("[pcc-ui] native progress receiver dropped: {err}");
+                    }
                 },
             )
             .map(|r| r.artifacts);
-            let _ = tx.send(NarrowAiWorkerEvent::Finished(Box::new(res)));
+            if let Err(err) = tx.send(NarrowAiWorkerEvent::Finished(Box::new(res))) {
+                eprintln!("[pcc-ui] native extraction receiver dropped: {err}");
+            }
         });
     }
 
