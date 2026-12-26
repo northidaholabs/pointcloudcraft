@@ -17,13 +17,15 @@ pub mod nilabs_adapt;
 pub mod nilabs_batch;
 pub mod nilabs_extract;
 pub mod qa;
+pub mod sensor_profile;
 
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
 pub use bev::{
     build_bev_scene, build_bev_scene_from_cloud, build_bev_scene_from_las_path,
-    build_bev_scene_from_las_path_scaled, build_channels, build_tiles, meters_per_linear_unit,
-    scale_intensity, BevColumns, BevPoint, BevScene, BevTile, TileEntry,
+    build_bev_scene_from_las_path_scaled, build_channels, build_channels_with_intensity_mask,
+    build_tiles, meters_per_linear_unit, scale_intensity, BevColumns, BevPoint, BevScene, BevTile,
+    TileEntry,
 };
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
 pub use control::{
@@ -58,9 +60,12 @@ pub use measure::{
     PointMeasurement,
 };
 pub use native_extract::{
-    discover_native_model_dir, load_and_verify_manifest, platform_model_data_dir,
-    run_native_extraction_cloud, run_native_extraction_path, ModelManifest, NativeExtractionResult,
-    OnnxModelEntry, VerifiedModelBundle, MANIFEST_FILENAME,
+    discover_native_model_dir, discover_native_model_dir_exact,
+    discover_native_model_dir_for_profile, load_and_verify_manifest, platform_model_data_dir,
+    platform_model_data_dir_for_profile, platform_models_root_dir, run_native_extraction_cloud,
+    run_native_extraction_cloud_with_profile, run_native_extraction_path,
+    run_native_extraction_path_with_profile, slice_vert_tile_input, ModelManifest,
+    NativeExtractionResult, OnnxModelEntry, VerifiedModelBundle, MANIFEST_FILENAME,
 };
 pub use native_vectorize::{vectorize_bev_outputs, NativeVectorSummary, NUM_PROBS};
 pub use nilabs::{
@@ -76,6 +81,11 @@ pub use nilabs::{
     LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+pub use sensor_profile::{
+    detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
+    detect_sensor_profile_scene, inspect_intensity_continuity, ResolvedProfile, SensorProfile,
+    SensorProfileDecision, SensorProfileMetrics, MLS_MIN_DENSITY_PTS_PER_M2, MLS_MIN_OCC_10CM_PCT,
+};
 
 use thiserror::Error;
 

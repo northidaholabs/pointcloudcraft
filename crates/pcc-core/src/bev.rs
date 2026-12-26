@@ -25,6 +25,7 @@ pub const BANDS: [(f64, f64); 4] = [(0.5, 1.5), (1.5, 3.0), (3.0, 6.0), (6.0, 10
 pub const BASE_CHANNELS: usize = 6 + 2 * BANDS.len() + 1; // 15
 pub const RGB_CHANNELS: usize = 4;
 pub const PHYS_CHANNELS: usize = 4;
+pub const INTENSITY_MASK_CHANNELS: usize = 1;
 
 /// A single 3D point in full f64 world coordinates for BEV voxelization.
 #[derive(Debug, Clone, Copy)]
@@ -673,7 +674,9 @@ fn compute_level(origin: [i64; 3], ix: &[i64], iy: &[i64], xyz: &[[f64; 3]]) -> 
     out
 }
 
-pub use crate::bev_features::{build_channels, build_tiles, scale_intensity};
+pub use crate::bev_features::{
+    build_channels, build_channels_with_intensity_mask, build_tiles, scale_intensity,
+};
 
 #[cfg(test)]
 mod tests {

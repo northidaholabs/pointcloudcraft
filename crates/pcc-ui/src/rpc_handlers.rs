@@ -79,8 +79,10 @@ impl PccApp {
                     "active_adapter": self.local_adapt.active_adapter,
                     "available_adapters": self.local_adapt.available_adapters,
                     "last_local_job_id": self.local_adapt.last_local_job_id,
-                    "native_model_ready": self.native_ai.model_version.is_some(),
+                    "native_model_ready": self.native_ai.has_any_model(),
                     "native_model_version": self.native_ai.model_version,
+                    "native_airborne_model_version": self.native_ai.airborne_model_version,
+                    "native_sensor_profile": self.native_ai.selected_profile.as_str(),
                     "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
                     "qa_flags": self.qa_queue.flags,
                 }))
