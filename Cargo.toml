@@ -17,7 +17,9 @@ description = "Free, cross-platform, AI-native spatial-to-CAD desktop workbench 
 
 [workspace.dependencies]
 bytemuck = { version = "1.21", features = ["derive"] }
+chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = "2"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
 egui = "0.31"
 egui-wgpu = "0.31"
@@ -37,6 +39,7 @@ thiserror = "2.0"
 trimble-tzf = { git = "https://github.com/northidaholabs/trimble-tzf.git", rev = "c5951f3ca42980df3e91f2f162e5da405652e656" }
 ureq = { version = "3.0", default-features = false, features = ["json", "rustls"] }
 wgpu = "24.0"
+zeroize = "1"
 
 [profile.release]
 opt-level = 3

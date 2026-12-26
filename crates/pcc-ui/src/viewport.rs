@@ -164,6 +164,7 @@ pub(crate) fn build_scene_lines(
                 })
                 .cloned()
                 .collect(),
+            header_comment: None,
         };
         lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
     }
@@ -192,6 +193,7 @@ pub(crate) fn build_scene_lines(
                 })
                 .cloned()
                 .collect(),
+            header_comment: None,
         };
         lines.extend(build_dxf_overlay_lines(&draft_doc, cloud.origin_world));
     }
@@ -244,6 +246,7 @@ pub(crate) fn build_scene_lines(
                     .into_iter()
                     .filter(|pt| !hidden_layers.contains(&pt.layer))
                     .collect(),
+                header_comment: None,
             };
             lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
         }

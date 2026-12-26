@@ -85,6 +85,9 @@ pub struct DxfDocument {
     pub polylines: Vec<DxfPolyline3d>,
     #[serde(default)]
     pub points: Vec<DxfPoint3d>,
+    /// Optional single-line DXF `999` header comment (e.g. license attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_comment: Option<String>,
 }
 
 /// Strict R12 (AC1009) DXF layer-name validation: ASCII alphanumeric, `_`, `-`, `$` only
@@ -373,6 +376,17 @@ impl DxfDocument {
         let file = File::create(path)?;
         let mut w = BufWriter::new(file);
 
+        // Optional DXF 999 comment header (sanitized to a single line so group codes cannot be injected)
+        if let Some(comment) = &self.header_comment {
+            let clean: String = comment
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            if !clean.trim().is_empty() {
+                writeln!(w, "999\n{}", clean.trim())?;
+            }
+        }
+
         // HEADER section (R12 / AC1009)
         writeln!(w, "0\nSECTION\n2\nHEADER")?;
         writeln!(w, "9\n$ACADVER\n1\n{}", DXF_ACADVER)?;
@@ -593,6 +607,24 @@ mod tests {
             feature_id_for_point(&loaded.points[0].layer, loaded.points[0].pos),
             feature_id_for_point("POLE", [123.456, 789.012, 4.5])
         );
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn dxf_writes_999_license_comment_header_and_parses_cleanly() {
+        let mut doc = DxfDocument {
+            header_comment: Some("Licensed to Acme Geo (LIC-1) — North Idaho Labs".into()),
+            ..DxfDocument::default()
+        };
+        doc.add_point("POLE", [1.0, 2.0, 3.0]).unwrap();
+        let out = std::env::temp_dir().join("pcc_dxf_999_comment.dxf");
+        doc.write_dxf(&out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            text.starts_with("999\nLicensed to Acme Geo (LIC-1) — North Idaho Labs\n0\nSECTION\n")
+        );
+        let loaded = DxfDocument::from_dxf_path(&out).unwrap();
+        assert_eq!(loaded.points.len(), 1);
         let _ = std::fs::remove_file(&out);
     }
 }

@@ -9,6 +9,7 @@ pub mod copilot;
 pub mod dxf;
 pub mod edit;
 pub mod inventory;
+pub mod license;
 pub mod measure;
 pub mod native_extract;
 pub mod native_vectorize;
@@ -16,6 +17,7 @@ pub mod nilabs;
 pub mod nilabs_adapt;
 pub mod nilabs_batch;
 pub mod nilabs_extract;
+pub mod nilm;
 pub mod qa;
 pub mod sensor_profile;
 pub mod tzf;
@@ -57,19 +59,27 @@ pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,
     ProcessedInventory, ProcessedRunRecord,
 };
+pub use license::{
+    active_verifying_key_hex, discover_and_verify_license, discover_license_path,
+    try_load_verified_license, verify_license_file, verify_license_str, LicenseAttribution,
+    LicenseFile, LicensePayload, VerifiedLicense, DEFAULT_LICENSE_FILENAME,
+    DEFAULT_VERIFYING_KEY_HEX, ENV_LICENSE_PATH, ENV_VERIFYING_KEY_HEX, LICENSE_SCHEMA_V1,
+};
 pub use measure::{
     measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,
     PointMeasurement,
 };
 pub use native_extract::{
-    discover_native_model_dir, discover_native_model_dir_exact,
+    decrypt_verified_bundle_in_memory, discover_native_model_dir, discover_native_model_dir_exact,
     discover_native_model_dir_for_profile, load_and_verify_manifest, platform_model_data_dir,
     platform_model_data_dir_for_profile, platform_models_root_dir, run_native_extraction_cloud,
     run_native_extraction_cloud_with_profile, run_native_extraction_path,
     run_native_extraction_path_with_profile, slice_vert_tile_input, ModelManifest,
     NativeExtractionResult, OnnxModelEntry, VerifiedModelBundle, MANIFEST_FILENAME,
 };
-pub use native_vectorize::{vectorize_bev_outputs, NativeVectorSummary, NUM_PROBS};
+pub use native_vectorize::{
+    vectorize_bev_outputs, vectorize_bev_outputs_with_license, NativeVectorSummary, NUM_PROBS,
+};
 pub use nilabs::{
     adapt_local, build_adapt_payload_from_qa, build_batch_items, detect_local_engine_launcher,
     detect_local_engine_launcher_in, fetch_local_adapters, list_local_adapters,
@@ -81,6 +91,10 @@ pub use nilabs::{
     NarrowAiJobOutcome, NarrowAiPreflight, NarrowAiTarget, NarrowAiWorkflow, OtpRequestOutcome,
     OtpVerifyOutcome, CLOUD_PACKS_URL, DEFAULT_CLOUD_ENGINE_URL, DEFAULT_LOCAL_ENGINE_URL,
     LOCAL_INSTALL_CMD, LOCAL_LICENSE_URL,
+};
+pub use nilm::{
+    build_nilm_aad, decrypt_nilm_bytes, decrypt_nilm_file, encrypt_nilm_bytes, sha256_bytes,
+    verify_sha256_bytes, NILM_FORMAT_V1, NILM_HEADER_LEN, NILM_MAGIC, NILM_NONCE_LEN, NILM_TAG_LEN,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 pub use sensor_profile::{

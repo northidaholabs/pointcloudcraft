@@ -3,6 +3,7 @@
 
 use crate::asprs_grid::{AsprsGrid, ASPRS_GRID_MAGIC};
 use crate::bev::{meters_per_linear_unit, BevScene, CELL};
+use crate::license::LicenseAttribution;
 use crate::{DxfDocument, PointCloud, QaQueue, Receipt, Result};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -77,6 +78,34 @@ pub fn vectorize_bev_outputs(
     out_receipt: &Path,
     model_version: &str,
 ) -> Result<NativeVectorSummary> {
+    vectorize_bev_outputs_with_license(
+        scene,
+        probs,
+        cloud,
+        out_dxf,
+        out_qa,
+        out_asprs_grid,
+        out_receipt,
+        model_version,
+        None,
+    )
+}
+
+/// Convert per-column 12-channel BEV probabilities into R12 3D DXF, ASPRS grid, QA JSON,
+/// and SHA-256 receipt, embedding license attribution in the DXF `999` header and receipt
+/// when a verified offline license is active.
+#[allow(clippy::too_many_arguments)]
+pub fn vectorize_bev_outputs_with_license(
+    scene: &BevScene,
+    probs: &[f32],
+    cloud: &PointCloud,
+    out_dxf: &Path,
+    out_qa: &Path,
+    out_asprs_grid: &Path,
+    out_receipt: &Path,
+    model_version: &str,
+    license: Option<&LicenseAttribution>,
+) -> Result<NativeVectorSummary> {
     let nc = scene.columns.ix.len();
     let mut cell_to_col: HashMap<(i64, i64), usize> = HashMap::with_capacity(nc);
     for c in 0..nc {
@@ -85,7 +114,10 @@ pub fn vectorize_bev_outputs(
 
     let meters_per_unit = meters_per_linear_unit(&cloud.crs.units);
     let units_per_meter = 1.0 / meters_per_unit;
-    let mut doc = DxfDocument::default();
+    let mut doc = DxfDocument {
+        header_comment: license.map(LicenseAttribution::dxf_comment),
+        ..DxfDocument::default()
+    };
     let mut qa_items: Vec<serde_json::Value> = Vec::new();
 
     // 1. Road boundary polylines -> PAVEMENT_EDGE
@@ -264,7 +296,15 @@ pub fn vectorize_bev_outputs(
 
     // Load QA queue and write SHA-256 provenance receipt.json
     let qa_queue = QaQueue::from_corridor_qa_json(out_qa, cloud.origin_world)?;
-    Receipt::build_and_write_with_model(cloud, out_dxf, &qa_queue, out_receipt, model_version)?;
+    Receipt::build_and_write_with_model_and_license(
+        cloud,
+        out_dxf,
+        &qa_queue,
+        out_receipt,
+        model_version,
+        license.map(|l| l.licensed_to.as_str()),
+        license.map(|l| l.license_id.as_str()),
+    )?;
 
     Ok(NativeVectorSummary {
         polyline_count: doc.polylines.len(),
