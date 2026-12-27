@@ -786,27 +786,29 @@ mod tests {
     fn redacts_paths_secrets_and_emails() {
         let ctrl_tok = "0123456789abcdef".repeat(4);
         let raw = format!(
-            "Failed reading /home/alice/ClientX/secret.laz, /mnt/data/run.tzf, ~/proj/corridor.dxf, D:\\Jobs\\Acme\\scan.laz and C:\\Users\\Bob\\scan.laz (also bare site.laz) with Bearer eyJhbGci.123, nilc_abc123def456, ghp_xyz987, token=supersecret, AKIAIOSFODNN7EXAMPLE, ctrl {}, contact alice@example.com",
+            "Failed reading /run/media/jim/Survey2026/ClientX/notes, /private/var/folders/ab/client_tmp, file:///home/alice/ClientX/site, /home/alice/ClientX/secret.laz, ~/proj/corridor.dxf, D:\\Jobs\\Acme\\scan.laz (also bare site.laz) with Bearer abc+def/ghi==, nilc_abc123, ghp_xyz987, token=supersecret, AKIAIOSFODNN7EXAMPLE, ctrl {}, contact alice@example.com — endpoint https://cad.northidaholabs.com/api/corridor/bugs route /api/corridor/bugs",
             ctrl_tok
         );
         let (clean, paths, secrets) = redact_sensitive_text(&raw);
         assert!(paths);
         assert!(secrets);
         for leaked in [
+            "/run/media",
+            "Survey2026",
+            "/private/var",
+            "client_tmp",
+            "file://",
             "/home/alice",
             "ClientX",
             "secret.laz",
-            "/mnt/data",
-            "run.tzf",
             "~/proj",
             "corridor.dxf",
             "D:\\Jobs",
             "Acme",
             "scan.laz",
-            "C:\\Users\\Bob",
             "site.laz",
-            "eyJhbGci",
-            "nilc_abc123def456",
+            "abc+def/ghi==",
+            "nilc_abc123",
             "ghp_xyz987",
             "supersecret",
             "AKIAIOSFODNN7EXAMPLE",
@@ -823,6 +825,8 @@ mod tests {
         assert!(clean.contains("<PATH>"));
         assert!(clean.contains("<REDACTED_SECRET>"));
         assert!(clean.contains("<REDACTED_EMAIL>"));
+        assert!(clean.contains("https://cad.northidaholabs.com/api/corridor/bugs"));
+        assert!(clean.contains("route /api/corridor/bugs"));
     }
 
     #[test]

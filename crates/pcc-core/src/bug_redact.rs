@@ -1,20 +1,3 @@
-const UNIX_ROOT_PREFIXES: &[&[u8]] = &[
-    b"/home/",
-    b"/Users/",
-    b"/mnt/",
-    b"/media/",
-    b"/Volumes/",
-    b"/tmp/",
-    b"/var/",
-    b"/opt/",
-    b"/srv/",
-    b"/data/",
-    b"/root/",
-    b"/etc/",
-    b"/projects/",
-    b"/workspace/",
-];
-
 const DATA_EXTENSIONS: &[&str] = &[
     ".las", ".laz", ".copc", ".ply", ".e57", ".tzf", ".dxf", ".dwg", ".tif", ".tiff", ".dzt",
     ".dt1", ".rd3", ".xyz", ".csv", ".nilm", ".onnx", ".json",
@@ -22,6 +5,14 @@ const DATA_EXTENSIONS: &[&str] = &[
 
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn is_bearer_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-' | b'=')
+}
+
+fn is_path_segment_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
 }
 
 fn is_path_delim(b: u8) -> bool {
@@ -52,7 +43,6 @@ fn is_path_boundary_before(bytes: &[u8], pos: usize) -> bool {
         return true;
     }
     let prev = bytes[pos - 1];
-    // Never eat the path portion of an https:// URL or /api/... route after ':' or alnum.
     prev.is_ascii_whitespace() || matches!(prev, b'"' | b'\'' | b'`' | b'(' | b'[' | b'<' | b'=')
 }
 
@@ -69,22 +59,42 @@ fn consume_path_token(bytes: &[u8], start: usize) -> usize {
 }
 
 fn match_full_path(bytes: &[u8], pos: usize) -> Option<usize> {
+    // Never eat the path portion of an http:// or https:// URL.
+    if match_ci_prefix(bytes, pos, b"http://") || match_ci_prefix(bytes, pos, b"https://") {
+        return None;
+    }
+    // file:// URI (e.g. file:///home/alice/ClientX/site)
+    if is_path_boundary_before(bytes, pos) && match_ci_prefix(bytes, pos, b"file://") {
+        let end = consume_path_token(bytes, pos);
+        if end > pos + 7 {
+            return Some(end);
+        }
+    }
     if !is_path_boundary_before(bytes, pos) {
         return None;
     }
-    // Unix absolute roots (/home/..., /mnt/..., etc.) and tilde paths (~/...)
-    for prefix in UNIX_ROOT_PREFIXES {
-        if bytes[pos..].starts_with(prefix) && pos + prefix.len() < bytes.len() {
-            let end = consume_path_token(bytes, pos);
-            if end > pos + prefix.len() {
-                return Some(end);
-            }
-        }
-    }
+    // Tilde paths (~/...)
     if bytes[pos..].starts_with(b"~/") && pos + 2 < bytes.len() {
         let end = consume_path_token(bytes, pos);
         if end > pos + 2 {
             return Some(end);
+        }
+    }
+    // General 2+ segment absolute Unix paths (/home/..., /run/media/..., /private/var/...)
+    // preserving /api/corridor/... route paths.
+    if bytes[pos] == b'/' && pos + 3 < bytes.len() {
+        let mut seg_end = pos + 1;
+        while seg_end < bytes.len() && is_path_segment_char(bytes[seg_end]) {
+            seg_end += 1;
+        }
+        if seg_end > pos + 1 && seg_end + 1 < bytes.len() && bytes[seg_end] == b'/' {
+            let end = consume_path_token(bytes, pos);
+            if end > seg_end + 1 {
+                let candidate = &bytes[pos..end];
+                if !candidate.starts_with(b"/api/corridor/") && candidate != b"/api/corridor" {
+                    return Some(end);
+                }
+            }
         }
     }
     // Windows drive paths (D:\Jobs\Acme\scan.laz or C:/Users/Bob/scan.laz)
@@ -185,7 +195,7 @@ fn match_secret_at(bytes: &[u8], pos: usize) -> Option<(usize, &'static str)> {
             end += 1;
         }
         let tok_start = end;
-        while end < bytes.len() && is_token_char(bytes[end]) {
+        while end < bytes.len() && is_bearer_token_char(bytes[end]) {
             end += 1;
         }
         if end > tok_start {
@@ -282,7 +292,8 @@ fn redact_emails(text: &str) -> (String, bool) {
     (out, redacted)
 }
 
-/// Pure-Rust redactor for local paths, spatial/CAD/data filenames, secrets/64-hex tokens, and emails.
+/// Pure-Rust redactor for local paths (`file://`, 2+ segment Unix, `~/`, Windows/UNC),
+/// spatial/CAD/data filenames, secrets/Bearer/64-hex tokens, and free-text emails.
 /// Returns `(redacted_text, paths_redacted, secrets_redacted)`.
 pub fn redact_sensitive_text(input: &str) -> (String, bool, bool) {
     let bytes = input.as_bytes();
