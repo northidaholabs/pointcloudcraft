@@ -175,6 +175,10 @@ pub struct ModelManifest {
     pub release_date: Option<String>,
     #[serde(default)]
     pub license_id: Option<String>,
+    /// Optional SHA-256 hash of the canonical BEV feature specification (`pcc_features::FEATURE_SPEC_HASH`).
+    /// Legacy manifests omitting this field are accepted with a warning; a mismatched hash is a hard error.
+    #[serde(default)]
+    pub feature_spec_hash: Option<String>,
     #[serde(default)]
     pub ground_plaintext_sha256: Option<String>,
     #[serde(default)]
@@ -246,6 +250,7 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
     let format = opt_str("format");
     let release_date = opt_str("release_date");
     let license_id = opt_str("license_id");
+    let feature_spec_hash = opt_str("feature_spec_hash");
     let ground_plaintext_sha256 = opt_str("ground_plaintext_sha256");
     let vert_plaintext_sha256 = opt_str("vert_plaintext_sha256");
     let ground_component = opt_str("ground_component");
@@ -337,6 +342,7 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
         format,
         release_date,
         license_id,
+        feature_spec_hash,
         ground_plaintext_sha256,
         vert_plaintext_sha256,
         ground_component,
@@ -403,6 +409,36 @@ fn verify_sha256_strict(path: &Path, expected: &str, label: &str) -> Result<()> 
     Ok(())
 }
 
+/// Verify a manifest's optional `feature_spec_hash` against `pcc_features::FEATURE_SPEC_HASH`.
+///
+/// - If `manifest_hash` is `None` (legacy manifest), logs a clear warning to stderr and returns `Ok(())`.
+/// - If `manifest_hash` is `Some(h)` and does not match `pcc_features::FEATURE_SPEC_HASH` (case-insensitive,
+///   whitespace-trimmed), returns a hard `PccError::InvalidData` error.
+pub fn verify_feature_spec_hash(manifest_hash: Option<&str>, model_version: &str) -> Result<()> {
+    match manifest_hash {
+        None => {
+            eprintln!(
+                "[pcc-native] WARNING: model-manifest.json for {:?} omits `feature_spec_hash`; accepting legacy manifest without feature-spec verification (expected {}).",
+                model_version,
+                pcc_features::FEATURE_SPEC_HASH
+            );
+            Ok(())
+        }
+        Some(raw) => {
+            let got = raw.trim().to_ascii_lowercase();
+            if got != pcc_features::FEATURE_SPEC_HASH {
+                return Err(PccError::InvalidData(format!(
+                    "feature_spec_hash mismatch for {:?}: manifest specifies {:?}, expected {}",
+                    model_version,
+                    raw,
+                    pcc_features::FEATURE_SPEC_HASH
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Load `model-manifest.json` from `model_dir` and verify SHA-256 of both model files.
 /// For `.nilm` encrypted bundles, also discovers and verifies `nilabs.lic` against the
 /// active Ed25519 verifying key and anti-ARR `release_date <= updates_until` rule.
@@ -425,6 +461,7 @@ pub fn load_and_verify_manifest_with_key(
     }
     let raw = std::fs::read_to_string(&manifest_path)?;
     let manifest = parse_manifest_json(&raw)?;
+    verify_feature_spec_hash(manifest.feature_spec_hash.as_deref(), &manifest.version)?;
     validate_safe_rel_filename(&manifest.ground.file)?;
     validate_safe_rel_filename(&manifest.vertical.file)?;
 
@@ -574,5 +611,97 @@ mod tests {
             err_magic.to_string().contains("Invalid .nilm magic"),
             "{err_magic}"
         );
+    }
+
+    #[test]
+    fn feature_spec_hash_verification_accepts_legacy_and_exact_and_rejects_mismatch() {
+        // Legacy manifest omitting feature_spec_hash -> accepted (with stderr warning).
+        verify_feature_spec_hash(None, "v6.2-legacy").expect("omitted hash allowed for legacy");
+
+        // Exact match (and uppercase/whitespace normalization) -> accepted.
+        verify_feature_spec_hash(Some(pcc_features::FEATURE_SPEC_HASH), "v7-current")
+            .expect("matching hash must pass");
+        let upper = format!(
+            "  {}  ",
+            pcc_features::FEATURE_SPEC_HASH.to_ascii_uppercase()
+        );
+        verify_feature_spec_hash(Some(&upper), "v7-upper")
+            .expect("case-insensitive trimmed hash must pass");
+
+        // Mismatched hash -> hard error.
+        let err = verify_feature_spec_hash(
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            "v7-stale",
+        )
+        .expect_err("mismatched hash must fail");
+        assert!(
+            err.to_string().contains("feature_spec_hash mismatch"),
+            "{err}"
+        );
+
+        // Explicit empty string -> hard error (not treated as legacy omitted).
+        let err_empty =
+            verify_feature_spec_hash(Some(""), "v7-empty").expect_err("empty hash must fail");
+        assert!(
+            err_empty.to_string().contains("feature_spec_hash mismatch"),
+            "{err_empty}"
+        );
+    }
+
+    #[test]
+    fn load_and_verify_manifest_enforces_feature_spec_hash() {
+        let dir = std::env::temp_dir().join(format!("pcc_nilm_spec_hash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let g_bytes = b"dummy-ground-onnx";
+        let v_bytes = b"dummy-vert-onnx";
+        std::fs::write(dir.join(DEFAULT_GROUND_ONNX), g_bytes).expect("write g");
+        std::fs::write(dir.join(DEFAULT_VERT_ONNX), v_bytes).expect("write v");
+        let g_sha = sha256_bytes(g_bytes);
+        let v_sha = sha256_bytes(v_bytes);
+
+        // 1. Matching feature_spec_hash passes.
+        let good_manifest = serde_json::json!({
+            "schema": "nilabs-corridor-onnx/v1",
+            "version": "test-spec-ok",
+            "feature_spec_hash": pcc_features::FEATURE_SPEC_HASH,
+            "ground_onnx": DEFAULT_GROUND_ONNX,
+            "ground_sha256": g_sha,
+            "vert_onnx": DEFAULT_VERT_ONNX,
+            "vert_sha256": v_sha
+        });
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&good_manifest).unwrap(),
+        )
+        .expect("write good manifest");
+        let verified = load_and_verify_manifest(&dir).expect("matching feature_spec_hash passes");
+        assert_eq!(
+            verified.manifest.feature_spec_hash.as_deref(),
+            Some(pcc_features::FEATURE_SPEC_HASH)
+        );
+
+        // 2. Mismatched feature_spec_hash fails hard.
+        let bad_manifest = serde_json::json!({
+            "schema": "nilabs-corridor-onnx/v1",
+            "version": "test-spec-bad",
+            "feature_spec_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "ground_onnx": DEFAULT_GROUND_ONNX,
+            "ground_sha256": g_sha,
+            "vert_onnx": DEFAULT_VERT_ONNX,
+            "vert_sha256": v_sha
+        });
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&bad_manifest).unwrap(),
+        )
+        .expect("write bad manifest");
+        let err = load_and_verify_manifest(&dir).expect_err("mismatched feature_spec_hash fails");
+        assert!(
+            err.to_string().contains("feature_spec_hash mismatch"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

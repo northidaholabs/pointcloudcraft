@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pcc-features"
+version = "0.6.0"
+description = "Canonical Rust 10 cm BEV feature extractor for PointCloudCraft training and evaluation"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+module-name = "pcc_features"
+features = []

@@ -553,7 +553,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bev::{build_bev_scene, build_bev_scene_from_las_path, build_channels, BevPoint};
+    use crate::bev::{build_bev_scene, build_channels, BevPoint};
     use crate::native_vectorize::{
         vectorize_bev_outputs, CH_BUILDING, CH_CROSSWALK, CH_FENCE_BARRIER, CH_PAINT, CH_POLE,
         CH_ROAD, CH_SIDEWALK, CH_SIGN, CH_SIGNAL, CH_VEGETATION,
@@ -949,81 +949,145 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local v6.2 ONNX bundle and golden fixture on developer workstation"]
-    fn real_v62_onnx_rust_python_parity() {
-        let model_dir = Path::new(
-            "/home/jim/Projects/northidaholabs/infrastructure/runs/yeg3d/prod-v62-ft-v5vert-ins10/onnx",
-        );
-        let laz_path = Path::new(
-            "/home/jim/.gemini/antigravity-cli/brain/e9e18ae1-6dc6-49a3-84ad-a55cbca5dd15/scratch/onnx-golden-fixture/sample.laz",
-        );
-        let golden_path = Path::new(
-            "/home/jim/.gemini/antigravity-cli/brain/e9e18ae1-6dc6-49a3-84ad-a55cbca5dd15/scratch/onnx-golden-fixture/golden.json",
-        );
-        let golden: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(golden_path).expect("read golden"))
-                .expect("parse golden");
+    fn bev_golden_fixture_channel_parity() {
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("bev_golden_fixture.json");
+        let golden: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&fixture_path).expect("read bev_golden_fixture.json"),
+        )
+        .expect("parse bev_golden_fixture.json");
 
-        let bundle = load_and_verify_manifest(model_dir).expect("verify manifest");
-        let scene = build_bev_scene_from_las_path(laz_path, true).expect("bev scene");
         assert_eq!(
-            scene.columns.ix.len(),
-            golden["columns_count"].as_u64().expect("cols") as usize
+            golden["feature_spec_hash"].as_str(),
+            Some(crate::bev::FEATURE_SPEC_HASH),
+            "golden fixture FEATURE_SPEC_HASH must match compiled pcc-features crate"
+        );
+
+        let pts: Vec<BevPoint> = golden["points"]
+            .as_array()
+            .expect("points array")
+            .iter()
+            .map(|p| {
+                let rgb = p["rgb"].as_array().map(|a| {
+                    [
+                        a[0].as_f64().expect("r") as f32,
+                        a[1].as_f64().expect("g") as f32,
+                        a[2].as_f64().expect("b") as f32,
+                    ]
+                });
+                BevPoint {
+                    x: p["x"].as_f64().expect("x"),
+                    y: p["y"].as_f64().expect("y"),
+                    z: p["z"].as_f64().expect("z"),
+                    intensity: p["intensity"].as_f64().expect("intensity"),
+                    rgb,
+                }
+            })
+            .collect();
+
+        let scene = build_bev_scene(&pts, true).expect("bev scene");
+        let nc = scene.columns.ix.len();
+        assert_eq!(
+            nc,
+            golden["columns_count"].as_u64().expect("columns_count") as usize
         );
         assert_eq!(
             scene.columns.ground.iter().filter(|&&g| g).count(),
-            golden["ground_columns_count"].as_u64().expect("gcols") as usize
+            golden["ground_columns_count"]
+                .as_u64()
+                .expect("ground_columns_count") as usize
+        );
+        let tiles = build_tiles(&scene);
+        assert_eq!(
+            tiles.len(),
+            golden["tile_count"].as_u64().expect("tile_count") as usize
         );
 
-        let (channels, n_ch) = build_channels(&scene, true, true);
-        assert_eq!(n_ch, 23);
-        let nc = scene.columns.ix.len();
-        let mut max_ch_mean_diff = 0.0f64;
-        for c_idx in 0..23 {
+        // 1. 23-channel layout (v6.2 MLS): verify every channel mean and every column/channel value.
+        let (channels_23, n_ch_23) = build_channels(&scene, true, true);
+        assert_eq!(n_ch_23, 23);
+        let exp_means_23 = golden["channel_mean_23"]
+            .as_array()
+            .expect("channel_mean_23");
+        assert_eq!(exp_means_23.len(), 23);
+        let mut max_mean_23_diff = 0.0f64;
+        for (c_idx, exp_v) in exp_means_23.iter().enumerate() {
             let mean: f64 = (0..nc)
-                .map(|r| channels[r * 23 + c_idx] as f64)
+                .map(|r| channels_23[r * 23 + c_idx] as f64)
                 .sum::<f64>()
                 / nc as f64;
-            let expected = golden["channel_mean"][c_idx].as_f64().expect("ch_mean");
-            max_ch_mean_diff = max_ch_mean_diff.max((mean - expected).abs());
+            max_mean_23_diff = max_mean_23_diff.max((mean - exp_v.as_f64().expect("f")).abs());
         }
+        assert!(
+            max_mean_23_diff < 1e-5,
+            "23ch channel_mean drift too large: {max_mean_23_diff:.3e}"
+        );
 
-        let tiles = build_tiles(&scene);
-        let cancel = AtomicBool::new(false);
-        let probs = infer_tiles_onnx(&bundle, &channels, n_ch, nc, &tiles, &cancel, &mut |_| {})
-            .expect("infer");
-
-        let first10 = golden["first_10_columns"].as_array().expect("first10");
-        let mut max_ch_diff = 0.0f64;
-        let mut max_prob_diff = 0.0f64;
-        for (row, exp) in first10.iter().enumerate() {
-            let exp_ch = exp["channels"].as_array().expect("exp_ch");
+        let exp_cols = golden["columns_23"].as_array().expect("columns_23");
+        assert_eq!(exp_cols.len(), nc);
+        let mut max_col_diff = 0.0f64;
+        for (row, exp_row) in exp_cols.iter().enumerate() {
+            let exp_ch = exp_row.as_array().expect("exp_row");
+            assert_eq!(exp_ch.len(), 23);
             for (k, v) in exp_ch.iter().enumerate() {
-                let d = (channels[row * 23 + k] as f64 - v.as_f64().expect("f")).abs();
-                max_ch_diff = max_ch_diff.max(d);
-            }
-            let exp_p = exp["probs"].as_array().expect("exp_p");
-            for (k, v) in exp_p.iter().enumerate() {
-                let d = (probs[row * NUM_PROBS + k] as f64 - v.as_f64().expect("f")).abs();
-                max_prob_diff = max_prob_diff.max(d);
+                let d = (channels_23[row * 23 + k] as f64 - v.as_f64().expect("f")).abs();
+                max_col_diff = max_col_diff.max(d);
             }
         }
-        eprintln!(
-            "PARITY: max_ch_mean_diff={:.3e}, max_first10_ch_diff={:.3e}, max_first10_prob_diff={:.3e}",
-            max_ch_mean_diff, max_ch_diff, max_prob_diff
-        );
         assert!(
-            max_ch_mean_diff < 1e-4,
-            "channel_mean drift too large: {max_ch_mean_diff}"
+            max_col_diff < 1e-5,
+            "23ch per-column channel drift too large: {max_col_diff:.3e}"
         );
-        assert!(
-            max_ch_diff < 1e-4,
-            "first_10_columns channel drift too large: {max_ch_diff}"
-        );
-        assert!(
-            max_prob_diff < 1e-4,
-            "first_10_columns prob drift too large: {max_prob_diff}"
-        );
+
+        // 2. 24-channel continuous intensity mode (v7-any-sensor).
+        let (ch24_cont, n_ch_24) = build_channels_with_intensity_mask(&scene, true, true, true);
+        assert_eq!(n_ch_24, 24);
+        let exp_means_24_cont = golden["channel_mean_24_continuous"]
+            .as_array()
+            .expect("channel_mean_24_continuous");
+        for (c_idx, exp_v) in exp_means_24_cont.iter().enumerate() {
+            let mean: f64 = (0..nc)
+                .map(|r| ch24_cont[r * 24 + c_idx] as f64)
+                .sum::<f64>()
+                / nc as f64;
+            let d = (mean - exp_v.as_f64().expect("f")).abs();
+            assert!(
+                d < 1e-5,
+                "24ch continuous mean drift at ch {c_idx}: got={mean}, exp={}, diff={d:.3e}",
+                exp_v.as_f64().unwrap()
+            );
+        }
+
+        // 3. 24-channel binary intensity mode (Geiger/discrete intensity zeroing + mask=0).
+        let bin_pts: Vec<BevPoint> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| BevPoint {
+                intensity: if i % 2 == 0 { 1.0 } else { 0.0 },
+                ..*p
+            })
+            .collect();
+        let bin_scene = build_bev_scene(&bin_pts, true).expect("bin bev scene");
+        let (ch24_bin, n_ch_24_bin) =
+            build_channels_with_intensity_mask(&bin_scene, true, true, true);
+        assert_eq!(n_ch_24_bin, 24);
+        let exp_means_24_bin = golden["channel_mean_24_binary"]
+            .as_array()
+            .expect("channel_mean_24_binary");
+        for (c_idx, exp_v) in exp_means_24_bin.iter().enumerate() {
+            let mean: f64 = (0..nc)
+                .map(|r| ch24_bin[r * 24 + c_idx] as f64)
+                .sum::<f64>()
+                / nc as f64;
+            let d = (mean - exp_v.as_f64().expect("f")).abs();
+            assert!(
+                d < 1e-5,
+                "24ch binary mean drift at ch {c_idx}: got={mean}, exp={}, diff={d:.3e}",
+                exp_v.as_f64().unwrap()
+            );
+        }
     }
 
     #[test]
