@@ -1,8 +1,8 @@
-//! PyO3 Python extension module exposing the canonical Rust [`pcc_features`] BEV extractor
+//! PyO3 Python extension module exposing the canonical Rust [`pcc_features_core`] BEV extractor
 //! so Python training/evaluation pipelines share the exact same compiled feature implementation
 //! and [`FEATURE_SPEC_HASH`] as `pcc-core`.
 
-use ::pcc_features::{
+use pcc_features_core::{
     build_bev_scene, build_channels_with_intensity_mask, build_tiles,
     detect_continuous_intensity_scene, feature_spec_descriptor as rust_feature_spec_descriptor,
     inspect_intensity_continuity as rust_inspect_intensity_continuity, BevPoint, FEATURE_SPEC_HASH,
@@ -31,13 +31,7 @@ fn inspect_intensity_continuity(values: Vec<f64>) -> (bool, usize) {
 
 /// Build a 10 cm BEV scene, extract per-column feature channels, and partition into 256x256 tiles.
 ///
-/// Arguments:
-/// - `xs`, `ys`, `zs`, `intensities`: equal-length 1D sequences of metric world coordinates & intensities.
-/// - `rgb`: optional sequence of `(r, g, b)` tuples normalized to `[0.0, 1.0]`.
-/// - `include_rgb`: append 4 RGB channels (`r, g, b, rgb_valid`).
-/// - `include_phys`: append 4 physical channels (`curb_occ, curb_max_z, above_zmin, sign_mean_i`).
-/// - `include_intensity_mask`: append trailing `has_continuous_intensity` mask (and zero intensity
-///   channels when intensity is discrete/binary/missing).
+/// Releases the Python GIL during voxelization, ground estimation, channel building, and tiling.
 #[pyfunction]
 #[pyo3(signature = (xs, ys, zs, intensities, rgb=None, include_rgb=true, include_phys=true, include_intensity_mask=false))]
 #[allow(clippy::too_many_arguments)]
@@ -71,27 +65,38 @@ fn extract_bev_features<'py>(
         }
     }
 
-    let mut points = Vec::with_capacity(n);
-    for i in 0..n {
-        points.push(BevPoint {
-            x: xs[i],
-            y: ys[i],
-            z: zs[i],
-            intensity: intensities[i],
-            rgb: rgb.as_ref().map(|c| c[i]),
-        });
-    }
+    let computed = py
+        .allow_threads(|| {
+            let mut points = Vec::with_capacity(n);
+            for i in 0..n {
+                points.push(BevPoint {
+                    x: xs[i],
+                    y: ys[i],
+                    z: zs[i],
+                    intensity: intensities[i],
+                    rgb: rgb.as_ref().map(|c| c[i]),
+                });
+            }
+            let scene = build_bev_scene(&points, include_rgb)?;
+            let (channels, n_channels) = build_channels_with_intensity_mask(
+                &scene,
+                include_rgb,
+                include_phys,
+                include_intensity_mask,
+            );
+            let has_continuous_intensity = detect_continuous_intensity_scene(&scene);
+            let tiles = build_tiles(&scene);
+            Ok::<_, pcc_features_core::FeaturesError>((
+                scene,
+                channels,
+                n_channels,
+                has_continuous_intensity,
+                tiles,
+            ))
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-    let scene =
-        build_bev_scene(&points, include_rgb).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let (channels, n_channels) = build_channels_with_intensity_mask(
-        &scene,
-        include_rgb,
-        include_phys,
-        include_intensity_mask,
-    );
-    let has_continuous_intensity = detect_continuous_intensity_scene(&scene);
-    let tiles = build_tiles(&scene);
+    let (scene, channels, n_channels, has_continuous_intensity, tiles) = computed;
 
     let out = PyDict::new(py);
     out.set_item("feature_spec_hash", FEATURE_SPEC_HASH)?;

@@ -6,13 +6,18 @@
 use crate::{PccError, PointCloud, Result};
 
 pub use pcc_features::{
-    build_bev_scene, build_channels, build_channels_with_intensity_mask, build_tiles, cell_index,
+    build_channels, build_channels_with_intensity_mask, build_tiles, cell_index,
     compute_feature_spec_hash, feature_spec_descriptor, meters_per_linear_unit, scale_intensity,
     BevColumns, BevPoint, BevScene, BevTile, TileEntry, BANDS, BASE_CHANNELS, BITS, BLOCK,
     BLOCK_DROP_REACH, CELL, FEATURE_SPEC_HASH, GROUND_BELOW_REACH, GROUND_REACH,
     INTENSITY_MASK_CHANNELS, LOW_SHARE, MARGIN, MIN_BLOCK_COLS, OWN_REACH, PHYS_CHANNELS,
     RGB_CHANNELS, STRIDE, TILE, VOXEL_LOW_REACH,
 };
+
+/// Build a 10 cm `BevScene` matching `corridor/scene.py`.
+pub fn build_bev_scene(points: &[BevPoint], include_rgb: bool) -> Result<BevScene> {
+    Ok(pcc_features::build_bev_scene(points, include_rgb)?)
+}
 
 /// Build a `BevScene` directly from a `.las`/`.laz` file using exact raw f64 coordinates,
 /// raw scanner intensity, and raw RGB (matching `corridor/points.py` + `corridor/scene.py`).
@@ -105,7 +110,7 @@ fn build_bev_scene_from_las_path_inner(
             },
         })
         .collect();
-    Ok(build_bev_scene(&pts, any_rgb)?)
+    build_bev_scene(&pts, any_rgb)
 }
 
 /// Build a `BevScene` directly from a loaded `PointCloud`, scaling non-metric CRS units
@@ -136,7 +141,7 @@ pub fn build_bev_scene_from_cloud(cloud: &PointCloud) -> Result<BevScene> {
             },
         })
         .collect();
-    Ok(build_bev_scene(&pts, has_rgb)?)
+    build_bev_scene(&pts, has_rgb)
 }
 
 #[cfg(test)]

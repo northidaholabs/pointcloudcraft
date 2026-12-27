@@ -3,7 +3,11 @@
 
 use crate::scene::{detect_continuous_intensity_scene, BevScene};
 use crate::spec::{
-    BANDS, BASE_CHANNELS, CELL, INTENSITY_MASK_CHANNELS, PHYS_CHANNELS, RGB_CHANNELS,
+    ABOVE_INTENSITY_FALLBACK, ABOVE_INTENSITY_PCT, ABOVE_ZMIN_DIV, BANDS, BASE_CHANNELS, CELL,
+    CURB_OCC_MAX, CURB_Z_MAX, CURB_Z_MIN, DZ_LEVEL_MAX, DZ_LEVEL_MIN, GROUND_INTENSITY_FALLBACK,
+    GROUND_INTENSITY_MAX, GROUND_INTENSITY_MULT, GROUND_INTENSITY_PCT, INTENSITY_MASK_CHANNELS,
+    INTENSITY_SCALE_MIN_SAMPLE, LOG_COUNT_DIV, MAX_ABOVE_CLAMP, PHYS_CHANNELS, RGB_CHANNELS,
+    ROUGHNESS_MAX, ROUGHNESS_MULT, SIGN_Z_MAX, SIGN_Z_MIN,
 };
 
 /// Robust per-cloud intensity scale (percentile of positive masked returns), matching `corridor/bev.py`.
@@ -13,7 +17,7 @@ pub fn scale_intensity(values: &[f64], mask: &[bool], pct: f64, fallback: f64) -
         .zip(mask.iter())
         .filter_map(|(&v, &m)| (m && v > 0.0 && v.is_finite()).then_some(v))
         .collect();
-    if sample.len() < 32 {
+    if sample.len() < INTENSITY_SCALE_MIN_SAMPLE {
         return fallback;
     }
     sample.sort_unstable_by(|a, b| a.total_cmp(b));
@@ -68,9 +72,19 @@ pub fn build_channels_with_intensity_mask(
         return (out, n_ch);
     }
 
-    let g_scale = scale_intensity(&cols.intensity, &cols.ground, 50.0, 15.0) * 3.3;
+    let g_scale = scale_intensity(
+        &cols.intensity,
+        &cols.ground,
+        GROUND_INTENSITY_PCT,
+        GROUND_INTENSITY_FALLBACK,
+    ) * GROUND_INTENSITY_MULT;
     let above_mask: Vec<bool> = scene.above.iter().map(|&a| a >= BANDS[0].0).collect();
-    let s_scale = scale_intensity(&scene.voxel_top, &above_mask, 99.5, 255.0);
+    let s_scale = scale_intensity(
+        &scene.voxel_top,
+        &above_mask,
+        ABOVE_INTENSITY_PCT,
+        ABOVE_INTENSITY_FALLBACK,
+    );
     let has_continuous_intensity = if include_intensity_mask {
         detect_continuous_intensity_scene(scene)
     } else {
@@ -82,13 +96,13 @@ pub fn build_channels_with_intensity_mask(
         let is_g = cols.ground[c];
         out[base] = if is_g { 1.0 } else { 0.0 };
         out[base + 1] = if is_g {
-            (cols.intensity[c] / g_scale).clamp(0.0, 2.0) as f32
+            (cols.intensity[c] / g_scale).clamp(0.0, GROUND_INTENSITY_MAX) as f32
         } else {
             0.0
         };
-        out[base + 2] = (cols.xyz[c][2] - cols.level[c]).clamp(-0.5, 1.5) as f32;
-        out[base + 3] = (cols.rough[c] * 20.0).clamp(0.0, 2.0) as f32;
-        out[base + 4] = ((cols.n[c] + 1.0).ln() / 4.0) as f32;
+        out[base + 2] = (cols.xyz[c][2] - cols.level[c]).clamp(DZ_LEVEL_MIN, DZ_LEVEL_MAX) as f32;
+        out[base + 3] = (cols.rough[c] * ROUGHNESS_MULT).clamp(0.0, ROUGHNESS_MAX) as f32;
+        out[base + 4] = ((cols.n[c] + 1.0).ln() / LOG_COUNT_DIV) as f32;
         out[base + 5] = if is_g { 0.0 } else { 1.0 };
 
         let mut band_cnt = [0u32; 4];
@@ -116,16 +130,16 @@ pub fn build_channels_with_intensity_mask(
                 }
             }
             if include_phys {
-                if (0.05..0.50).contains(&a) {
+                if (CURB_Z_MIN..CURB_Z_MAX).contains(&a) {
                     curb_cnt += 1;
                 }
-                if a < 0.50 {
+                if a < CURB_Z_MAX {
                     curb_max_z = curb_max_z.max(a.max(0.0));
                 }
-                if a >= 0.50 && a < above_zmin {
+                if a >= CURB_Z_MAX && a < above_zmin {
                     above_zmin = a;
                 }
-                if (1.5..4.5).contains(&a) {
+                if (SIGN_Z_MIN..SIGN_Z_MAX).contains(&a) {
                     sign_cnt += 1;
                     sign_sum += top;
                 }
@@ -136,7 +150,8 @@ pub fn build_channels_with_intensity_mask(
             out[base + 6 + 2 * bi] = (band_cnt[bi] as f64 / ((hi - lo) / CELL)) as f32;
             out[base + 6 + 2 * bi + 1] = (band_max_top[bi] / s_scale).clamp(0.0, 1.0) as f32;
         }
-        out[base + BASE_CHANNELS - 1] = (max_above.clamp(0.0, 10.0) / 10.0) as f32;
+        out[base + BASE_CHANNELS - 1] =
+            (max_above.clamp(0.0, MAX_ABOVE_CLAMP) / MAX_ABOVE_CLAMP) as f32;
 
         let mut offset = BASE_CHANNELS;
         if include_rgb {
@@ -155,10 +170,11 @@ pub fn build_channels_with_intensity_mask(
         }
         let phys_offset = offset;
         if include_phys {
-            out[base + offset] = (curb_cnt as f64 / ((0.50 - 0.05) / CELL)).clamp(0.0, 2.0) as f32;
-            out[base + offset + 1] = (curb_max_z / 0.50).clamp(0.0, 1.0) as f32;
+            out[base + offset] = (curb_cnt as f64 / ((CURB_Z_MAX - CURB_Z_MIN) / CELL))
+                .clamp(0.0, CURB_OCC_MAX) as f32;
+            out[base + offset + 1] = (curb_max_z / CURB_Z_MAX).clamp(0.0, 1.0) as f32;
             out[base + offset + 2] = if above_zmin.is_finite() {
-                (above_zmin / 5.0).clamp(0.0, 1.0) as f32
+                (above_zmin / ABOVE_ZMIN_DIV).clamp(0.0, 1.0) as f32
             } else {
                 0.0
             };

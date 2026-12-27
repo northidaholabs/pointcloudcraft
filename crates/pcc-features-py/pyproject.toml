@@ -11,4 +11,4 @@ license = { text = "Apache-2.0" }
 
 [tool.maturin]
 module-name = "pcc_features"
-features = []
+features = ["extension-module"]

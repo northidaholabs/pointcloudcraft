@@ -176,8 +176,8 @@ pub struct ModelManifest {
     #[serde(default)]
     pub license_id: Option<String>,
     /// Optional SHA-256 hash of the canonical BEV feature specification (`pcc_features::FEATURE_SPEC_HASH`).
-    /// Legacy manifests omitting this field are accepted with a warning; a mismatched hash is a hard error.
-    #[serde(default)]
+    /// Legacy manifests omitting this field are accepted with a warning; a mismatched or non-string value is a hard error.
+    #[serde(default, deserialize_with = "deserialize_present_string")]
     pub feature_spec_hash: Option<String>,
     #[serde(default)]
     pub ground_plaintext_sha256: Option<String>,
@@ -207,6 +207,17 @@ fn default_manifest_version() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+/// Rejects explicit `null` or non-string JSON values when `feature_spec_hash` is present,
+/// while `#[serde(default)]` still yields `None` when the key is omitted in legacy manifests.
+fn deserialize_present_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 impl ModelManifest {
@@ -250,7 +261,15 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
     let format = opt_str("format");
     let release_date = opt_str("release_date");
     let license_id = opt_str("license_id");
-    let feature_spec_hash = opt_str("feature_spec_hash");
+    let feature_spec_hash = match val.get("feature_spec_hash") {
+        None => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(other) => {
+            return Err(PccError::InvalidData(format!(
+                "model-manifest.json field `feature_spec_hash` must be a string, got {other}"
+            )));
+        }
+    };
     let ground_plaintext_sha256 = opt_str("ground_plaintext_sha256");
     let vert_plaintext_sha256 = opt_str("vert_plaintext_sha256");
     let ground_component = opt_str("ground_component");
@@ -649,10 +668,51 @@ mod tests {
     }
 
     #[test]
+    fn parse_manifest_rejects_null_and_non_string_feature_spec_hash() {
+        let null_raw = r#"{
+            "schema": "nilabs-corridor-onnx/v1",
+            "version": "v7-null-hash",
+            "feature_spec_hash": null,
+            "ground_onnx": "corridor-ground.onnx",
+            "ground_sha256": "5f782a3cd944f8eb731be622e55e2b6fad9d39fb3372029bbd6b8e52ed4e4af5",
+            "vert_onnx": "corridor-vert.onnx",
+            "vert_sha256": "c0d263d88a2e6007f48c50978cf8a9498655beaf3d38ec89d0b6180e7ac36a62"
+        }"#;
+        let err_null = parse_manifest_json(null_raw).expect_err("null feature_spec_hash must fail");
+        assert!(
+            err_null.to_string().contains("feature_spec_hash"),
+            "{err_null}"
+        );
+
+        let num_raw = r#"{
+            "schema": "nilabs-corridor-onnx/v1",
+            "version": "v7-num-hash",
+            "feature_spec_hash": 12345,
+            "ground_onnx": "corridor-ground.onnx",
+            "ground_sha256": "5f782a3cd944f8eb731be622e55e2b6fad9d39fb3372029bbd6b8e52ed4e4af5",
+            "vert_onnx": "corridor-vert.onnx",
+            "vert_sha256": "c0d263d88a2e6007f48c50978cf8a9498655beaf3d38ec89d0b6180e7ac36a62"
+        }"#;
+        let err_num =
+            parse_manifest_json(num_raw).expect_err("numeric feature_spec_hash must fail");
+        assert!(
+            err_num.to_string().contains("feature_spec_hash"),
+            "{err_num}"
+        );
+    }
+
+    #[test]
     fn load_and_verify_manifest_enforces_feature_spec_hash() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("pcc_nilm_spec_hash_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let _guard = CleanupDir(dir.clone());
         let g_bytes = b"dummy-ground-onnx";
         let v_bytes = b"dummy-vert-onnx";
         std::fs::write(dir.join(DEFAULT_GROUND_ONNX), g_bytes).expect("write g");
@@ -701,7 +761,5 @@ mod tests {
             err.to_string().contains("feature_spec_hash mismatch"),
             "{err}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

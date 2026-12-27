@@ -553,13 +553,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bev::{build_bev_scene, build_channels, BevPoint};
+    use crate::bev::{
+        build_bev_scene, build_bev_scene_from_las_path, build_channels, BevPoint, BANDS,
+    };
     use crate::native_vectorize::{
         vectorize_bev_outputs, CH_BUILDING, CH_CROSSWALK, CH_FENCE_BARRIER, CH_PAINT, CH_POLE,
         CH_ROAD, CH_SIDEWALK, CH_SIGN, CH_SIGNAL, CH_VEGETATION,
     };
     use crate::nilm::parse_manifest_json;
     use crate::qa::sha256_file;
+    use crate::sensor_profile::detect_continuous_intensity_scene;
     use crate::{AsprsGrid, DxfDocument, Receipt};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1005,6 +1008,18 @@ mod tests {
             golden["tile_count"].as_u64().expect("tile_count") as usize
         );
 
+        let above_count = scene.above.iter().filter(|&&a| a >= BANDS[0].0).count();
+        assert!(
+            above_count >= 32,
+            "fixture must have >= 32 above-ground voxels to exercise 99.5th percentile s_scale (got {above_count})"
+        );
+        assert_eq!(
+            above_count,
+            golden["above_ground_voxels_count"]
+                .as_u64()
+                .expect("above_ground_voxels_count") as usize
+        );
+
         // 1. 23-channel layout (v6.2 MLS): verify every channel mean and every column/channel value.
         let (channels_23, n_ch_23) = build_channels(&scene, true, true);
         assert_eq!(n_ch_23, 23);
@@ -1042,11 +1057,16 @@ mod tests {
         );
 
         // 2. 24-channel continuous intensity mode (v7-any-sensor).
+        assert!(detect_continuous_intensity_scene(&scene));
         let (ch24_cont, n_ch_24) = build_channels_with_intensity_mask(&scene, true, true, true);
         assert_eq!(n_ch_24, 24);
+        for r in 0..nc {
+            assert_eq!(ch24_cont[r * 24 + 23], 1.0, "continuous mask col {r}");
+        }
         let exp_means_24_cont = golden["channel_mean_24_continuous"]
             .as_array()
             .expect("channel_mean_24_continuous");
+        assert_eq!(exp_means_24_cont.len(), 24);
         for (c_idx, exp_v) in exp_means_24_cont.iter().enumerate() {
             let mean: f64 = (0..nc)
                 .map(|r| ch24_cont[r * 24 + c_idx] as f64)
@@ -1070,12 +1090,17 @@ mod tests {
             })
             .collect();
         let bin_scene = build_bev_scene(&bin_pts, true).expect("bin bev scene");
+        assert!(!detect_continuous_intensity_scene(&bin_scene));
         let (ch24_bin, n_ch_24_bin) =
             build_channels_with_intensity_mask(&bin_scene, true, true, true);
         assert_eq!(n_ch_24_bin, 24);
+        for r in 0..nc {
+            assert_eq!(ch24_bin[r * 24 + 23], 0.0, "binary mask col {r}");
+        }
         let exp_means_24_bin = golden["channel_mean_24_binary"]
             .as_array()
             .expect("channel_mean_24_binary");
+        assert_eq!(exp_means_24_bin.len(), 24);
         for (c_idx, exp_v) in exp_means_24_bin.iter().enumerate() {
             let mean: f64 = (0..nc)
                 .map(|r| ch24_bin[r * 24 + c_idx] as f64)
@@ -1088,6 +1113,78 @@ mod tests {
                 exp_v.as_f64().unwrap()
             );
         }
+    }
+
+    /// Optional end-to-end ONNX probability parity check against an external real LAZ + golden JSON.
+    /// Supply `PCC_PARITY_MODEL_DIR`, `PCC_PARITY_LAZ`, and `PCC_PARITY_GOLDEN` env vars to run.
+    #[test]
+    #[ignore = "requires PCC_PARITY_MODEL_DIR, PCC_PARITY_LAZ, and PCC_PARITY_GOLDEN env vars"]
+    fn real_v62_onnx_rust_python_parity() {
+        let model_dir =
+            PathBuf::from(std::env::var("PCC_PARITY_MODEL_DIR").expect("PCC_PARITY_MODEL_DIR"));
+        let laz_path = PathBuf::from(std::env::var("PCC_PARITY_LAZ").expect("PCC_PARITY_LAZ"));
+        let golden_path =
+            PathBuf::from(std::env::var("PCC_PARITY_GOLDEN").expect("PCC_PARITY_GOLDEN"));
+        let golden: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&golden_path).expect("read golden"))
+                .expect("parse golden");
+
+        let bundle = load_and_verify_manifest(&model_dir).expect("verify manifest");
+        let scene = build_bev_scene_from_las_path(&laz_path, true).expect("bev scene");
+        assert_eq!(
+            scene.columns.ix.len(),
+            golden["columns_count"].as_u64().expect("cols") as usize
+        );
+        assert_eq!(
+            scene.columns.ground.iter().filter(|&&g| g).count(),
+            golden["ground_columns_count"].as_u64().expect("gcols") as usize
+        );
+
+        let (channels, n_ch) = build_channels(&scene, true, true);
+        assert_eq!(n_ch, 23);
+        let nc = scene.columns.ix.len();
+        let mut max_ch_mean_diff = 0.0f64;
+        for c_idx in 0..23 {
+            let mean: f64 = (0..nc)
+                .map(|r| channels[r * 23 + c_idx] as f64)
+                .sum::<f64>()
+                / nc as f64;
+            let expected = golden["channel_mean"][c_idx].as_f64().expect("ch_mean");
+            max_ch_mean_diff = max_ch_mean_diff.max((mean - expected).abs());
+        }
+
+        let tiles = build_tiles(&scene);
+        let cancel = AtomicBool::new(false);
+        let probs = infer_tiles_onnx(&bundle, &channels, n_ch, nc, &tiles, &cancel, &mut |_| {})
+            .expect("infer");
+
+        let first10 = golden["first_10_columns"].as_array().expect("first10");
+        let mut max_ch_diff = 0.0f64;
+        let mut max_prob_diff = 0.0f64;
+        for (row, exp) in first10.iter().enumerate() {
+            let exp_ch = exp["channels"].as_array().expect("exp_ch");
+            for (k, v) in exp_ch.iter().enumerate() {
+                let d = (channels[row * 23 + k] as f64 - v.as_f64().expect("f")).abs();
+                max_ch_diff = max_ch_diff.max(d);
+            }
+            let exp_p = exp["probs"].as_array().expect("exp_p");
+            for (k, v) in exp_p.iter().enumerate() {
+                let d = (probs[row * NUM_PROBS + k] as f64 - v.as_f64().expect("f")).abs();
+                max_prob_diff = max_prob_diff.max(d);
+            }
+        }
+        assert!(
+            max_ch_mean_diff < 1e-4,
+            "channel_mean drift too large: {max_ch_mean_diff}"
+        );
+        assert!(
+            max_ch_diff < 1e-4,
+            "first_10_columns channel drift too large: {max_ch_diff}"
+        );
+        assert!(
+            max_prob_diff < 1e-4,
+            "first_10_columns prob drift too large: {max_prob_diff}"
+        );
     }
 
     #[test]

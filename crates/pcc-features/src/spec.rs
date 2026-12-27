@@ -21,15 +21,39 @@ pub const BASE_CHANNELS: usize = 6 + 2 * BANDS.len() + 1; // 15
 pub const RGB_CHANNELS: usize = 4;
 pub const PHYS_CHANNELS: usize = 4;
 pub const INTENSITY_MASK_CHANNELS: usize = 1;
-pub const MAX_INTENSITY_SAMPLE: usize = 65_536;
 
-/// Deterministic lowercase hex SHA-256 of [`feature_spec_descriptor`].
+pub const MAX_INTENSITY_SAMPLE: usize = 65_536;
+pub const INTENSITY_SCALE_MIN_SAMPLE: usize = 32;
+pub const GROUND_INTENSITY_PCT: f64 = 50.0;
+pub const GROUND_INTENSITY_MULT: f64 = 3.3;
+pub const GROUND_INTENSITY_FALLBACK: f64 = 15.0;
+pub const ABOVE_INTENSITY_PCT: f64 = 99.5;
+pub const ABOVE_INTENSITY_FALLBACK: f64 = 255.0;
+pub const CONTINUITY_MIN_POS: usize = 5;
+pub const CONTINUITY_MIN_UNIQUE: usize = 5;
+
+pub const GROUND_INTENSITY_MAX: f64 = 2.0;
+pub const DZ_LEVEL_MIN: f64 = -0.5;
+pub const DZ_LEVEL_MAX: f64 = 1.5;
+pub const ROUGHNESS_MULT: f64 = 20.0;
+pub const ROUGHNESS_MAX: f64 = 2.0;
+pub const LOG_COUNT_DIV: f64 = 4.0;
+pub const MAX_ABOVE_CLAMP: f64 = 10.0;
+pub const CURB_Z_MIN: f64 = 0.05;
+pub const CURB_Z_MAX: f64 = 0.50;
+pub const CURB_OCC_MAX: f64 = 2.0;
+pub const ABOVE_ZMIN_DIV: f64 = 5.0;
+pub const SIGN_Z_MIN: f64 = 1.5;
+pub const SIGN_Z_MAX: f64 = 4.5;
+
+/// Deterministic version stamp (lowercase hex SHA-256 of [`feature_spec_descriptor`]).
 ///
-/// Verified by unit test against [`compute_feature_spec_hash`] so any change to BEV
-/// constants, height bands, scaling parameters, or channel ordering breaks the test
-/// until this hash (and corresponding exported ONNX manifests) are updated together.
+/// Verified by unit test against [`compute_feature_spec_hash`]. Any edit to the BEV
+/// constants above or to [`feature_spec_descriptor`] text changes this hash and will
+/// fail manifests stamped with the old hash; when intentionally bumping the feature spec,
+/// update this constant and re-stamp exported ONNX manifests / Python exporters together.
 pub const FEATURE_SPEC_HASH: &str =
-    "36192460a7cb0789ce3c4786d426725a21959f588c325920db52537d8150af91";
+    "165f405f27d2f0b74616b67819af50f42daa746761f54381729042357eab0289";
 
 /// Build the canonical text descriptor of all BEV geometry, scaling, and channel layout constants.
 pub fn feature_spec_descriptor() -> String {
@@ -50,14 +74,18 @@ pub fn feature_spec_descriptor() -> String {
     }
     s.push('\n');
     s.push_str(&format!(
-        "intensity_scale:min_sample=32,ground_pct=50.0,ground_mult=3.3,ground_fallback=15.0,above_pct=99.5,above_fallback=255.0,max_continuity_sample={MAX_INTENSITY_SAMPLE},continuity_min_pos=5,continuity_min_unique=5\n"
+        "intensity_scale:min_sample={INTENSITY_SCALE_MIN_SAMPLE},ground_pct={GROUND_INTENSITY_PCT:.1},ground_mult={GROUND_INTENSITY_MULT:.1},ground_fallback={GROUND_INTENSITY_FALLBACK:.1},above_pct={ABOVE_INTENSITY_PCT:.1},above_fallback={ABOVE_INTENSITY_FALLBACK:.1},max_continuity_sample={MAX_INTENSITY_SAMPLE},continuity_min_pos={CONTINUITY_MIN_POS},continuity_min_unique={CONTINUITY_MIN_UNIQUE}\n"
     ));
     s.push_str(&format!(
         "channel_counts:base={BASE_CHANNELS},rgb={RGB_CHANNELS},phys={PHYS_CHANNELS},intensity_mask={INTENSITY_MASK_CHANNELS}\n"
     ));
-    s.push_str("base:0=ground_flag,1=ground_intensity_norm[0..2],2=dz_level[-0.5..1.5],3=roughness_x20[0..2],4=log1p_n_div4,5=non_ground_flag,6=b0_occ,7=b0_top_i[0..1],8=b1_occ,9=b1_top_i[0..1],10=b2_occ,11=b2_top_i[0..1],12=b3_occ,13=b3_top_i[0..1],14=max_above_div10[0..1]\n");
+    s.push_str(&format!(
+        "base:0=ground_flag,1=ground_intensity_norm[0..{GROUND_INTENSITY_MAX:.1}],2=dz_level[{DZ_LEVEL_MIN:.1}..{DZ_LEVEL_MAX:.1}],3=roughness_x{ROUGHNESS_MULT:.0}[0..{ROUGHNESS_MAX:.1}],4=log1p_n_div{LOG_COUNT_DIV:.0},5=non_ground_flag,6=b0_occ,7=b0_top_i[0..1],8=b1_occ,9=b1_top_i[0..1],10=b2_occ,11=b2_top_i[0..1],12=b3_occ,13=b3_top_i[0..1],14=max_above_div{MAX_ABOVE_CLAMP:.0}[0..1]\n"
+    ));
     s.push_str("rgb:0=r[0..1],1=g[0..1],2=b[0..1],3=rgb_valid\n");
-    s.push_str("phys:0=curb_occ_0.05_0.50[0..2],1=curb_max_z_div0.50[0..1],2=above_zmin_div5.0[0..1],3=sign_mean_i_1.5_4.5[0..1]\n");
+    s.push_str(&format!(
+        "phys:0=curb_occ_{CURB_Z_MIN:.2}_{CURB_Z_MAX:.2}[0..{CURB_OCC_MAX:.1}],1=curb_max_z_div{CURB_Z_MAX:.2}[0..1],2=above_zmin_div{ABOVE_ZMIN_DIV:.1}[0..1],3=sign_mean_i_{SIGN_Z_MIN:.1}_{SIGN_Z_MAX:.1}[0..1]\n"
+    ));
     s.push_str("intensity_mask:0=has_continuous_intensity_zeroes(1,7,9,11,13,phys3)\n");
     s
 }

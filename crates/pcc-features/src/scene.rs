@@ -1,8 +1,9 @@
 //! 10 cm 3D BEV voxelization, column ground-level estimation, and intensity continuity detection.
 
 use crate::spec::{
-    BITS, BLOCK, BLOCK_DROP_REACH, CELL, GROUND_BELOW_REACH, GROUND_REACH, LOW_SHARE,
-    MAX_INTENSITY_SAMPLE, MIN_BLOCK_COLS, OWN_REACH, VOXEL_LOW_REACH,
+    BITS, BLOCK, BLOCK_DROP_REACH, CELL, CONTINUITY_MIN_POS, CONTINUITY_MIN_UNIQUE,
+    GROUND_BELOW_REACH, GROUND_REACH, LOW_SHARE, MAX_INTENSITY_SAMPLE, MIN_BLOCK_COLS, OWN_REACH,
+    VOXEL_LOW_REACH,
 };
 use crate::{FeaturesError, Result};
 use std::collections::HashMap;
@@ -120,7 +121,7 @@ pub fn inspect_intensity_continuity(values: &[f64]) -> (bool, usize) {
         .copied()
         .filter(|&v| v.is_finite() && v > 0.0)
         .collect();
-    if pos.len() < 5 {
+    if pos.len() < CONTINUITY_MIN_POS {
         pos.sort_unstable_by(|a, b| a.total_cmp(b));
         return (false, count_unique_sorted(&pos));
     }
@@ -135,7 +136,7 @@ pub fn inspect_intensity_continuity(values: &[f64]) -> (bool, usize) {
     if p95 <= p5 {
         return (false, uniq);
     }
-    (uniq > 4, uniq)
+    (uniq >= CONTINUITY_MIN_UNIQUE, uniq)
 }
 
 /// Return `true` when `scene.voxel_top` has continuous multi-level intensity, matching
@@ -692,10 +693,15 @@ mod tests {
     #[test]
     fn meters_per_linear_unit_maps_survey_int_metric_and_unknown() {
         let us_ft = 1200.0 / 3937.0;
-        assert!((meters_per_linear_unit("us-ft") - us_ft).abs() < 1e-12);
-        assert!((meters_per_linear_unit("US_FT") - us_ft).abs() < 1e-12);
-        assert!((meters_per_linear_unit("ft") - 0.3048).abs() < 1e-12);
-        assert!((meters_per_linear_unit("m") - 1.0).abs() < 1e-12);
-        assert!((meters_per_linear_unit("unknown") - 1.0).abs() < 1e-12);
+        assert!((meters_per_linear_unit("us-ft") - us_ft).abs() < 1e-15);
+        assert!((meters_per_linear_unit("US_FT") - us_ft).abs() < 1e-15);
+        assert!((meters_per_linear_unit("us-survey-foot") - us_ft).abs() < 1e-15);
+        assert!((meters_per_linear_unit("ft") - 0.3048).abs() < 1e-15);
+        assert!((meters_per_linear_unit("int-ft") - 0.3048).abs() < 1e-15);
+        assert!((meters_per_linear_unit("foot") - 0.3048).abs() < 1e-15);
+        assert!((meters_per_linear_unit("feet") - 0.3048).abs() < 1e-15);
+        assert_eq!(meters_per_linear_unit("m"), 1.0);
+        assert_eq!(meters_per_linear_unit("unknown"), 1.0);
+        assert_eq!(meters_per_linear_unit(""), 1.0);
     }
 }

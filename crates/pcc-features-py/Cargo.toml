@@ -9,8 +9,12 @@ description = "Optional PyO3 Python bindings for the canonical PointCloudCraft p
 
 [lib]
 name = "pcc_features"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-pcc-features = { path = "../pcc-features" }
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pcc_features_core = { package = "pcc-features", path = "../pcc-features" }
+pyo3 = { version = "0.24.2", features = ["abi3-py39"] }
