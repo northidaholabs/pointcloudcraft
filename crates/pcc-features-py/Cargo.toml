@@ -1,0 +1,20 @@
+[package]
+name = "pcc-features-py"
+version = "0.6.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["North Idaho Labs <contact@northidaholabs.com>"]
+repository = "https://github.com/northidaholabs/pointcloudcraft"
+description = "Optional PyO3 Python bindings for the canonical PointCloudCraft pcc-features BEV extractor"
+
+[lib]
+name = "pcc_features"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pcc_features_core = { package = "pcc-features", path = "../pcc-features" }
+pyo3 = { version = "0.24.2", features = ["abi3-py39"] }

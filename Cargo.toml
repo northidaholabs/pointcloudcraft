@@ -1,10 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/pcc-features",
     "crates/pcc-core",
     "crates/pcc-render",
     "crates/pcc-ui",
     "crates/pcc-cli",
+]
+exclude = [
+    "crates/pcc-features-py",
 ]
 
 [workspace.package]

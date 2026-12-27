@@ -1,0 +1,13 @@
+[package]
+name = "pcc-features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Canonical 10 cm BEV feature extractor, ground estimator, tile partitioner, and FEATURE_SPEC_HASH for PointCloudCraft"
+
+[dependencies]
+hex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

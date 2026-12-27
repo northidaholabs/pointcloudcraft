@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 pub const MANIFEST_FILENAME: &str = "model-manifest.json";
 pub const MLS_MIN_DENSITY_PTS_PER_M2: f64 = 50.0;
 pub const MLS_MIN_OCC_10CM_PCT: f64 = 30.0;
-const MAX_INTENSITY_SAMPLE: usize = 65_536;
+
+pub use pcc_features::{detect_continuous_intensity_scene, inspect_intensity_continuity};
 
 /// Requested sensor profile (`auto`, `mls`, or `airborne`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -105,66 +106,6 @@ pub struct SensorProfileDecision {
     pub overridden: bool,
     pub reason: String,
     pub metrics: SensorProfileMetrics,
-}
-
-fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let pos = (pct / 100.0) * (sorted.len() - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let frac = pos - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
-fn count_unique_sorted(sorted: &[f64]) -> usize {
-    let mut uniq = 0usize;
-    let mut prev: Option<u64> = None;
-    for &v in sorted {
-        let bits = v.to_bits();
-        if prev != Some(bits) {
-            uniq += 1;
-            prev = Some(bits);
-        }
-    }
-    uniq
-}
-
-/// Check whether intensity values are continuous multi-level (MLS) vs missing/binary/discrete.
-///
-/// Matches `corridor/profiles.py::inspect_intensity_continuity` and
-/// `corridor/bev.py::detect_continuous_intensity`:
-/// at least 5 positive finite values, `p95 > p5`, and more than 4 unique positive values
-/// (evaluated on a deterministic stride-subsampled slice of at most 65,536 values).
-pub fn inspect_intensity_continuity(values: &[f64]) -> (bool, usize) {
-    let mut pos: Vec<f64> = values
-        .iter()
-        .copied()
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .collect();
-    if pos.len() < 5 {
-        pos.sort_unstable_by(|a, b| a.total_cmp(b));
-        return (false, count_unique_sorted(&pos));
-    }
-    if pos.len() > MAX_INTENSITY_SAMPLE {
-        let step = pos.len() / MAX_INTENSITY_SAMPLE;
-        pos = pos.into_iter().step_by(step).collect();
-    }
-    pos.sort_unstable_by(|a, b| a.total_cmp(b));
-    let uniq = count_unique_sorted(&pos);
-    let p5 = percentile_sorted(&pos, 5.0);
-    let p95 = percentile_sorted(&pos, 95.0);
-    if p95 <= p5 {
-        return (false, uniq);
-    }
-    (uniq > 4, uniq)
-}
-
-/// Return `true` when `scene.voxel_top` has continuous multi-level intensity, matching
-/// `corridor/bev.py::detect_continuous_intensity`.
-pub fn detect_continuous_intensity_scene(scene: &BevScene) -> bool {
-    inspect_intensity_continuity(&scene.voxel_top).0
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -30,7 +30,7 @@ pub use bev::{
     build_bev_scene, build_bev_scene_from_cloud, build_bev_scene_from_las_path,
     build_bev_scene_from_las_path_scaled, build_channels, build_channels_with_intensity_mask,
     build_tiles, meters_per_linear_unit, scale_intensity, BevColumns, BevPoint, BevScene, BevTile,
-    TileEntry,
+    TileEntry, FEATURE_SPEC_HASH,
 };
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
 pub use control::{
@@ -95,7 +95,8 @@ pub use nilabs::{
 };
 pub use nilm::{
     build_nilm_aad, decrypt_nilm_bytes, decrypt_nilm_file, encrypt_nilm_bytes, sha256_bytes,
-    verify_sha256_bytes, NILM_FORMAT_V1, NILM_HEADER_LEN, NILM_MAGIC, NILM_NONCE_LEN, NILM_TAG_LEN,
+    verify_feature_spec_hash, verify_sha256_bytes, NILM_FORMAT_V1, NILM_HEADER_LEN, NILM_MAGIC,
+    NILM_NONCE_LEN, NILM_TAG_LEN,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 pub use sensor_profile::{
@@ -140,6 +141,14 @@ pub enum PccError {
     EngineUnavailable(String),
     #[error("Operation cancelled: {0}")]
     Cancelled(String),
+}
+
+impl From<pcc_features::FeaturesError> for PccError {
+    fn from(err: pcc_features::FeaturesError) -> Self {
+        match err {
+            pcc_features::FeaturesError::InvalidData(msg) => PccError::InvalidData(msg),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, PccError>;
