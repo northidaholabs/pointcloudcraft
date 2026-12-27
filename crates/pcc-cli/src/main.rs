@@ -909,6 +909,7 @@ mod tests {
         assert!(local_path.is_file());
         let saved = std::fs::read_to_string(&local_path).unwrap();
         assert!(!saved.contains("/home/alice"));
+        assert!(!saved.contains("secret.laz"));
         assert!(!saved.contains("nilc_secret123"));
         assert!(saved.contains("pcc.bug_report.v1"));
         assert!(saved.contains("\"raw_cloud_included\": false"));

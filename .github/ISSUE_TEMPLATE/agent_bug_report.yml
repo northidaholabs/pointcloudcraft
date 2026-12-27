@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Submit a **redacted** bug report for PointCloudCraft. Never paste raw customer point clouds, local home paths, API tokens (`nilc_*`), or credentials.
-        You can generate a pre-redacted JSON bundle locally with `pcc report-bug` or MCP tool `pcc_report_bug`.
+        Submit a **redacted** bug report for PointCloudCraft. Never paste raw customer point clouds, local paths, cloud filenames, API tokens (`nilc_*`), 64-hex control tokens, or credentials.
+        Generate a pre-redacted JSON bundle locally with `pcc report-bug` or MCP tool `pcc_report_bug`, and review it before posting.
 
   - type: dropdown
     id: component

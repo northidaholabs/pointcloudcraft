@@ -484,6 +484,7 @@ fn mcp_report_bug_stdio_e2e_writes_redacted_bundle() {
     let saved_path = PathBuf::from(parsed["local_path"].as_str().expect("local_path"));
     let saved = std::fs::read_to_string(&saved_path).expect("saved bug report");
     assert!(!saved.contains("/home/alice"));
+    assert!(!saved.contains("site.laz"));
     assert!(!saved.contains("nilc_abc999"));
     assert!(saved.contains("pcc.bug_report.v1"));
     assert!(saved.contains("\"raw_cloud_included\": false"));

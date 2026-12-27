@@ -18,6 +18,8 @@ pub const ENV_BUG_REPORT_URL: &str = "PCC_BUG_REPORT_URL";
 /// Canonical GitHub new-issue URL for fallback / human review.
 pub const GITHUB_NEW_ISSUE_URL: &str =
     "https://github.com/northidaholabs/pointcloudcraft/issues/new";
+/// Hard serialized UTF-8 JSON ceiling (safely under the 32 KiB intake body cap).
+pub const MAX_SERIALIZED_REPORT_BYTES: usize = 28_672;
 
 const MAX_TITLE_CHARS: usize = 140;
 const MIN_TITLE_CHARS: usize = 5;
@@ -470,7 +472,7 @@ pub fn build_redacted_bug_report(input: &BugReportInput) -> Result<BugReportPayl
     let created_at = format_utc_timestamp(unix_secs);
     let bug_id = generate_bug_id(unix_secs, &fingerprint);
 
-    Ok(BugReportPayload {
+    let mut report = BugReportPayload {
         schema_version: BUG_REPORT_SCHEMA_V1.to_string(),
         bug_id,
         fingerprint,
@@ -495,7 +497,58 @@ pub fn build_redacted_bug_report(input: &BugReportInput) -> Result<BugReportPayl
             secrets_redacted,
             raw_cloud_included: false,
         },
-    })
+    };
+    enforce_serialized_size_cap(&mut report)?;
+    Ok(report)
+}
+
+fn shrink_string_in_place(target: &mut String, bytes_to_shed: usize) {
+    let cur_chars = target.chars().count();
+    let keep = cur_chars.saturating_sub(bytes_to_shed.max(1));
+    *target = truncate_chars(target, keep);
+}
+
+fn enforce_serialized_size_cap(report: &mut BugReportPayload) -> Result<()> {
+    for _ in 0..128 {
+        let len = serde_json::to_vec(report)?.len();
+        if len <= MAX_SERIALIZED_REPORT_BYTES {
+            return Ok(());
+        }
+        let excess = len - MAX_SERIALIZED_REPORT_BYTES;
+        if !report.repro_steps.is_empty() {
+            report.repro_steps.pop();
+            continue;
+        }
+        if let Some(err) = &mut report.error_message {
+            if err.chars().count() > 64 {
+                shrink_string_in_place(err, excess.max(128));
+                continue;
+            }
+            report.error_message = None;
+            continue;
+        }
+        if report.description.chars().count() > MIN_DESCRIPTION_CHARS {
+            let max_shed = report
+                .description
+                .chars()
+                .count()
+                .saturating_sub(MIN_DESCRIPTION_CHARS);
+            shrink_string_in_place(&mut report.description, excess.min(max_shed));
+            continue;
+        }
+        return Err(PccError::InvalidData(format!(
+            "Serialized bug report exceeds {} byte limit",
+            MAX_SERIALIZED_REPORT_BYTES
+        )));
+    }
+    if serde_json::to_vec(report)?.len() <= MAX_SERIALIZED_REPORT_BYTES {
+        Ok(())
+    } else {
+        Err(PccError::InvalidData(format!(
+            "Serialized bug report exceeds {} byte limit",
+            MAX_SERIALIZED_REPORT_BYTES
+        )))
+    }
 }
 
 fn percent_encode(input: &str) -> String {
@@ -731,21 +784,73 @@ mod tests {
 
     #[test]
     fn redacts_paths_secrets_and_emails() {
-        let raw = "Failed reading /home/alice/secrets/site.laz and C:\\Users\\Bob\\scan.laz with Bearer eyJhbGci.123 and key nilc_abc123def456 or ghp_xyz987 token=supersecret AKIAIOSFODNN7EXAMPLE contact alice@example.com";
-        let (clean, paths, secrets) = redact_sensitive_text(raw);
+        let ctrl_tok = "0123456789abcdef".repeat(4);
+        let raw = format!(
+            "Failed reading /home/alice/ClientX/secret.laz, /mnt/data/run.tzf, ~/proj/corridor.dxf, D:\\Jobs\\Acme\\scan.laz and C:\\Users\\Bob\\scan.laz (also bare site.laz) with Bearer eyJhbGci.123, nilc_abc123def456, ghp_xyz987, token=supersecret, AKIAIOSFODNN7EXAMPLE, ctrl {}, contact alice@example.com",
+            ctrl_tok
+        );
+        let (clean, paths, secrets) = redact_sensitive_text(&raw);
         assert!(paths);
         assert!(secrets);
-        assert!(!clean.contains("/home/alice"));
-        assert!(!clean.contains("C:\\Users\\Bob"));
-        assert!(!clean.contains("eyJhbGci"));
-        assert!(!clean.contains("nilc_abc123def456"));
-        assert!(!clean.contains("ghp_xyz987"));
-        assert!(!clean.contains("supersecret"));
-        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
-        assert!(!clean.contains("alice@example.com"));
-        assert!(clean.contains("<HOME>"));
+        for leaked in [
+            "/home/alice",
+            "ClientX",
+            "secret.laz",
+            "/mnt/data",
+            "run.tzf",
+            "~/proj",
+            "corridor.dxf",
+            "D:\\Jobs",
+            "Acme",
+            "scan.laz",
+            "C:\\Users\\Bob",
+            "site.laz",
+            "eyJhbGci",
+            "nilc_abc123def456",
+            "ghp_xyz987",
+            "supersecret",
+            "AKIAIOSFODNN7EXAMPLE",
+            ctrl_tok.as_str(),
+            "alice@example.com",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "leaked `{}` in `{}`",
+                leaked,
+                clean
+            );
+        }
+        assert!(clean.contains("<PATH>"));
         assert!(clean.contains("<REDACTED_SECRET>"));
         assert!(clean.contains("<REDACTED_EMAIL>"));
+    }
+
+    #[test]
+    fn enforces_max_serialized_report_bytes_with_multibyte_and_escapes() {
+        let step = "ΔZ°\"\\\n".repeat(66);
+        let input = BugReportInput {
+            title: "Max size multibyte UTF-8 bug report test".into(),
+            description: "é°\"\\\n".repeat(800),
+            repro_steps: vec![step; 20],
+            error_message: Some("x\"\\".repeat(660)),
+            component: BugComponent::NativeExtract,
+            severity: BugSeverity::Medium,
+            receipt_sha256: Some("a".repeat(64)),
+            unix_secs: Some(1_766_860_800),
+            ..Default::default()
+        };
+        let report = build_redacted_bug_report(&input).unwrap();
+        let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(
+            bytes.len() <= MAX_SERIALIZED_REPORT_BYTES,
+            "got {} bytes",
+            bytes.len()
+        );
+        assert_eq!(
+            report.receipt_sha256.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(report.environment.feature_spec_hash, FEATURE_SPEC_HASH);
     }
 
     #[test]
@@ -827,7 +932,9 @@ mod tests {
         assert!(report.redaction.secrets_redacted);
         assert!(!report.redaction.raw_cloud_included);
         assert!(!report.title.contains("/home/jim"));
+        assert!(!report.title.contains("private.laz"));
         assert!(!report.description.contains("nilc_secretvalue"));
+        assert!(!report.description.contains("data.laz"));
         let gh = build_github_issue_url(&report);
         assert!(gh.starts_with(GITHUB_NEW_ISSUE_URL));
         assert!(gh.contains("template=agent_bug_report.yml"));

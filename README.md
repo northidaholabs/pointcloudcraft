@@ -36,7 +36,7 @@ cargo run --release -p pcc-cli -- report-bug \
 
 ## Agent & CLI Bug Reporting
 Agents and users can report bugs via `pcc report-bug` (alias `pcc bug-report`), the `pcc_report_bug` MCP tool, or the [Agent Bug Report GitHub template](https://github.com/northidaholabs/pointcloudcraft/issues/new?template=agent_bug_report.yml).
-- **Air-gap safe by default:** Reports are written locally (`pcc.bug_report.v1`) with home paths, API tokens (`nilc_*`, `ghp_*`, `Bearer`), and emails scrubbed, and **never** include raw point clouds, filenames, or coordinates.
+- **Air-gap safe by default:** Reports are written locally (`pcc.bug_report.v1`). Structured metadata never reads or attaches raw point clouds, cloud filenames, or 3D coordinates, and automated redaction scrubs local paths, spatial/CAD/data filenames, tokens (`nilc_*`, `ghp_*`, `Bearer`, bare 64-hex control tokens), and free-text emails. Review the local JSON before submitting.
 - **Explicit opt-in submission:** Pass `--submit` (CLI) or `submit: true` (MCP) only after human approval to POST the redacted payload over HTTPS to `https://cad.northidaholabs.com/api/corridor/bugs`.
 
 ## License
