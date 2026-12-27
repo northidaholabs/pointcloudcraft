@@ -38,8 +38,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Unit tests (core + cli)
-        run: cargo test -p pcc-core -p pcc-cli -- --nocapture
+      - name: Unit tests (features + core + cli)
+        run: cargo test -p pcc-features -p pcc-core -p pcc-cli -- --nocapture
 
       - name: Compile UI & render crates
         run: cargo test --workspace --no-run

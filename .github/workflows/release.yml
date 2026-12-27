@@ -52,8 +52,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libvulkan-dev
 
-      - name: Verify core + CLI tests before packaging
-        run: cargo test -p pcc-core -p pcc-cli
+      - name: Verify features + core + CLI tests before packaging
+        run: cargo test -p pcc-features -p pcc-core -p pcc-cli
 
       - name: Build release binaries (pointcloudcraft + pcc)
         run: cargo build --release -p pcc-ui -p pcc-cli

@@ -48,19 +48,24 @@ pub const SIGN_Z_MAX: f64 = 4.5;
 
 /// Deterministic version stamp (lowercase hex SHA-256 of [`feature_spec_descriptor`]).
 ///
-/// Verified by unit test against [`compute_feature_spec_hash`]. Any edit to the BEV
-/// constants above or to [`feature_spec_descriptor`] text changes this hash and will
-/// fail manifests stamped with the old hash; when intentionally bumping the feature spec,
-/// update this constant and re-stamp exported ONNX manifests / Python exporters together.
+/// Verified by unit test against [`compute_feature_spec_hash`]. This hash covers the
+/// canonical constants and descriptor text below (not arbitrary formula edits inside
+/// `channels.rs` or `scene.rs` that leave constants unchanged). Any edit to the BEV
+/// constants or descriptor text changes this hash and will fail manifests stamped with
+/// the old hash; when intentionally bumping the feature spec, update this constant and
+/// re-stamp exported ONNX manifests / Python exporters together.
 pub const FEATURE_SPEC_HASH: &str =
-    "165f405f27d2f0b74616b67819af50f42daa746761f54381729042357eab0289";
+    "21f350574f859312a2b6ba8806c774ee4e35ab3b645107b2ed7f9d11e14ef6c5";
 
 /// Build the canonical text descriptor of all BEV geometry, scaling, and channel layout constants.
+///
+/// Float constants use `{:?}` (exact shortest round-trip representation) so no small
+/// constant change is hidden by fixed-decimal rounding.
 pub fn feature_spec_descriptor() -> String {
     let mut s = String::new();
     s.push_str("pcc-bev-feature-spec/v1\n");
     s.push_str(&format!(
-        "grid:cell={CELL:.6},bits={BITS},block={BLOCK},low_share={LOW_SHARE:.6},ground_reach={GROUND_REACH:.6},ground_below_reach={GROUND_BELOW_REACH:.6},block_drop_reach={BLOCK_DROP_REACH:.6},voxel_low_reach={VOXEL_LOW_REACH:.6},min_block_cols={MIN_BLOCK_COLS},own_reach={OWN_REACH:.6}\n"
+        "grid:cell={CELL:?},bits={BITS},block={BLOCK},low_share={LOW_SHARE:?},ground_reach={GROUND_REACH:?},ground_below_reach={GROUND_BELOW_REACH:?},block_drop_reach={BLOCK_DROP_REACH:?},voxel_low_reach={VOXEL_LOW_REACH:?},min_block_cols={MIN_BLOCK_COLS},own_reach={OWN_REACH:?}\n"
     ));
     s.push_str(&format!(
         "tile:size={TILE},stride={STRIDE},margin={MARGIN}\n"
@@ -70,21 +75,21 @@ pub fn feature_spec_descriptor() -> String {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!("[{lo:.4},{hi:.4})"));
+        s.push_str(&format!("[{lo:?},{hi:?})"));
     }
     s.push('\n');
     s.push_str(&format!(
-        "intensity_scale:min_sample={INTENSITY_SCALE_MIN_SAMPLE},ground_pct={GROUND_INTENSITY_PCT:.1},ground_mult={GROUND_INTENSITY_MULT:.1},ground_fallback={GROUND_INTENSITY_FALLBACK:.1},above_pct={ABOVE_INTENSITY_PCT:.1},above_fallback={ABOVE_INTENSITY_FALLBACK:.1},max_continuity_sample={MAX_INTENSITY_SAMPLE},continuity_min_pos={CONTINUITY_MIN_POS},continuity_min_unique={CONTINUITY_MIN_UNIQUE}\n"
+        "intensity_scale:min_sample={INTENSITY_SCALE_MIN_SAMPLE},ground_pct={GROUND_INTENSITY_PCT:?},ground_mult={GROUND_INTENSITY_MULT:?},ground_fallback={GROUND_INTENSITY_FALLBACK:?},above_pct={ABOVE_INTENSITY_PCT:?},above_fallback={ABOVE_INTENSITY_FALLBACK:?},max_continuity_sample={MAX_INTENSITY_SAMPLE},continuity_min_pos={CONTINUITY_MIN_POS},continuity_min_unique={CONTINUITY_MIN_UNIQUE}\n"
     ));
     s.push_str(&format!(
         "channel_counts:base={BASE_CHANNELS},rgb={RGB_CHANNELS},phys={PHYS_CHANNELS},intensity_mask={INTENSITY_MASK_CHANNELS}\n"
     ));
     s.push_str(&format!(
-        "base:0=ground_flag,1=ground_intensity_norm[0..{GROUND_INTENSITY_MAX:.1}],2=dz_level[{DZ_LEVEL_MIN:.1}..{DZ_LEVEL_MAX:.1}],3=roughness_x{ROUGHNESS_MULT:.0}[0..{ROUGHNESS_MAX:.1}],4=log1p_n_div{LOG_COUNT_DIV:.0},5=non_ground_flag,6=b0_occ,7=b0_top_i[0..1],8=b1_occ,9=b1_top_i[0..1],10=b2_occ,11=b2_top_i[0..1],12=b3_occ,13=b3_top_i[0..1],14=max_above_div{MAX_ABOVE_CLAMP:.0}[0..1]\n"
+        "base:0=ground_flag,1=ground_intensity_norm[0..{GROUND_INTENSITY_MAX:?}],2=dz_level[{DZ_LEVEL_MIN:?}..{DZ_LEVEL_MAX:?}],3=roughness_x{ROUGHNESS_MULT:?}[0..{ROUGHNESS_MAX:?}],4=log1p_n_div{LOG_COUNT_DIV:?},5=non_ground_flag,6=b0_occ,7=b0_top_i[0..1],8=b1_occ,9=b1_top_i[0..1],10=b2_occ,11=b2_top_i[0..1],12=b3_occ,13=b3_top_i[0..1],14=max_above_div{MAX_ABOVE_CLAMP:?}[0..1]\n"
     ));
     s.push_str("rgb:0=r[0..1],1=g[0..1],2=b[0..1],3=rgb_valid\n");
     s.push_str(&format!(
-        "phys:0=curb_occ_{CURB_Z_MIN:.2}_{CURB_Z_MAX:.2}[0..{CURB_OCC_MAX:.1}],1=curb_max_z_div{CURB_Z_MAX:.2}[0..1],2=above_zmin_div{ABOVE_ZMIN_DIV:.1}[0..1],3=sign_mean_i_{SIGN_Z_MIN:.1}_{SIGN_Z_MAX:.1}[0..1]\n"
+        "phys:0=curb_occ_{CURB_Z_MIN:?}_{CURB_Z_MAX:?}[0..{CURB_OCC_MAX:?}],1=curb_max_z_div{CURB_Z_MAX:?}[0..1],2=above_zmin_div{ABOVE_ZMIN_DIV:?}[0..1],3=sign_mean_i_{SIGN_Z_MIN:?}_{SIGN_Z_MAX:?}[0..1]\n"
     ));
     s.push_str("intensity_mask:0=has_continuous_intensity_zeroes(1,7,9,11,13,phys3)\n");
     s

@@ -963,6 +963,11 @@ mod tests {
         .expect("parse bev_golden_fixture.json");
 
         assert_eq!(
+            crate::bev::FEATURE_SPEC_HASH,
+            crate::bev::compute_feature_spec_hash(),
+            "FEATURE_SPEC_HASH constant must match compute_feature_spec_hash()"
+        );
+        assert_eq!(
             golden["feature_spec_hash"].as_str(),
             Some(crate::bev::FEATURE_SPEC_HASH),
             "golden fixture FEATURE_SPEC_HASH must match compiled pcc-features crate"
@@ -1003,6 +1008,11 @@ mod tests {
                 .expect("ground_columns_count") as usize
         );
         let tiles = build_tiles(&scene);
+        assert!(
+            tiles.len() >= 2,
+            "fixture must span >= 2 tiles to exercise multi-tile partitioning (got {})",
+            tiles.len()
+        );
         assert_eq!(
             tiles.len(),
             golden["tile_count"].as_u64().expect("tile_count") as usize

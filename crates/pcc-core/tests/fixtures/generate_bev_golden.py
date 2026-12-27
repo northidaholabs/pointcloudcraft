@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Deterministic Python reference generator for `bev_golden_fixture.json`.
+"""Deterministic standalone Python reference generator for `bev_golden_fixture.json`.
 
-Implements the exact `corridor/scene.py` + `corridor/bev.py` 10 cm BEV voxelization,
-ground-level estimation, percentile intensity scaling, and 23/24-channel formulas
-independently in Python so `crates/pcc-core/src/native_extract.rs::bev_golden_fixture_channel_parity`
-verifies channel-by-channel numerical parity between Python and Rust on every `cargo test`.
+Implements the 10 cm BEV voxelization, multi-block ground-level estimation, percentile
+intensity scaling, and 23/24-channel formulas in pure Python so
+`crates/pcc-core/src/native_extract.rs::bev_golden_fixture_channel_parity` verifies
+channel-by-channel numerical parity on every `cargo test` without local workstation paths.
+Cross-repo parity against `corridor/bev.py` is validated via `pcc-features-py` in the
+training repo.
 """
 import json
 import math
@@ -24,7 +26,7 @@ TILE = 256
 STRIDE = 192
 MARGIN = (TILE - STRIDE) // 2
 BANDS = [(0.5, 1.5), (1.5, 3.0), (3.0, 6.0), (6.0, 10.0)]
-FEATURE_SPEC_HASH = "165f405f27d2f0b74616b67819af50f42daa746761f54381729042357eab0289"
+FEATURE_SPEC_HASH = "21f350574f859312a2b6ba8806c774ee4e35ab3b645107b2ed7f9d11e14ef6c5"
 
 
 def cell_index(v: float) -> int:
@@ -365,7 +367,50 @@ def main():
         "rgb": [0.7, 0.7, 0.7],
     })
 
+    # Additional 1 m blocks in a 3x3 neighborhood to exercise block-level neighbor logic:
+    # - Dense neighbor block (bx+1, by) at z=100.0 (9 cols >= MIN_BLOCK_COLS)
+    for ix in range(11, 14):
+        for iy in range(2, 5):
+            pts.append({
+                "x": round(500_000.0 + ix * 0.10 + 0.05, 4),
+                "y": round(4_900_000.0 + iy * 0.10 + 0.05, 4),
+                "z": 100.0,
+                "intensity": float(50 + (ix + iy) * 4),
+                "rgb": [0.25, 0.25, 0.25],
+            })
+    # - Dense neighbor block (bx, by+1) at z=100.0 (9 cols)
+    for ix in range(2, 5):
+        for iy in range(11, 14):
+            pts.append({
+                "x": round(500_000.0 + ix * 0.10 + 0.05, 4),
+                "y": round(4_900_000.0 + iy * 0.10 + 0.05, 4),
+                "z": 100.0,
+                "intensity": float(55 + (ix + iy) * 4),
+                "rgb": [0.25, 0.25, 0.25],
+            })
+    # - Sparse sunken block (bx+1, by+1) with only 3 cols (< MIN_BLOCK_COLS) at z=98.5
+    #   so dense-neighbor filtering and BLOCK_DROP_REACH replacement both fire!
+    for ix in range(12, 15):
+        pts.append({
+            "x": round(500_000.0 + ix * 0.10 + 0.05, 4),
+            "y": round(4_900_000.0 + 12 * 0.10 + 0.05, 4),
+            "z": 98.5,
+            "intensity": 40.0 + ix,
+            "rgb": [0.15, 0.15, 0.15],
+        })
+    # - Second tile patch > 20 m away along +X so tile_count >= 2 (multi-tile partitioning)
+    for ix in range(210, 214):
+        for iy in range(2, 5):
+            pts.append({
+                "x": round(500_000.0 + ix * 0.10 + 0.05, 4),
+                "y": round(4_900_000.0 + iy * 0.10 + 0.05, 4),
+                "z": 100.05,
+                "intensity": float(65 + (ix + iy) % 50),
+                "rgb": [0.3, 0.3, 0.35],
+            })
+
     scene = build_scene(pts)
+    assert scene["tile_count"] >= 2, f"expected >= 2 tiles, got {scene['tile_count']}"
     above_voxels = sum(1 for a in scene["above"] if a >= BANDS[0][0])
     assert above_voxels >= 32, f"expected >= 32 above-ground voxels for s_scale, got {above_voxels}"
 
