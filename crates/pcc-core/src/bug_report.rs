@@ -786,7 +786,7 @@ mod tests {
     fn redacts_paths_secrets_and_emails() {
         let ctrl_tok = "0123456789abcdef".repeat(4);
         let raw = format!(
-            "Failed reading /run/media/jim/Survey2026/ClientX/notes, /private/var/folders/ab/client_tmp, file:///home/alice/ClientX/site, /home/alice/ClientX/secret.laz, ~/proj/corridor.dxf, D:\\Jobs\\Acme\\scan.laz (also bare site.laz) with Bearer abc+def/ghi==, nilc_abc123, ghp_xyz987, token=supersecret, AKIAIOSFODNN7EXAMPLE, ctrl {}, contact alice@example.com — endpoint https://cad.northidaholabs.com/api/corridor/bugs route /api/corridor/bugs",
+            "Failed reading /run/media/jim/Survey2026/ClientX/notes, /run/media/jim/My Passport/ClientX/notes, C:\\Users\\Bob Smith\\Acme Corp\\notes, path:/home/u/ClientX/a, /private/var/folders/ab/client_tmp, file:///home/alice/ClientX/site, /home/alice/ClientX/secret.laz, ~/proj/corridor.dxf, D:\\Jobs\\Acme\\scan.laz (also bare site.laz) with Bearer abc+def/ghi==, nilc_abc123, ghp_xyz987, token=supersecret, AKIAIOSFODNN7EXAMPLE, ctrl {}, contact alice@example.com — endpoint https://cad.northidaholabs.com/api/corridor/bugs route /api/corridor/bugs",
             ctrl_tok
         );
         let (clean, paths, secrets) = redact_sensitive_text(&raw);
@@ -795,6 +795,12 @@ mod tests {
         for leaked in [
             "/run/media",
             "Survey2026",
+            "My Passport",
+            "Passport/ClientX",
+            "Bob Smith",
+            "Acme Corp",
+            "Corp\\notes",
+            "/home/u/ClientX",
             "/private/var",
             "client_tmp",
             "file://",
@@ -823,6 +829,7 @@ mod tests {
             );
         }
         assert!(clean.contains("<PATH>"));
+        assert!(clean.contains("path:<PATH>"));
         assert!(clean.contains("<REDACTED_SECRET>"));
         assert!(clean.contains("<REDACTED_EMAIL>"));
         assert!(clean.contains("https://cad.northidaholabs.com/api/corridor/bugs"));

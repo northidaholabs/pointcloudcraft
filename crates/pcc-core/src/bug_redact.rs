@@ -43,13 +43,57 @@ fn is_path_boundary_before(bytes: &[u8], pos: usize) -> bool {
         return true;
     }
     let prev = bytes[pos - 1];
-    prev.is_ascii_whitespace() || matches!(prev, b'"' | b'\'' | b'`' | b'(' | b'[' | b'<' | b'=')
+    prev.is_ascii_whitespace()
+        || matches!(
+            prev,
+            b'"' | b'\'' | b'`' | b'(' | b'[' | b'<' | b'=' | b':' | b','
+        )
+}
+
+fn is_new_path_or_url_start(bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() {
+        return false;
+    }
+    if matches!(bytes[pos], b'/' | b'\\') {
+        return true;
+    }
+    if bytes[pos..].starts_with(b"~/") {
+        return true;
+    }
+    if match_ci_prefix(bytes, pos, b"http://")
+        || match_ci_prefix(bytes, pos, b"https://")
+        || match_ci_prefix(bytes, pos, b"file://")
+    {
+        return true;
+    }
+    pos + 2 < bytes.len()
+        && bytes[pos].is_ascii_alphabetic()
+        && bytes[pos + 1] == b':'
+        && matches!(bytes[pos + 2], b'/' | b'\\')
 }
 
 fn consume_path_token(bytes: &[u8], start: usize) -> usize {
     let mut end = start;
     while end < bytes.len() && !is_path_delim(bytes[end]) {
         end += 1;
+    }
+    // Extend across spaces when the next whitespace-delimited token continues a path
+    // (contains '/' or '\' and does not start a new root path, drive path, or URL).
+    while end < bytes.len() && bytes[end] == b' ' {
+        let next_start = end + 1;
+        if next_start >= bytes.len() || is_new_path_or_url_start(bytes, next_start) {
+            break;
+        }
+        let mut next_end = next_start;
+        while next_end < bytes.len() && !is_path_delim(bytes[next_end]) {
+            next_end += 1;
+        }
+        let next = &bytes[next_start..next_end];
+        if !next.is_empty() && next.iter().any(|b| matches!(*b, b'/' | b'\\')) {
+            end = next_end;
+        } else {
+            break;
+        }
     }
     // Preserve trailing sentence punctuation (e.g. `scan.laz.`).
     while end > start && matches!(bytes[end - 1], b'.' | b':') {
