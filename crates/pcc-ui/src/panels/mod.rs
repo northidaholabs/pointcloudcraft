@@ -1,4 +1,5 @@
 mod chrome;
+mod dxf_geometry;
 pub(crate) mod extract;
 mod hud;
 mod lens;

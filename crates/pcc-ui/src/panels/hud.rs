@@ -403,12 +403,7 @@ impl PccApp {
         let pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 62.0);
         let mut clear_clicked = false;
         let mut snap_nearest_clicked = false;
-        let (vis_polys, vis_pts) = if !self.measure_points.is_empty() {
-            self.visible_dxf_geometry()
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let has_dxf = !vis_polys.is_empty() || !vis_pts.is_empty();
+        let has_dxf = !self.measure_points.is_empty() && self.has_visible_dxf_geometry();
         let format_source = |m: &pcc_core::PointMeasurement| -> String {
             if let Some(layer) = &m.snap_layer {
                 let kind = match m.snap_kind.as_deref() {
@@ -533,6 +528,7 @@ impl PccApp {
             });
         if snap_nearest_clicked {
             if let Some(last) = self.measure_points.last() {
+                let (vis_polys, vis_pts) = self.visible_dxf_geometry();
                 if let Some((dxf_m, dist)) = pcc_core::nearest_dxf_point_to_world(
                     last.world_xyz,
                     &vis_polys,

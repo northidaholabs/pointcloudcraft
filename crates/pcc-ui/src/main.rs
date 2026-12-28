@@ -32,9 +32,11 @@ use profile::{InFlightProfile, ProfileCacheKey, ProfileSample};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{
+    atomic::AtomicBool,
+    mpsc::{Receiver, Sender},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use viewport::{build_scene_lines, compute_class_counts, INTERACTIVE_REFINE_DELAY};
 use workspace::{QaStatusFilter, ReviewTab, UndoSnapshot};
@@ -194,16 +196,10 @@ impl PccApp {
             max: cloud.bounds.max_local,
         };
         let has_initial = initial_path.is_some();
-        let qa_queue = if has_initial {
-            QaQueue::default()
-        } else {
-            QaQueue::demo_corridor_flags()
-        };
-        let pending_gpu_upload = if has_initial {
-            None
-        } else {
-            Some(Arc::clone(&cloud.points))
-        };
+        let qa_queue = (!has_initial)
+            .then(QaQueue::demo_corridor_flags)
+            .unwrap_or_default();
+        let pending_gpu_upload = (!has_initial).then(|| Arc::clone(&cloud.points));
         let pending_lines_upload = if has_initial {
             Some(Arc::from(Vec::new()))
         } else {
@@ -224,10 +220,7 @@ impl PccApp {
         };
 
         let (control_port, control_rx) =
-            match spawn_control_server(control_port_from_env(), cc.egui_ctx.clone()) {
-                Some((p, rx)) => (Some(p), Some(rx)),
-                None => (None, None),
-            };
+            spawn_control_server(control_port_from_env(), cc.egui_ctx.clone()).unzip();
 
         let class_counts = if has_initial {
             [0usize; 32]
