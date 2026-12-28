@@ -311,7 +311,12 @@ impl PccApp {
                                         .add(theme::pill_button("Try ASPRS Lens (4)", true))
                                         .clicked()
                                     {
-                                        self.color_mode = ColorMode::AsprsClass;
+                                        if self.cloud.has_classifications {
+                                            self.color_mode = ColorMode::AsprsClass;
+                                        } else {
+                                            self.color_mode = ColorMode::Elevation;
+                                            self.status_msg = "ASPRS lens unavailable on unclassified scan — switched to Elevation".into();
+                                        }
                                         self.guide_step = GuideStep::Profile;
                                     }
                                     if ui.add(theme::pill_button("Next ›", false)).clicked() {
@@ -532,9 +537,15 @@ impl PccApp {
                             (ColorMode::AsprsClass, asprs_label, asprs_tip),
                         ] {
                             let active = self.color_mode == mode;
+                            let enabled = crate::viewport::color_mode_available(
+                                mode,
+                                self.cloud.has_rgb,
+                                self.cloud.has_classifications,
+                            );
                             if ui
-                                .add(theme::pill_button(label, active))
+                                .add_enabled(enabled, theme::pill_button(label, active))
                                 .on_hover_text(tip)
+                                .on_disabled_hover_text(tip)
                                 .clicked()
                             {
                                 self.color_mode = mode;

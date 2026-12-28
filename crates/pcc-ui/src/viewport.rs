@@ -311,6 +311,18 @@ pub(crate) fn asprs_class_name(code: u8) -> &'static str {
     }
 }
 
+pub(crate) fn color_mode_available(
+    mode: ColorMode,
+    has_rgb: bool,
+    has_classifications: bool,
+) -> bool {
+    match mode {
+        ColorMode::Rgb => has_rgb,
+        ColorMode::AsprsClass => has_classifications,
+        ColorMode::Intensity | ColorMode::Elevation => true,
+    }
+}
+
 pub(crate) fn format_compact_count(n: usize) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -498,5 +510,15 @@ mod tests {
             format_top_bar_cloud_badge(1_200_000, "EPSG:2243", "us-ft"),
             "1.2M pts · EPSG:2243 us-ft"
         );
+    }
+
+    #[test]
+    fn color_mode_availability_gates_rgb_and_asprs() {
+        assert!(color_mode_available(ColorMode::Intensity, false, false));
+        assert!(color_mode_available(ColorMode::Elevation, false, false));
+        assert!(!color_mode_available(ColorMode::Rgb, false, true));
+        assert!(color_mode_available(ColorMode::Rgb, true, false));
+        assert!(!color_mode_available(ColorMode::AsprsClass, true, false));
+        assert!(color_mode_available(ColorMode::AsprsClass, false, true));
     }
 }
