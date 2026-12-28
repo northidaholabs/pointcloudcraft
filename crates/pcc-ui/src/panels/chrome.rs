@@ -188,6 +188,44 @@ impl PccApp {
                         .on_hover_text("Automatically scale point size with camera zoom distance");
                     ui.checkbox(&mut self.edl_enabled, "EDL")
                         .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
+                    if self.color_mode == pcc_render::ColorMode::Intensity {
+                        ui.separator();
+                        let min_cap = (self.intensity_range[1] - 0.02).max(0.0);
+                        ui.add(
+                            egui::DragValue::new(&mut self.intensity_range[0])
+                                .range(0.0..=min_cap)
+                                .speed(0.01)
+                                .fixed_decimals(2)
+                                .prefix("Int "),
+                        )
+                        .on_hover_text("Clip low intensity floor to suppress dark asphalt noise");
+                        let max_floor = (self.intensity_range[0] + 0.02).min(1.0);
+                        ui.add(
+                            egui::DragValue::new(&mut self.intensity_range[1])
+                                .range(max_floor..=1.0)
+                                .speed(0.01)
+                                .fixed_decimals(2)
+                                .prefix("–"),
+                        )
+                        .on_hover_text("Upper intensity ceiling for contrast stretch");
+                        if ui
+                            .small_button("Paint")
+                            .on_hover_text(
+                                "High-contrast road-marking stretch (0.20–0.72) with EDL off",
+                            )
+                            .clicked()
+                        {
+                            self.intensity_range = [0.20, 0.72];
+                            self.edl_enabled = false;
+                        }
+                        if ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset intensity range to 0.00–1.00")
+                            .clicked()
+                        {
+                            self.intensity_range = [0.0, 1.0];
+                        }
+                    }
                     ui.menu_button("Engine", |ui| {
                         ui.checkbox(&mut self.compute_raster, "Compute Rasterizer")
                             .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");
@@ -574,11 +612,27 @@ impl PccApp {
                         )
                         .changed();
                     ui.add_space(4.0);
-                    if ui.add(theme::pill_button("Reset Bounds", false)).clicked() {
-                        self.slice.min = min_b;
-                        self.slice.max = max_b;
-                        changed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::pill_button("Road Z-Slab", false))
+                            .on_hover_text(
+                                "Clamp Z to road elevation (-0.45 m .. +0.65 m) to hide trees & overhead clutter",
+                            )
+                            .clicked()
+                        {
+                            let z = self.camera.target.z.clamp(min_b[2], max_b[2]);
+                            self.slice.min = [min_b[0], min_b[1], (z - 0.45).max(min_b[2])];
+                            self.slice.max = [max_b[0], max_b[1], (z + 0.65).min(max_b[2])];
+                            self.slice.enabled = true;
+                            self.profile_sync_3d = false;
+                            changed = true;
+                        }
+                        if ui.add(theme::pill_button("Reset Bounds", false)).clicked() {
+                            self.slice.min = min_b;
+                            self.slice.max = max_b;
+                            changed = true;
+                        }
+                    });
                     if changed {
                         self.refresh_lines();
                     }

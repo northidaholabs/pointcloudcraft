@@ -1,6 +1,7 @@
 use crate::ai_bridge::ExternalAgentActivity;
 use crate::control_server::RPC_SCREENSHOT_TIMEOUT;
 use crate::panels::extract::ExtractTab;
+use crate::viewport::compute_class_counts;
 use crate::workspace::PolylineEditTarget;
 use crate::PccApp;
 use eframe::egui;
@@ -11,7 +12,8 @@ use pcc_core::{
 };
 use pcc_render::ColorMode;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl PccApp {
@@ -62,6 +64,12 @@ impl PccApp {
                     "active_lens": lens,
                     "highlight_class": self.highlight_class,
                     "class_mask": self.class_mask,
+                    "class_counts": self.class_counts.to_vec(),
+                    "intensity_range": self.intensity_range,
+                    "edl_enabled": self.edl_enabled,
+                    "point_size": self.point_size,
+                    "auto_point_size": self.auto_point_size,
+                    "slice_enabled": self.slice.enabled,
                     "show_grid": self.show_grid,
                     "measure_points": self.measure_points,
                     "drafted_polylines_count": self.drafted_polylines.len(),
@@ -227,10 +235,11 @@ impl PccApp {
             "pcc.load_overlay" => {
                 let dxf_path = params.get("dxf_path").and_then(|v| v.as_str());
                 let qa_path = params.get("qa_json_path").and_then(|v| v.as_str());
-                if dxf_path.is_none() && qa_path.is_none() {
+                let asprs_param = params.get("asprs_grid_path").and_then(|v| v.as_str());
+                if dxf_path.is_none() && qa_path.is_none() && asprs_param.is_none() {
                     return err(
                         -32602,
-                        "Invalid params: provide 'dxf_path' and/or 'qa_json_path'",
+                        "Invalid params: provide 'dxf_path', 'qa_json_path', and/or 'asprs_grid_path'",
                     );
                 }
                 let mut poly_count = 0usize;
@@ -262,11 +271,45 @@ impl PccApp {
                         Err(e) => return err(-32000, &format!("Failed to load QA JSON: {}", e)),
                     }
                 }
+                let asprs_path: Option<PathBuf> = match asprs_param {
+                    Some(p) => Some(PathBuf::from(p)),
+                    None => dxf_path.and_then(|dp| {
+                        let p = Path::new(dp);
+                        let stem = p.file_stem()?.to_str()?;
+                        let cand = p.parent()?.join(format!("{}-asprs-grid.bin", stem));
+                        cand.is_file().then_some(cand)
+                    }),
+                };
+                let mut asprs_classified = 0usize;
+                if let Some(gp) = asprs_path {
+                    match pcc_core::AsprsGrid::from_path(&gp) {
+                        Ok(grid) => {
+                            asprs_classified = pcc_core::apply_asprs_grid_to_cloud(
+                                &mut self.cloud,
+                                &grid,
+                                self.overlay_dxf.as_ref(),
+                            );
+                            self.class_counts = compute_class_counts(&self.cloud.points);
+                            self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+                            self.pending_gpu_lod_rebuild = Some(Arc::clone(&self.cloud.points));
+                        }
+                        Err(e) => {
+                            return err(-32000, &format!("Failed to load ASPRS grid: {}", e));
+                        }
+                    }
+                }
                 self.refresh_lines();
-                let msg = format!(
-                    "Loaded CAD overlay ({} lines, {} points, {} QA pins)",
-                    poly_count, point_count, qa_count
-                );
+                let msg = if asprs_classified > 0 {
+                    format!(
+                        "Loaded CAD overlay ({} lines, {} points, {} QA pins, {} pts classified)",
+                        poly_count, point_count, qa_count, asprs_classified
+                    )
+                } else {
+                    format!(
+                        "Loaded CAD overlay ({} lines, {} points, {} QA pins)",
+                        poly_count, point_count, qa_count
+                    )
+                };
                 self.status_msg = msg.clone();
                 self.agent_toast = Some((msg, Instant::now()));
                 ok(json!({
@@ -274,6 +317,7 @@ impl PccApp {
                     "polylines": poly_count,
                     "points": point_count,
                     "qa_flags": qa_count,
+                    "asprs_classified": asprs_classified,
                 }))
             }
             "pcc.activity" => {
@@ -1590,5 +1634,99 @@ mod tests {
             "FENCE"
         );
         let _ = std::fs::remove_file(&dxf_path);
+    }
+
+    #[test]
+    fn rpc_view_practitioner_controls_atomic_and_load_overlay_autoloads_asprs_grid() {
+        let mut app = test_app(false);
+
+        // Invalid intensity_range (min >= max) must fail atomically without touching state.
+        let bad = app
+            .handle_control_rpc(
+                json!(700),
+                "pcc.view",
+                &json!({"edl": false, "intensity_range": [0.8, 0.2]}),
+            )
+            .unwrap();
+        assert_eq!(bad["error"]["code"], -32602);
+        assert!(app.edl_enabled);
+        assert_eq!(app.intensity_range, [0.0, 1.0]);
+
+        // Valid practitioner settings apply cleanly.
+        let ok = app
+            .handle_control_rpc(
+                json!(701),
+                "pcc.view",
+                &json!({
+                    "lens": "intensity",
+                    "intensity_range": [0.2, 0.72],
+                    "edl": false,
+                    "point_size": 3.5,
+                    "auto_point_size": false,
+                    "slice_z": [-1.0, 2.5],
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"]["updated"], true);
+        assert_eq!(app.intensity_range, [0.2, 0.72]);
+        assert!(!app.edl_enabled);
+        assert_eq!(app.point_size, 3.5);
+        assert!(!app.auto_point_size);
+        assert!(app.slice.enabled);
+        assert_eq!(app.slice.min[2], -1.0);
+        assert_eq!(app.slice.max[2], 2.5);
+
+        // road_z_slab centers around camera.target.z.
+        app.camera.target.z = 1.0;
+        let slab = app
+            .handle_control_rpc(json!(702), "pcc.view", &json!({"road_z_slab": true}))
+            .unwrap();
+        assert_eq!(slab["result"]["updated"], true);
+        assert!(app.slice.enabled);
+        assert!(app.slice.min[2] >= app.cloud.bounds.min_local[2]);
+        assert!(app.slice.max[2] <= app.cloud.bounds.max_local[2]);
+
+        // Sibling *-asprs-grid.bin next to dxf_path auto-loads and classifies cloud points.
+        let stem = format!("pcc_autoload_{}", std::process::id());
+        let dxf_path = std::env::temp_dir().join(format!("{}.dxf", stem));
+        let grid_path = std::env::temp_dir().join(format!("{}-asprs-grid.bin", stem));
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline(
+            "MARKING",
+            vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]],
+            false,
+        )
+        .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PCCASPR1");
+        buf.extend_from_slice(&100.0f32.to_le_bytes()); // huge cell covering demo cloud
+        buf.extend_from_slice(&o.x.to_le_bytes());
+        buf.extend_from_slice(&o.y.to_le_bytes());
+        buf.extend_from_slice(&o.z.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 record
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0.0f32.to_le_bytes()); // ground_z
+        buf.push(11); // Road Surface
+        buf.push(5); // High Veg (14 bytes per record)
+        std::fs::write(&grid_path, &buf).unwrap();
+
+        app.cloud.has_classifications = false;
+        let loaded = app
+            .handle_control_rpc(
+                json!(703),
+                "pcc.load_overlay",
+                &json!({"dxf_path": dxf_path.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(loaded["result"]["loaded"], true);
+        assert!(loaded["result"]["asprs_classified"].as_u64().unwrap() > 0);
+        assert!(app.cloud.has_classifications);
+
+        let _ = std::fs::remove_file(&dxf_path);
+        let _ = std::fs::remove_file(&grid_path);
     }
 }

@@ -212,11 +212,110 @@ impl PccApp {
             },
             Some(_) => return err(-32602, "Invalid qa_status_filter: expected string"),
         };
+        let parsed_intensity_range: Option<[f32; 2]> = match params.get("intensity_range") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) if arr.len() == 2 => {
+                let (Some(lo), Some(hi)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                    return err(
+                        -32602,
+                        "Invalid intensity_range: expected [min, max] numbers",
+                    );
+                };
+                if !lo.is_finite() || !hi.is_finite() || !(0.0..hi).contains(&lo) || hi > 1.0 {
+                    return err(
+                        -32602,
+                        "Invalid intensity_range: require 0.0 <= min < max <= 1.0",
+                    );
+                }
+                Some([lo as f32, hi as f32])
+            }
+            Some(_) => {
+                return err(-32602, "Invalid intensity_range: expected [min, max] array");
+            }
+        };
+        let parsed_edl = match params.get("edl") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid edl: expected boolean"),
+        };
+        let parsed_point_size = match params.get("point_size") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_f64() {
+                Some(px) if px.is_finite() && (1.0..=8.0).contains(&px) => Some(px as f32),
+                _ => {
+                    return err(
+                        -32602,
+                        "Invalid point_size: expected finite number in 1.0..=8.0",
+                    );
+                }
+            },
+        };
+        let parsed_auto_pt = match params.get("auto_point_size") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid auto_point_size: expected boolean"),
+        };
+        let parsed_slice_enabled = match params.get("slice_enabled") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid slice_enabled: expected boolean"),
+        };
+        let parsed_slice_z: Option<[f32; 2]> = match params.get("slice_z") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) if arr.len() == 2 => {
+                let (Some(zmin), Some(zmax)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                    return err(-32602, "Invalid slice_z: expected [z_min, z_max] numbers");
+                };
+                if !zmin.is_finite() || !zmax.is_finite() || zmin >= zmax {
+                    return err(-32602, "Invalid slice_z: require finite z_min < z_max");
+                }
+                Some([zmin as f32, zmax as f32])
+            }
+            Some(_) => return err(-32602, "Invalid slice_z: expected [z_min, z_max] array"),
+        };
+        let parsed_road_z_slab = match params.get("road_z_slab") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid road_z_slab: expected boolean"),
+        };
 
         // Phase 2: Apply all validated changes atomically.
         let mut lines_dirty = false;
         if let Some(lens) = parsed_lens {
             self.color_mode = lens;
+        }
+        if let Some(range) = parsed_intensity_range {
+            self.intensity_range = range;
+        }
+        if let Some(edl) = parsed_edl {
+            self.edl_enabled = edl;
+        }
+        if let Some(px) = parsed_point_size {
+            self.point_size = px;
+        }
+        if let Some(auto) = parsed_auto_pt {
+            self.auto_point_size = auto;
+        }
+        if let Some(en) = parsed_slice_enabled {
+            self.slice.enabled = en;
+            lines_dirty = true;
+        }
+        if let Some([zmin, zmax]) = parsed_slice_z {
+            self.slice.min[2] = zmin;
+            self.slice.max[2] = zmax;
+            self.slice.enabled = true;
+            self.profile_sync_3d = false;
+            lines_dirty = true;
+        }
+        if parsed_road_z_slab == Some(true) {
+            let min_b = self.cloud.bounds.min_local;
+            let max_b = self.cloud.bounds.max_local;
+            let z = self.camera.target.z.clamp(min_b[2], max_b[2]);
+            self.slice.min = [min_b[0], min_b[1], (z - 0.45).max(min_b[2])];
+            self.slice.max = [max_b[0], max_b[1], (z + 0.65).min(max_b[2])];
+            self.slice.enabled = true;
+            self.profile_sync_3d = false;
+            lines_dirty = true;
         }
         if let Some(hc) = parsed_highlight {
             self.highlight_class = hc;

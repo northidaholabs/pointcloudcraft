@@ -254,6 +254,8 @@ impl PccApp {
                     use_compute_raster: self.compute_raster,
                     z_min: self.cloud.bounds.min_local[2],
                     z_max: self.cloud.bounds.max_local[2],
+                    intensity_min: self.intensity_range[0],
+                    intensity_max: self.intensity_range[1],
                     slice: self.slice,
                 };
 

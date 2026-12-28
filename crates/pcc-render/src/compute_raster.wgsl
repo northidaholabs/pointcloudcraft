@@ -14,8 +14,8 @@ struct Uniforms {
     slice_min: vec4<f32>,
     slice_max: vec4<f32>,
     class_mask: u32,
-    _pad1: u32,
-    _pad2: u32,
+    intensity_min: f32,
+    intensity_max: f32,
     _pad3: u32,
 };
 
@@ -158,7 +158,9 @@ fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (u.color_mode == 0u) {
         base_color = rgba.rgb;
     } else if (u.color_mode == 1u) {
-        let v = clamp(intensity, 0.05, 1.0);
+        let span = max(u.intensity_max - u.intensity_min, 0.001);
+        let t = clamp((intensity - u.intensity_min) / span, 0.0, 1.0);
+        let v = mix(0.05, 1.0, t);
         base_color = vec3<f32>(v, v, v);
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
