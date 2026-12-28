@@ -251,7 +251,12 @@ impl PccApp {
 
                     let mut clicked_idx = None;
                     let mut visible_qa_count = 0usize;
-                    let scroll_h = (ui.available_height() - 52.0).max(72.0);
+                    let footer_reserve = if self.inline_edit.modify_open {
+                        184.0
+                    } else {
+                        88.0
+                    };
+                    let scroll_h = (ui.available_height() - footer_reserve).max(72.0);
                     let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
                     egui::ScrollArea::vertical()
                         .id_salt("pcc_qa_scroll")
