@@ -1,5 +1,6 @@
 use crate::profile::{
-    format_profile_grid_label, format_profile_station_label, format_world_z_label,
+    compute_profile_grid_steps, format_profile_grid_legend, format_profile_station_label,
+    format_world_z_label,
     grid_start_aligned,
 };
 use crate::theme;
@@ -22,6 +23,22 @@ impl PccApp {
             .min_height(140.0)
             .frame(panel_frame)
             .show(ctx, |ui| {
+                let sample = self.get_or_update_profile(4_500);
+                let c_min = sample.cross_min - 1.0;
+                let c_max = (sample.cross_max + 1.0).max(c_min + 2.0);
+                let z_min = if self.slice.enabled {
+                    self.slice.min[2] - 0.5
+                } else {
+                    self.cloud.bounds.min_local[2] - 0.5
+                };
+                let z_max = if self.slice.enabled {
+                    (self.slice.max[2] + 0.5).max(z_min + 2.0)
+                } else {
+                    (self.cloud.bounds.max_local[2] + 0.5).max(z_min + 2.0)
+                };
+                let (c_step, c_major, z_step, z_major) =
+                    compute_profile_grid_steps(c_max - c_min, z_max - z_min);
+
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("2D CROSS-SECTION PROFILE")
@@ -40,9 +57,15 @@ impl PccApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(format_profile_grid_label(&self.cloud.crs.units))
-                                .small()
-                                .color(theme::TEXT_MUTED),
+                            egui::RichText::new(format_profile_grid_legend(
+                                c_step,
+                                c_major,
+                                z_step,
+                                z_major,
+                                &self.cloud.crs.units,
+                            ))
+                            .small()
+                            .color(theme::TEXT_MUTED),
                         );
                     });
                 });
@@ -60,20 +83,6 @@ impl PccApp {
                     let painter = cols[0].painter_at(canvas_rect);
                     painter.rect_filled(canvas_rect, 6.0, theme::VOID_CANVAS);
 
-                    let sample = self.get_or_update_profile(4_500);
-                    let c_min = sample.cross_min - 1.0;
-                    let c_max = (sample.cross_max + 1.0).max(c_min + 2.0);
-                    let z_min = if self.slice.enabled {
-                        self.slice.min[2] - 0.5
-                    } else {
-                        self.cloud.bounds.min_local[2] - 0.5
-                    };
-                    let z_max = if self.slice.enabled {
-                        (self.slice.max[2] + 0.5).max(z_min + 2.0)
-                    } else {
-                        (self.cloud.bounds.max_local[2] + 0.5).max(z_min + 2.0)
-                    };
-
                     let to_screen = |c: f32, z: f32| -> egui::Pos2 {
                         let tx = (c - c_min) / (c_max - c_min).max(0.1);
                         let ty = 1.0 - (z - z_min) / (z_max - z_min).max(0.1);
@@ -83,11 +92,8 @@ impl PccApp {
                         )
                     };
 
-                    // Draw Major (every 5th step, or 10 units at step=1) and Minor grid lines,
+                    // Draw Major and Minor grid lines using the exact intervals shown in the header,
                     // clamped to <= 200 lines per axis so huge bounds can never hang the UI.
-                    let c_span = (c_max - c_min).max(1.0);
-                    let c_step = (c_span / 150.0).ceil().max(1.0) as i32;
-                    let c_major = if c_step == 1 { 10 } else { c_step * 5 };
                     let c_start = grid_start_aligned(c_min, c_step);
                     let c_end = c_max.ceil() as i32;
                     let mut ci = c_start;
@@ -116,9 +122,6 @@ impl PccApp {
                         ci = ci.saturating_add(c_step);
                         drawn += 1;
                     }
-                    let z_span = (z_max - z_min).max(1.0);
-                    let z_step = (z_span / 150.0).ceil().max(1.0) as i32;
-                    let z_major = if z_step == 1 { 5 } else { z_step * 5 };
                     let z_start = grid_start_aligned(z_min, z_step);
                     let z_end = z_max.ceil() as i32;
                     let mut zi = z_start;

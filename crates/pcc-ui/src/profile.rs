@@ -29,10 +29,39 @@ pub(crate) fn format_profile_station_label(center_x: f32, depth: f32, units: &st
     }
 }
 
-pub(crate) fn format_profile_grid_label(units: &str) -> String {
-    match clean_units(units) {
-        Some(u) => format!("Major grid: 10 {} · Minor grid: 1 {}", u, u),
-        None => "Major grid: 10 · Minor grid: 1".to_string(),
+
+/// Compute horizontal (X/cross) and vertical (Z) grid minor/major spacing matching the profile renderer.
+pub(crate) fn compute_profile_grid_steps(c_span: f32, z_span: f32) -> (i32, i32, i32, i32) {
+    let c_step = (c_span.max(1.0) / 150.0).ceil().max(1.0) as i32;
+    let c_major = if c_step == 1 { 10 } else { c_step * 5 };
+    let z_step = (z_span.max(1.0) / 150.0).ceil().max(1.0) as i32;
+    let z_major = if z_step == 1 { 5 } else { z_step * 5 };
+    (c_step, c_major, z_step, z_major)
+}
+
+pub(crate) fn format_profile_grid_legend(
+    c_step: i32,
+    c_major: i32,
+    z_step: i32,
+    z_major: i32,
+    units: &str,
+) -> String {
+    let trimmed = units.trim();
+    let unit_suffix = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        String::new()
+    } else {
+        format!(" {}", trimmed)
+    };
+    if c_major == z_major && c_step == z_step {
+        format!(
+            "Major grid: {}{} · Minor grid: {}{}",
+            c_major, unit_suffix, c_step, unit_suffix
+        )
+    } else {
+        format!(
+            "Grid X: {}/{}{} · Z: {}/{}{}",
+            c_major, c_step, unit_suffix, z_major, z_step, unit_suffix
+        )
     }
 }
 
@@ -486,31 +515,32 @@ mod tests {
         assert_eq!(format_world_z_label(684.0, 0, ""), "684");
         assert_eq!(format_world_z_label(650.0, 5, "m"), "655 m");
         assert_eq!(format_world_z_label(650.0, 5, "us-ft"), "655 us-ft");
+        assert_eq!(format_profile_station_label(-28.0, 2.0, "unknown"), "Station X = -28.0 · Depth 2.0");
+        assert_eq!(format_profile_station_label(-28.0, 2.0, "m"), "Station X = -28.0 m · Depth 2.0 m");
+    }
 
+    #[test]
+    fn profile_grid_legend_matches_actual_computed_steps() {
+        let (cs, cm, zs, zm) = compute_profile_grid_steps(80.0, 20.0);
+        assert_eq!((cs, cm, zs, zm), (1, 10, 1, 5));
         assert_eq!(
-            format_profile_station_label(-28.0, 2.0, "unknown"),
-            "Station X = -28.0 · Depth 2.0"
+            format_profile_grid_legend(cs, cm, zs, zm, "m"),
+            "Grid X: 10/1 m · Z: 5/1 m"
         );
         assert_eq!(
-            format_profile_station_label(-28.0, 2.0, ""),
-            "Station X = -28.0 · Depth 2.0"
-        );
-        assert_eq!(
-            format_profile_station_label(-28.0, 2.0, "m"),
-            "Station X = -28.0 m · Depth 2.0 m"
+            format_profile_grid_legend(cs, cm, zs, zm, "unknown"),
+            "Grid X: 10/1 · Z: 5/1"
         );
 
+        let (cs2, cm2, zs2, zm2) = compute_profile_grid_steps(400.0, 400.0);
+        assert_eq!((cs2, cm2, zs2, zm2), (3, 15, 3, 15));
         assert_eq!(
-            format_profile_grid_label("unknown"),
-            "Major grid: 10 · Minor grid: 1"
+            format_profile_grid_legend(cs2, cm2, zs2, zm2, "us-ft"),
+            "Major grid: 15 us-ft · Minor grid: 3 us-ft"
         );
         assert_eq!(
-            format_profile_grid_label(""),
-            "Major grid: 10 · Minor grid: 1"
-        );
-        assert_eq!(
-            format_profile_grid_label("us-ft"),
-            "Major grid: 10 us-ft · Minor grid: 1 us-ft"
+            format_profile_grid_legend(cs2, cm2, zs2, zm2, ""),
+            "Major grid: 15 · Minor grid: 3"
         );
     }
 }
