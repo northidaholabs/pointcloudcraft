@@ -84,10 +84,23 @@ impl PccApp {
         }
         let mut qa_changed = false;
         match key {
-            egui::Key::Num1 => self.color_mode = ColorMode::Rgb,
+            egui::Key::Num1 => {
+                if self.cloud.has_rgb {
+                    self.color_mode = ColorMode::Rgb;
+                } else {
+                    self.status_msg = "RGB lens unavailable: scan has no RGB channels".into();
+                }
+            }
             egui::Key::Num2 => self.color_mode = ColorMode::Intensity,
             egui::Key::Num3 => self.color_mode = ColorMode::Elevation,
-            egui::Key::Num4 => self.color_mode = ColorMode::AsprsClass,
+            egui::Key::Num4 => {
+                if self.cloud.has_classifications {
+                    self.color_mode = ColorMode::AsprsClass;
+                } else {
+                    self.status_msg =
+                        "ASPRS lens unavailable: scan has no ASPRS classifications".into();
+                }
+            }
             egui::Key::OpenBracket => self.step_profile(-self.profile_step),
             egui::Key::CloseBracket => self.step_profile(self.profile_step),
             egui::Key::F => {
@@ -200,13 +213,22 @@ impl PccApp {
             self.refresh_lines();
             self.status_msg = "Loaded built-in demo road corridor".into();
         } else if c == "color:rgb" {
-            self.color_mode = ColorMode::Rgb;
+            if self.cloud.has_rgb {
+                self.color_mode = ColorMode::Rgb;
+            } else {
+                self.status_msg = "RGB lens unavailable: scan has no RGB channels".into();
+            }
         } else if c == "color:intensity" {
             self.color_mode = ColorMode::Intensity;
         } else if c == "color:elevation" {
             self.color_mode = ColorMode::Elevation;
         } else if c == "color:asprs" {
-            self.color_mode = ColorMode::AsprsClass;
+            if self.cloud.has_classifications {
+                self.color_mode = ColorMode::AsprsClass;
+            } else {
+                self.status_msg =
+                    "ASPRS lens unavailable: scan has no ASPRS classifications".into();
+            }
         } else if c == "measure" {
             self.measure_mode = !self.measure_mode;
             if self.measure_mode {

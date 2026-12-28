@@ -793,6 +793,22 @@ mod tests {
             .unwrap();
         assert_eq!(clear["result"]["updated"], true);
         assert_eq!(app.highlight_class, None);
+
+        // Unavailable lenses must be rejected atomically without mutating color_mode.
+        app.cloud.has_classifications = false;
+        app.color_mode = ColorMode::Intensity;
+        let bad_asprs = app
+            .handle_control_rpc(json!(9), "pcc.view", &json!({"lens": "asprs"}))
+            .unwrap();
+        assert_eq!(bad_asprs["error"]["code"], -32602);
+        assert_eq!(app.color_mode, ColorMode::Intensity);
+
+        app.cloud.has_rgb = false;
+        let bad_rgb = app
+            .handle_control_rpc(json!(10), "pcc.view", &json!({"lens": "rgb"}))
+            .unwrap();
+        assert_eq!(bad_rgb["error"]["code"], -32602);
+        assert_eq!(app.color_mode, ColorMode::Intensity);
         assert!(app.agent_toast.is_some());
 
         // External AI activity indicator (`pcc.activity`) binds cloud_name, refreshes heartbeat,

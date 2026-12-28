@@ -29,10 +29,26 @@ impl PccApp {
         let parsed_lens = match params.get("lens") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
-                "rgb" => Some(ColorMode::Rgb),
+                "rgb" => {
+                    if !self.cloud.has_rgb {
+                        return err(
+                            -32602,
+                            "Lens 'rgb' is unavailable: scan has no RGB channels",
+                        );
+                    }
+                    Some(ColorMode::Rgb)
+                }
                 "intensity" => Some(ColorMode::Intensity),
                 "elevation" => Some(ColorMode::Elevation),
-                "asprs" => Some(ColorMode::AsprsClass),
+                "asprs" => {
+                    if !self.cloud.has_classifications {
+                        return err(
+                            -32602,
+                            "Lens 'asprs' is unavailable: scan has no ASPRS classifications",
+                        );
+                    }
+                    Some(ColorMode::AsprsClass)
+                }
                 _ => {
                     return err(
                         -32602,
