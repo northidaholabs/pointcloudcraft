@@ -4,6 +4,8 @@ use glam::DVec3;
 use pcc_core::{DxfPoint3d, DxfPolyline3d};
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashSet;
+
 pub(crate) const PROFILE_SNAP_RADIUS_PX: f32 = 12.0;
 const DXF_SNAP_BIAS_PX: f32 = 3.0;
 
@@ -158,6 +160,9 @@ pub(crate) fn clip_2d_to_rect(
     r: egui::Rect,
 ) -> Option<(egui::Pos2, egui::Pos2)> {
     let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
     let mut t0 = 0.0f32;
     let mut t1 = 1.0f32;
     for (start, delta, lo, hi) in [
@@ -193,14 +198,19 @@ fn in_window(local: [f32; 3], win: &ProfileWindow) -> bool {
         && local[2] <= win.z1
 }
 
-fn has_near_marker(markers: &[ProfileDxfMarker], layer: &str, w: [f64; 3], kind: &str) -> bool {
-    markers.iter().any(|m| {
-        m.kind == kind
-            && m.layer == layer
-            && (m.world_xyz[0] - w[0]).abs() < 1e-4
-            && (m.world_xyz[1] - w[1]).abs() < 1e-4
-            && (m.world_xyz[2] - w[2]).abs() < 1e-4
-    })
+#[inline]
+fn quant_key(
+    layer: &str,
+    kind: &'static str,
+    w: [f64; 3],
+) -> (String, &'static str, i64, i64, i64) {
+    (
+        layer.to_string(),
+        kind,
+        (w[0] * 1e4).round() as i64,
+        (w[1] * 1e4).round() as i64,
+        (w[2] * 1e4).round() as i64,
+    )
 }
 
 /// Clip 3D DXF polylines & points into the active 2D cross-section slab, producing
@@ -213,6 +223,7 @@ pub(crate) fn extract_profile_dxf_overlay(
     points: &[DxfPoint3d],
 ) -> ProfileDxfOverlay {
     let mut overlay = ProfileDxfOverlay::default();
+    let mut seen: HashSet<(String, &'static str, i64, i64, i64)> = HashSet::new();
     let to_cross = |l: [f32; 3]| -> f32 {
         if win.use_x_as_cross_track {
             l[0]
@@ -225,7 +236,7 @@ pub(crate) fn extract_profile_dxf_overlay(
         let Some(local) = to_local_checked(pt.pos, origin_world) else {
             continue;
         };
-        if in_window(local, win) && !has_near_marker(&overlay.markers, &pt.layer, pt.pos, "point") {
+        if in_window(local, win) && seen.insert(quant_key(&pt.layer, "point", pt.pos)) {
             overlay.markers.push(ProfileDxfMarker {
                 layer: pt.layer.clone(),
                 kind: "point",
@@ -295,7 +306,7 @@ pub(crate) fn extract_profile_dxf_overlay(
                     ];
                     if let Some(l_pierce) = to_local_checked(w_pierce, origin_world) {
                         if in_window(l_pierce, win)
-                            && !has_near_marker(&overlay.markers, &pl.layer, w_pierce, "pierce")
+                            && seen.insert(quant_key(&pl.layer, "pierce", w_pierce))
                         {
                             overlay.markers.push(ProfileDxfMarker {
                                 layer: pl.layer.clone(),
@@ -315,8 +326,8 @@ pub(crate) fn extract_profile_dxf_overlay(
                 continue;
             };
             if in_window(local, win)
-                && !has_near_marker(&overlay.markers, &pl.layer, w, "pierce")
-                && !has_near_marker(&overlay.markers, &pl.layer, w, "vertex")
+                && !seen.contains(&quant_key(&pl.layer, "pierce", w))
+                && seen.insert(quant_key(&pl.layer, "vertex", w))
             {
                 overlay.markers.push(ProfileDxfMarker {
                     layer: pl.layer.clone(),
@@ -538,7 +549,7 @@ mod tests {
             .iter()
             .find(|m| m.kind == "pierce" && m.layer == "CURB")
             .unwrap();
-        // Curb hits y=5.0 at x=-10.0 (Wait: local x=-20..20, y=2..6 -> y=5 at t=0.75 -> x=10, z=0.3).
+        // Curb (local x=-20..20, y=2..6, z=0..0.4) hits y=5.0 at t=0.75 -> x=10, z=0.3.
         assert!((y_pierce.cross - 10.0).abs() < 1e-4);
         assert!((y_pierce.world_xyz[1] - 2005.0).abs() < 1e-6);
         assert!((y_pierce.world_xyz[2] - 500.3).abs() < 1e-6);

@@ -478,7 +478,7 @@ impl PccApp {
                 .map(|g| format!(" · {:.1}%", g))
                 .unwrap_or_default();
             let hud = format!(
-                "ΔZ {:+.3}{} · {} {:.3}{} · Slope {:.3}{}{}",
+                "ΔZ {:+.3}{} · {} {:.3}{} · Slope Dist {:.3}{}{}",
                 m.d_z,
                 units,
                 cross_lbl,
@@ -553,12 +553,24 @@ mod tests {
         let d_z = res["result"]["measurement"]["d_z"].as_f64().unwrap();
         assert!((d_z - (-0.15)).abs() < 1e-5);
 
-        // show_dxf=false reports overlay count 0 and does not snap.
+        // show_dxf=false reports overlay count 0 and disables DXF snapping in pcc.measure.
         app.profile_measure.show_dxf = false;
         let st_off = app
             .handle_control_rpc(json!(2), "pcc.state", &json!({}))
             .unwrap();
         assert_eq!(st_off["result"]["profile_dxf_overlay_count"], 0);
+        let no_snap_res = app
+            .handle_control_rpc(
+                json!(20),
+                "pcc.measure",
+                &json!({
+                    "profile_slice": true,
+                    "profile_p1": [4.0, 0.24],
+                    "profile_p2": [4.05, 0.10],
+                }),
+            )
+            .unwrap();
+        assert_eq!(no_snap_res["result"]["measurement"]["a_source"], "Manual");
         app.profile_measure.show_dxf = true;
 
         // Invalid calls must be atomic (do not mutate measure_mode, dxf_snap, or points).

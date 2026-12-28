@@ -246,6 +246,14 @@ impl PccApp {
             Ok(v) => v,
             Err(m) => return err(-32602, &m),
         };
+        if req_clear_profile
+            && (params.get("profile_p1").is_some() || params.get("profile_p2").is_some())
+        {
+            return err(
+                -32602,
+                "Invalid params: cannot combine 'clear_profile_measure' with profile_p1/profile_p2",
+            );
+        }
         if req_clear && req_clear_profile {
             self.measure_points.clear();
             self.profile_measure.points.clear();
