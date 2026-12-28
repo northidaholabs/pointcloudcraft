@@ -21,6 +21,15 @@ const STANDARD_SURVEY_LAYERS: &[&str] = &[
     "FENCE",
 ];
 
+pub(crate) fn format_qa_card_title(flag_id: &str, layer: &str) -> String {
+    let id = flag_id.trim();
+    if id.is_empty() {
+        layer.to_string()
+    } else {
+        format!("{} · {}", id, layer)
+    }
+}
+
 impl PccApp {
     pub(crate) fn draw_review_panel(&mut self, ctx: &egui::Context) {
         if !self.show_qa {
@@ -277,9 +286,12 @@ impl PccApp {
                                                 .color(color),
                                         );
                                         ui.label(
-                                            egui::RichText::new(&flag.layer)
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
+                                            egui::RichText::new(format_qa_card_title(
+                                                &flag.id,
+                                                &flag.layer,
+                                            ))
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -687,5 +699,17 @@ impl PccApp {
                     });
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_qa_card_title;
+
+    #[test]
+    fn qa_card_title_includes_flag_id_when_present() {
+        assert_eq!(format_qa_card_title("QA-005", "POLE"), "QA-005 · POLE");
+        assert_eq!(format_qa_card_title("", "POLE"), "POLE");
+        assert_eq!(format_qa_card_title("   ", "SIGN"), "SIGN");
     }
 }
