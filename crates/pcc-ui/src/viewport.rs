@@ -355,19 +355,29 @@ pub(crate) fn clean_units(units: &str) -> Option<&str> {
     }
 }
 
+fn crs_label_has_unit_suffix(crs_label: &str, unit: &str) -> bool {
+    let label = crs_label.trim().to_ascii_lowercase();
+    let unit = unit.trim().to_ascii_lowercase();
+    if label.is_empty() || unit.is_empty() {
+        return false;
+    }
+    label.ends_with(&format!("({unit})"))
+}
+
 pub(crate) fn format_top_bar_cloud_badge(
     point_count: usize,
     crs_label: &str,
     crs_units: &str,
 ) -> String {
+    let label = crs_label.trim();
     match clean_units(crs_units) {
-        Some(u) => format!(
+        Some(u) if !crs_label_has_unit_suffix(label, u) => format!(
             "{} pts · {} {}",
             format_compact_count(point_count),
-            crs_label,
+            label,
             u
         ),
-        None => format!("{} pts · {}", format_compact_count(point_count), crs_label),
+        _ => format!("{} pts · {}", format_compact_count(point_count), label),
     }
 }
 
@@ -522,6 +532,30 @@ mod tests {
         assert_eq!(
             format_top_bar_cloud_badge(1_200_000, "EPSG:2243", "us-ft"),
             "1.2M pts · EPSG:2243 us-ft"
+        );
+    }
+
+    #[test]
+    fn top_bar_cloud_badge_does_not_duplicate_unit_suffix() {
+        assert_eq!(
+            format_top_bar_cloud_badge(
+                1_200_000,
+                "NAD83(2011) / UTM zone 11N + NAVD88 height - Geoid12B (m)",
+                "m"
+            ),
+            "1.2M pts · NAD83(2011) / UTM zone 11N + NAVD88 height - Geoid12B (m)"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(500, "NAD83 / UTM 11N (M)", "m"),
+            "500 pts · NAD83 / UTM 11N (M)"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(500, "NAD83 / UTM 11N (m) ", "m"),
+            "500 pts · NAD83 / UTM 11N (m)"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(135_000, "Local Metric (Demo Corridor)", "m"),
+            "135.0k pts · Local Metric (Demo Corridor) m"
         );
     }
 
