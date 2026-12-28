@@ -16,8 +16,15 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 
 | Priority | Gap | Surveyor Workflow & Impact |
 |---:|---|---|
-| 1 | **True Orthographic projection toggle (`O` / `Top Ortho`)** | Perspective distortion tilts tall poles and slightly offsets curb edges away from viewport center during planimetric QA. |
-| 2 | **Statistical Outlier Removal (SOR) / Noise-Class (`7`, `18`) 1-click hide** | Multi-pass urban MLS scans carry atmospheric spray, multipath, and moving-car ghost points that add visual static. |
-| 3 | **DXF overlay + click-to-measure inside the 2D Cross-Section pane** | Checking curb flowline elevation error is fastest by snapping directly to the DXF vertex inside the vertical slice pane. |
-| 4 | **Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`)** | Faded paint markings and wet asphalt separate faster under perceptually uniform ramps than plain grayscale. |
-| 5 | **1-click `Ground + Road` (`2, 11`) class isolation preset in top bar** | Eliminates opening the `Classes` dropdown on every corridor tile when inspecting pavement markings and curb lines. |
+| 1 | **Inline `Modify / Edit` inside `QA Flags` review and on point assets (`POLE`, `SIGN`, `SIGNAL`)** | Achieves Accept / Reject / Modify QA parity with Mach9, TopoDOT, and LiDAR360; lets drafters fix ~80%-right AI hits in place instead of Reject + redraw, feeding cleaner corrected ground truth into Local Adapt. |
+| 2 | **True Orthographic projection toggle (`O` / `Top Ortho`)** | Perspective distortion tilts tall poles and slightly offsets curb edges away from viewport center during planimetric QA. |
+| 3 | **Statistical Outlier Removal (SOR) / Noise-Class (`7`, `18`) 1-click hide** | Multi-pass urban MLS scans carry atmospheric spray, multipath, and moving-car ghost points that add visual static. |
+| 4 | **DXF overlay + click-to-measure inside the 2D Cross-Section pane** | Checking curb flowline elevation error is fastest by snapping directly to the DXF vertex inside the vertical slice pane. |
+| 5 | **Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`)** | Faded paint markings and wet asphalt separate faster under perceptually uniform ramps than plain grayscale. |
+| 6 | **1-click `Ground + Road` (`2, 11`) class isolation preset in top bar** | Eliminates opening the `Classes` dropdown on every corridor tile when inspecting pavement markings and curb lines. |
+
+### Inline QA Modify / Edit Scope
+
+- **Gap:** Inline **Modify / Edit** directly inside `QA Flags` review and on point assets (`POLE`, `SIGN`, `SIGNAL`): 1-click **Move/Nudge** on the point cloud, **Reclassify (`POLE <-> SIGN <-> SIGNAL`)**, and **direct 3D vertex drag** on flagged polylines.
+- **Existing foundation:** `All Features` already supports Layer reassign, `Del Vtx`, `Split`, `Join`, `+Point (P)`, and `move_vertex` via RPC.
+- **Surveyor Workflow & Impact:** Achieves Accept / Reject / Modify QA parity with Mach9, TopoDOT, and LiDAR360. When an AI hit is ~80% right (pole shifted ~15 cm, sign mislabeled as a pole, curb clipped by a parked car), drafters fix it in place instead of Reject + redraw — and feed cleaner corrected ground-truth geometry into Local Adapt.
