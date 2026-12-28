@@ -30,6 +30,14 @@ pub(crate) fn format_qa_card_title(flag_id: &str, layer: &str) -> String {
     }
 }
 
+pub(crate) const VERIFY_ACTION_LABEL: &str = "+ Verify (A)";
+pub(crate) const QA_SHORTCUT_HINT: &str =
+    "[A] Verify · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point";
+
+pub(crate) fn qa_actions_enabled(visible_flag_count: usize) -> bool {
+    visible_flag_count > 0
+}
+
 impl PccApp {
     pub(crate) fn draw_review_panel(&mut self, ctx: &egui::Context) {
         if !self.show_qa {
@@ -231,21 +239,27 @@ impl PccApp {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(
-                            "[A] Accept · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point",
-                        )
-                        .small()
-                        .color(theme::TEXT_MUTED),
+                        egui::RichText::new(QA_SHORTCUT_HINT)
+                            .small()
+                            .color(theme::TEXT_MUTED),
                     );
                     ui.separator();
 
                     let mut clicked_idx = None;
+                    let mut visible_qa_count = 0usize;
                     let scroll_h = (ui.available_height() - 52.0).max(72.0);
                     let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
                     egui::ScrollArea::vertical()
                         .id_salt("pcc_qa_scroll")
                         .max_height(scroll_h)
                         .show(ui, |ui| {
+                            if self.qa_queue.flags.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No QA flags to review.")
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
                             for (idx, flag) in self.qa_queue.flags.iter().enumerate() {
                                 if !qa_flag_is_visible(
                                     flag,
@@ -254,6 +268,7 @@ impl PccApp {
                                 ) {
                                     continue;
                                 }
+                                visible_qa_count += 1;
                                 let selected = idx == self.qa_queue.active_index;
                                 let (badge, color) = match flag.status {
                                     QaStatus::Pending => ("PENDING", theme::ACCENT_AMBER),
@@ -331,13 +346,17 @@ impl PccApp {
                     }
 
                     ui.separator();
+                    let can_act = qa_actions_enabled(visible_qa_count);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(theme::accent_button(
-                                "+ Accept (A)",
-                                theme::EMERALD_SOLID,
-                                theme::TEXT_PRIMARY,
-                            ))
+                            .add_enabled(
+                                can_act,
+                                theme::accent_button(
+                                    VERIFY_ACTION_LABEL,
+                                    theme::EMERALD_SOLID,
+                                    theme::TEXT_PRIMARY,
+                                ),
+                            )
                             .clicked()
                             && self.set_active_qa_status_with_undo(QaStatus::Accepted)
                         {
@@ -345,11 +364,14 @@ impl PccApp {
                             self.focus_active_qa();
                         }
                         if ui
-                            .add(theme::accent_button(
-                                "x Reject (R)",
-                                theme::ROSE_SOLID,
-                                theme::TEXT_PRIMARY,
-                            ))
+                            .add_enabled(
+                                can_act,
+                                theme::accent_button(
+                                    "x Reject (R)",
+                                    theme::ROSE_SOLID,
+                                    theme::TEXT_PRIMARY,
+                                ),
+                            )
                             .clicked()
                             && self.set_active_qa_status_with_undo(QaStatus::Rejected)
                         {
@@ -704,12 +726,21 @@ impl PccApp {
 
 #[cfg(test)]
 mod tests {
-    use super::format_qa_card_title;
+    use super::{format_qa_card_title, qa_actions_enabled, QA_SHORTCUT_HINT, VERIFY_ACTION_LABEL};
 
     #[test]
     fn qa_card_title_includes_flag_id_when_present() {
         assert_eq!(format_qa_card_title("QA-005", "POLE"), "QA-005 · POLE");
         assert_eq!(format_qa_card_title("", "POLE"), "POLE");
         assert_eq!(format_qa_card_title("   ", "SIGN"), "SIGN");
+    }
+
+    #[test]
+    fn qa_actions_disabled_when_empty_and_labels_use_verify() {
+        assert!(!qa_actions_enabled(0));
+        assert!(qa_actions_enabled(1));
+        assert!(qa_actions_enabled(5));
+        assert_eq!(VERIFY_ACTION_LABEL, "+ Verify (A)");
+        assert!(QA_SHORTCUT_HINT.contains("[A] Verify"));
     }
 }
