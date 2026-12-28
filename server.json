@@ -1,8 +1,8 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
-  "name": "com.northidaholabs/pointcloudcraft",
-  "description": "Native Rust + wgpu 3D point-cloud viewer and CAD QA workbench with stdio MCP control, 2D slicing, batch queue, and SHA-256 receipts.",
-  "status": "active",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.northidaholabs/pointcloudcraft",
+  "title": "PointCloudCraft",
+  "description": "Native Rust 3D point-cloud viewer and CAD QA workbench with stdio MCP and 2D slicing.",
   "repository": {
     "url": "https://github.com/northidaholabs/pointcloudcraft",
     "source": "github"
