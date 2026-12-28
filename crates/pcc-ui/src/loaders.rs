@@ -70,6 +70,7 @@ impl PccApp {
                 self.class_mask = u32::MAX;
                 self.class_counts = compute_class_counts(&c.points);
                 self.measure_points.clear();
+                self.profile_measure.clear_for_new_cloud();
                 self.draft_active.clear();
                 self.drafted_polylines.clear();
                 self.added_points.clear();
@@ -154,6 +155,7 @@ impl PccApp {
                     self.class_mask = u32::MAX;
                     self.class_counts = [0usize; 32];
                     self.measure_points.clear();
+                    self.profile_measure.clear_for_new_cloud();
                     self.draft_active.clear();
                     self.drafted_polylines.clear();
                     self.added_points.clear();

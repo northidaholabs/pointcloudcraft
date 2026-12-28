@@ -490,3 +490,29 @@ fn mcp_report_bug_stdio_e2e_writes_redacted_bundle() {
     assert!(saved.contains("\"raw_cloud_included\": false"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_tools_list_advertises_profile_measure_params() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }).to_string(),
+    ];
+    let resps = run_mcp_session(&reqs, &[]);
+    let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
+    let measure = tools
+        .iter()
+        .find(|t| t["name"] == "pcc_measure")
+        .expect("pcc_measure present");
+    let props = measure["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties object");
+    for key in [
+        "profile_slice",
+        "profile_p1",
+        "profile_p2",
+        "snap_dxf",
+        "clear_profile_measure",
+    ] {
+        assert!(props.contains_key(key), "pcc_measure missing {}", key);
+    }
+}

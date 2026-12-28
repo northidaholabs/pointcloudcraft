@@ -99,10 +99,9 @@ impl PccApp {
                 if let Some(m) = state.as_object_mut() {
                     m.insert("slice_min".into(), json!(self.slice.min));
                     m.insert("slice_max".into(), json!(self.slice.max));
-                    m.insert(
-                        "has_classifications".into(),
-                        json!(self.cloud.has_classifications),
-                    );
+                    let hc = self.cloud.has_classifications;
+                    m.insert("has_classifications".into(), json!(hc));
+                    self.extend_state_with_profile_measure(m);
                 }
                 ok(state)
             }

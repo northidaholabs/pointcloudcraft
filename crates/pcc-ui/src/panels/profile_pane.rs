@@ -155,7 +155,7 @@ impl PccApp {
                     }
 
                     // Plot sampled cross-section points
-                    for pt in sample.points {
+                    for pt in &sample.points {
                         let sp = to_screen(pt.cross, pt.z);
                         if canvas_rect.contains(sp) {
                             painter.circle_filled(
@@ -165,6 +165,15 @@ impl PccApp {
                             );
                         }
                     }
+
+                    // Overlay clipped DXF breaklines/piercings and interactive curb dZ measure.
+                    self.draw_profile_dxf_and_measure(
+                        &cols[0],
+                        &painter,
+                        canvas_rect,
+                        to_screen,
+                        &sample,
+                    );
 
                     // Border frame
                     painter.rect_stroke(
@@ -218,6 +227,18 @@ impl PccApp {
                         }
                         if ui.button("Next (]) >").clicked() {
                             self.step_profile(self.profile_step);
+                        }
+                    });
+                    ctrl.horizontal(|ui| {
+                        ui.checkbox(&mut self.profile_measure.show_dxf, "DXF");
+                        if ui
+                            .add_enabled(
+                                !self.profile_measure.points.is_empty(),
+                                egui::Button::new("Clear Meas").small(),
+                            )
+                            .clicked()
+                        {
+                            self.profile_measure.points.clear();
                         }
                     });
                 });

@@ -219,17 +219,57 @@ impl PccApp {
                 "error": { "code": code, "message": msg }
             }))
         };
-        if let Some(m_mode) = params.get("measure_mode").and_then(|v| v.as_bool()) {
+        let opt_bool = |key: &str| -> std::result::Result<Option<bool>, String> {
+            match params.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Bool(b)) => Ok(Some(*b)),
+                Some(_) => Err(format!("Invalid params: '{}' must be a boolean", key)),
+            }
+        };
+        let req_clear = match opt_bool("clear") {
+            Ok(v) => v == Some(true),
+            Err(m) => return err(-32602, &m),
+        };
+        let req_clear_profile = match opt_bool("clear_profile_measure") {
+            Ok(v) => v == Some(true),
+            Err(m) => return err(-32602, &m),
+        };
+        let req_profile_slice = match opt_bool("profile_slice") {
+            Ok(v) => v == Some(true),
+            Err(m) => return err(-32602, &m),
+        };
+        let req_measure_mode = match opt_bool("measure_mode") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        let req_dxf_snap = match opt_bool("dxf_snap") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        if req_clear && req_clear_profile {
+            self.measure_points.clear();
+            self.profile_measure.points.clear();
+            self.refresh_lines();
+            return ok(json!({ "cleared": true, "profile_measure_points": [] }));
+        }
+        if req_clear_profile
+            || req_profile_slice
+            || params.get("profile_p1").is_some()
+            || params.get("profile_p2").is_some()
+        {
+            return self.handle_rpc_profile_measure(id, params);
+        }
+        if let Some(m_mode) = req_measure_mode {
             self.measure_mode = m_mode;
             if m_mode {
                 self.draft_mode = false;
                 self.drop_point_mode = false;
             }
         }
-        if let Some(snap) = params.get("dxf_snap").and_then(|v| v.as_bool()) {
+        if let Some(snap) = req_dxf_snap {
             self.measure_dxf_snap = snap;
         }
-        if params.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+        if req_clear {
             self.measure_points.clear();
             self.refresh_lines();
             return ok(json!({ "cleared": true }));

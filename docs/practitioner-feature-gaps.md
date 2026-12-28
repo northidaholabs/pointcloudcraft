@@ -11,6 +11,7 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 | 1-click `Road Z-Slab` clip-box preset (`-0.45 m .. +0.65 m`) | Hide trees, poles, and overhead clutter during planimetric QA | PR #48 |
 | Sibling `*-asprs-grid.bin` auto-load in `pcc.load_overlay` | Open classified corridor scans immediately without manual class import | PR #48 |
 | `intensity_range`, `edl`, `point_size`, `auto_point_size`, `slice_z`, `road_z_slab` RPC/MCP controls | Script repeatable, low-noise practitioner views via CLI/MCP | PR #48 |
+| DXF overlay + click-to-measure inside 2D Cross-Section pane | Snap directly to DXF curb/breakline piercings or cloud points inside the vertical slice for instant ΔZ / grade% checks | `feat/profile-dxf-overlay-measure` |
 
 ## Open Ranked Gaps
 
@@ -18,6 +19,5 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 |---:|---|---|
 | 1 | **True Orthographic projection toggle (`O` / `Top Ortho`)** | Perspective distortion tilts tall poles and slightly offsets curb edges away from viewport center during planimetric QA. |
 | 2 | **Statistical Outlier Removal (SOR) / Noise-Class (`7`, `18`) 1-click hide** | Multi-pass urban MLS scans carry atmospheric spray, multipath, and moving-car ghost points that add visual static. |
-| 3 | **DXF overlay + click-to-measure inside the 2D Cross-Section pane** | Checking curb flowline elevation error is fastest by snapping directly to the DXF vertex inside the vertical slice pane. |
-| 4 | **Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`)** | Faded paint markings and wet asphalt separate faster under perceptually uniform ramps than plain grayscale. |
-| 5 | **1-click `Ground + Road` (`2, 11`) class isolation preset in top bar** | Eliminates opening the `Classes` dropdown on every corridor tile when inspecting pavement markings and curb lines. |
+| 3 | **Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`)** | Faded paint markings and wet asphalt separate faster under perceptually uniform ramps than plain grayscale. |
+| 4 | **1-click `Ground + Road` (`2, 11`) class isolation preset in top bar** | Eliminates opening the `Classes` dropdown on every corridor tile when inspecting pavement markings and curb lines. |

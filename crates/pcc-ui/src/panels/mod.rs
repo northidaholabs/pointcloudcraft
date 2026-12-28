@@ -4,6 +4,7 @@ pub(crate) mod extract;
 mod hud;
 mod lens;
 pub(crate) mod mcp_connect;
+mod profile_dxf_panel;
 mod profile_pane;
 mod review;
 mod scanner;

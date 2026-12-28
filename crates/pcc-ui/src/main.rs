@@ -7,6 +7,7 @@ mod native_bridge;
 mod palette;
 mod panels;
 mod profile;
+mod profile_dxf;
 mod rpc_actions;
 mod rpc_handlers;
 mod rpc_ui;
@@ -85,6 +86,7 @@ struct PccApp {
     profile_depth: f32,
     profile_step: f32,
     profile_sync_3d: bool,
+    profile_measure: profile_dxf::ProfileMeasureState,
     show_qa: bool,
     qa_queue: QaQueue,
     qa_status_filter: QaStatusFilter,
@@ -270,6 +272,7 @@ impl PccApp {
             profile_depth,
             profile_step: 5.0,
             profile_sync_3d: false,
+            profile_measure: Default::default(),
             show_qa: true,
             qa_queue,
             qa_status_filter: QaStatusFilter::All,
@@ -647,6 +650,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         profile_depth: 2.0,
         profile_step: 5.0,
         profile_sync_3d: false,
+        profile_measure: Default::default(),
         show_qa: true,
         qa_queue: QaQueue::demo_corridor_flags(),
         qa_status_filter: QaStatusFilter::All,

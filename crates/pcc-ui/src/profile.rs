@@ -126,19 +126,30 @@ pub(crate) struct ProfileSample {
 /// always stay live. For axis selection, if a thin slab is cut along Y (`dy < dx * 0.5`),
 /// X is used as cross-track; otherwise Y is cross-track (preventing full-bounds 80×27
 /// boxes from flipping into a long-section).
-pub(crate) fn sample_profile_points(
-    cloud: &PointCloud,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProfileWindow {
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y0: f32,
+    pub(crate) y1: f32,
+    pub(crate) z0: f32,
+    pub(crate) z1: f32,
+    pub(crate) use_x_as_cross_track: bool,
+    pub(crate) center_x: f32,
+}
+
+/// Shared active 2D cross-section slab definition used identically by point sampling
+/// and DXF overlay clipping/piercing so both views stay locked in sync.
+pub(crate) fn active_profile_window(
     slice: &SliceBox,
     center_x: f32,
     depth: f32,
     sync_3d: bool,
-    max_samples: usize,
-) -> ProfileSample {
+) -> ProfileWindow {
     let half = (depth * 0.5).max(0.05);
     let (x0, x1, y0, y1, z0, z1, use_x_as_cross_track) = if slice.enabled && sync_3d {
         let dx = (slice.max[0] - slice.min[0]).abs();
         let dy = (slice.max[1] - slice.min[1]).abs();
-        // Only treat X as cross-track when the user explicitly cut a thin slab in Y.
         let thin_y_slab = dy < dx * 0.5 && dy <= 10.0;
         (
             slice.min[0],
@@ -150,7 +161,6 @@ pub(crate) fn sample_profile_points(
             thin_y_slab,
         )
     } else if slice.enabled {
-        // Left clip box is active independently: intersect station window with clip box.
         (
             (center_x - half).max(slice.min[0]),
             (center_x + half).min(slice.max[0]),
@@ -171,6 +181,45 @@ pub(crate) fn sample_profile_points(
             false,
         )
     };
+    let effective_center = if slice.enabled && sync_3d && !use_x_as_cross_track {
+        (x0 + x1) * 0.5
+    } else if use_x_as_cross_track {
+        (y0 + y1) * 0.5
+    } else if x0 <= x1 {
+        center_x.clamp(x0, x1)
+    } else {
+        center_x
+    };
+    ProfileWindow {
+        x0,
+        x1,
+        y0,
+        y1,
+        z0,
+        z1,
+        use_x_as_cross_track,
+        center_x: effective_center,
+    }
+}
+
+pub(crate) fn sample_profile_points(
+    cloud: &PointCloud,
+    slice: &SliceBox,
+    center_x: f32,
+    depth: f32,
+    sync_3d: bool,
+    max_samples: usize,
+) -> ProfileSample {
+    let win = active_profile_window(slice, center_x, depth, sync_3d);
+    let (x0, x1, y0, y1, z0, z1, use_x_as_cross_track) = (
+        win.x0,
+        win.x1,
+        win.y0,
+        win.y1,
+        win.z0,
+        win.z1,
+        win.use_x_as_cross_track,
+    );
 
     let mut in_window: Vec<ProfilePoint> = Vec::new();
     for p in cloud.points.iter() {
