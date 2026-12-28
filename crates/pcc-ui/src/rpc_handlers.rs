@@ -1,6 +1,7 @@
 use crate::ai_bridge::ExternalAgentActivity;
 use crate::control_server::RPC_SCREENSHOT_TIMEOUT;
 use crate::panels::extract::ExtractTab;
+use crate::viewport::compute_class_counts;
 use crate::workspace::PolylineEditTarget;
 use crate::PccApp;
 use eframe::egui;
@@ -11,7 +12,8 @@ use pcc_core::{
 };
 use pcc_render::ColorMode;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl PccApp {
@@ -53,7 +55,7 @@ impl PccApp {
                     ColorMode::Elevation => "elevation",
                     ColorMode::AsprsClass => "asprs",
                 };
-                ok(json!({
+                let mut state = json!({
                     "cloud_name": self.cloud.name,
                     "is_demo": self.cloud.is_demo,
                     "point_count": self.cloud.points.len(),
@@ -62,6 +64,12 @@ impl PccApp {
                     "active_lens": lens,
                     "highlight_class": self.highlight_class,
                     "class_mask": self.class_mask,
+                    "class_counts": self.class_counts.to_vec(),
+                    "intensity_range": self.intensity_range,
+                    "edl_enabled": self.edl_enabled,
+                    "point_size": self.point_size,
+                    "auto_point_size": self.auto_point_size,
+                    "slice_enabled": self.slice.enabled,
                     "show_grid": self.show_grid,
                     "measure_points": self.measure_points,
                     "drafted_polylines_count": self.drafted_polylines.len(),
@@ -87,7 +95,16 @@ impl PccApp {
                     "native_sensor_profile": self.native_ai.selected_profile.as_str(),
                     "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
                     "qa_flags": self.qa_queue.flags,
-                }))
+                });
+                if let Some(m) = state.as_object_mut() {
+                    m.insert("slice_min".into(), json!(self.slice.min));
+                    m.insert("slice_max".into(), json!(self.slice.max));
+                    m.insert(
+                        "has_classifications".into(),
+                        json!(self.cloud.has_classifications),
+                    );
+                }
+                ok(state)
             }
             "pcc.audit" => {
                 let audit = audit_scan(&self.cloud);
@@ -225,48 +242,111 @@ impl PccApp {
                 }))
             }
             "pcc.load_overlay" => {
-                let dxf_path = params.get("dxf_path").and_then(|v| v.as_str());
-                let qa_path = params.get("qa_json_path").and_then(|v| v.as_str());
-                if dxf_path.is_none() && qa_path.is_none() {
+                // Phase 1: Validate types & parse all inputs before mutating `self` (atomic).
+                let opt_str = |key: &'static str| -> Result<Option<&str>, &'static str> {
+                    match params.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) => Ok(Some(s.as_str())),
+                        Some(_) => Err(key),
+                    }
+                };
+                let (dxf_path, qa_path, asprs_param) = match (
+                    opt_str("dxf_path"),
+                    opt_str("qa_json_path"),
+                    opt_str("asprs_grid_path"),
+                ) {
+                    (Ok(d), Ok(q), Ok(a)) => (d, q, a),
+                    (Err(k), _, _) | (_, Err(k), _) | (_, _, Err(k)) => {
+                        return err(-32602, &format!("Invalid '{}': expected string", k));
+                    }
+                };
+                if dxf_path.is_none() && qa_path.is_none() && asprs_param.is_none() {
                     return err(
                         -32602,
-                        "Invalid params: provide 'dxf_path' and/or 'qa_json_path'",
+                        "Invalid params: provide 'dxf_path', 'qa_json_path', and/or 'asprs_grid_path'",
                     );
                 }
-                let mut poly_count = 0usize;
-                let mut point_count = 0usize;
-                if let Some(p) = dxf_path {
-                    match DxfDocument::from_dxf_path(p) {
-                        Ok(doc) => {
-                            poly_count = doc.polylines.len();
-                            point_count = doc.points.len();
-                            self.overlay_dxf = Some(doc);
-                            self.overlay_hidden_layers.clear();
-                            self.undo_stack.clear();
-                            self.redo_stack.clear();
-                            self.active_feature_id = None;
-                        }
-                        Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
-                    }
+                let parsed_dxf = match dxf_path.map(DxfDocument::from_dxf_path).transpose() {
+                    Ok(v) => v,
+                    Err(e) => return err(-32000, &format!("Failed to load DXF: {}", e)),
+                };
+                let parsed_qa = match qa_path
+                    .map(|p| QaQueue::from_corridor_qa_json(p, self.cloud.origin_world))
+                    .transpose()
+                {
+                    Ok(v) => v,
+                    Err(e) => return err(-32000, &format!("Failed to load QA JSON: {}", e)),
+                };
+                // Skip sibling auto-load when cloud already carries authoritative LAS classifications
+                // (explicit `asprs_grid_path` still overrides).
+                let asprs_path: Option<PathBuf> = match asprs_param {
+                    Some(p) => Some(PathBuf::from(p)),
+                    None if !self.cloud.has_classifications => dxf_path.and_then(|dp| {
+                        let p = Path::new(dp);
+                        let cand = p
+                            .parent()?
+                            .join(format!("{}-asprs-grid.bin", p.file_stem()?.to_str()?));
+                        cand.is_file().then_some(cand)
+                    }),
+                    None => None,
+                };
+                let parsed_grid = match asprs_path
+                    .as_deref()
+                    .map(pcc_core::AsprsGrid::from_path)
+                    .transpose()
+                {
+                    Ok(v) => v,
+                    Err(e) => return err(-32000, &format!("Failed to load ASPRS grid: {}", e)),
+                };
+
+                // Phase 2: Commit all validated state updates together.
+                let (mut poly_count, mut point_count) = (0usize, 0usize);
+                let mut cleared_history = false;
+                if let Some(doc) = parsed_dxf {
+                    poly_count = doc.polylines.len();
+                    point_count = doc.points.len();
+                    self.overlay_dxf = Some(doc);
+                    self.overlay_hidden_layers.clear();
+                    self.active_feature_id = None;
+                    cleared_history = true;
                 }
                 let mut qa_count = self.qa_queue.flags.len();
-                if let Some(p) = qa_path {
-                    match QaQueue::from_corridor_qa_json(p, self.cloud.origin_world) {
-                        Ok(q) => {
-                            qa_count = q.flags.len();
-                            self.qa_queue = q;
-                            self.undo_stack.clear();
-                            self.redo_stack.clear();
-                            self.show_qa = true;
-                        }
-                        Err(e) => return err(-32000, &format!("Failed to load QA JSON: {}", e)),
-                    }
+                if let Some(q) = parsed_qa {
+                    qa_count = q.flags.len();
+                    self.qa_queue = q;
+                    self.show_qa = true;
+                    cleared_history = true;
                 }
+                if cleared_history {
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                }
+                let asprs_classified = match parsed_grid {
+                    Some(grid) => {
+                        let n = pcc_core::apply_asprs_grid_to_cloud(
+                            &mut self.cloud,
+                            &grid,
+                            self.overlay_dxf.as_ref(),
+                        );
+                        self.class_counts = compute_class_counts(&self.cloud.points);
+                        self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+                        self.pending_gpu_lod_rebuild = Some(Arc::clone(&self.cloud.points));
+                        n
+                    }
+                    None => 0,
+                };
                 self.refresh_lines();
-                let msg = format!(
-                    "Loaded CAD overlay ({} lines, {} points, {} QA pins)",
-                    poly_count, point_count, qa_count
-                );
+                let msg = if asprs_classified > 0 {
+                    format!(
+                        "Loaded CAD overlay ({} lines, {} points, {} QA pins, {} pts classified)",
+                        poly_count, point_count, qa_count, asprs_classified
+                    )
+                } else {
+                    format!(
+                        "Loaded CAD overlay ({} lines, {} points, {} QA pins)",
+                        poly_count, point_count, qa_count
+                    )
+                };
                 self.status_msg = msg.clone();
                 self.agent_toast = Some((msg, Instant::now()));
                 ok(json!({
@@ -274,6 +354,7 @@ impl PccApp {
                     "polylines": poly_count,
                     "points": point_count,
                     "qa_flags": qa_count,
+                    "asprs_classified": asprs_classified,
                 }))
             }
             "pcc.activity" => {
@@ -1590,5 +1671,194 @@ mod tests {
             "FENCE"
         );
         let _ = std::fs::remove_file(&dxf_path);
+    }
+
+    #[test]
+    fn rpc_view_practitioner_controls_atomic_and_load_overlay_autoloads_asprs_grid() {
+        let mut app = test_app(false);
+
+        // Invalid intensity_range (min >= max, too narrow gap, or f32-rounded equality) must fail atomically.
+        let bad = app
+            .handle_control_rpc(
+                json!(700),
+                "pcc.view",
+                &json!({"edl": false, "intensity_range": [0.8, 0.2]}),
+            )
+            .unwrap();
+        assert_eq!(bad["error"]["code"], -32602);
+        let bad_tiny = app
+            .handle_control_rpc(
+                json!(7001),
+                "pcc.view",
+                &json!({"intensity_range": [0.9995, 1.0]}),
+            )
+            .unwrap();
+        assert_eq!(bad_tiny["error"]["code"], -32602);
+        let bad_gap = app
+            .handle_control_rpc(
+                json!(7002),
+                "pcc.view",
+                &json!({"intensity_range": [0.50, 0.51]}),
+            )
+            .unwrap();
+        assert_eq!(bad_gap["error"]["code"], -32602);
+        let bad_conflict = app
+            .handle_control_rpc(
+                json!(7003),
+                "pcc.view",
+                &json!({"road_z_slab": true, "sync_3d": false}),
+            )
+            .unwrap();
+        assert_eq!(bad_conflict["error"]["code"], -32602);
+        let bad_slice_combo = app
+            .handle_control_rpc(
+                json!(7004),
+                "pcc.view",
+                &json!({"slice_enabled": false, "slice_z": [0.0, 1.0]}),
+            )
+            .unwrap();
+        assert_eq!(bad_slice_combo["error"]["code"], -32602);
+        assert!(app.edl_enabled);
+        assert_eq!(app.intensity_range, [0.0, 1.0]);
+
+        // Valid practitioner settings apply cleanly; slice_z resets stale profile X/Y band and clamps Z.
+        app.slice.min[0] = -1.0;
+        app.slice.max[0] = 1.0;
+        let ok = app
+            .handle_control_rpc(
+                json!(701),
+                "pcc.view",
+                &json!({
+                    "lens": "intensity",
+                    "intensity_range": [0.2, 0.72],
+                    "edl": false,
+                    "point_size": 3.5,
+                    "auto_point_size": false,
+                    "slice_z": [-1.0, 2.5],
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"]["updated"], true);
+        assert_eq!(app.intensity_range, [0.2, 0.72]);
+        assert!(!app.edl_enabled);
+        assert_eq!(app.point_size, 3.5);
+        assert!(!app.auto_point_size);
+        assert!(app.slice.enabled);
+        assert_eq!(app.slice.min[0], app.cloud.bounds.min_local[0]);
+        assert_eq!(app.slice.max[0], app.cloud.bounds.max_local[0]);
+        assert!(app.slice.min[2] >= app.cloud.bounds.min_local[2]);
+        assert!(app.slice.max[2] <= app.cloud.bounds.max_local[2]);
+
+        // road_z_slab anchors on ground/road elevation even when camera.target.z is up in the canopy.
+        app.camera.target.z = app.cloud.bounds.max_local[2];
+        let slab = app
+            .handle_control_rpc(json!(702), "pcc.view", &json!({"road_z_slab": true}))
+            .unwrap();
+        assert_eq!(slab["result"]["updated"], true);
+        assert!(app.slice.enabled);
+        assert!(app.slice.max[2] < app.cloud.bounds.max_local[2] - 1.0);
+        // pcc.state surfaces slice bounds and classification flag.
+        let st = app
+            .handle_control_rpc(json!(7021), "pcc.state", &json!({}))
+            .unwrap();
+        assert!(st["result"]["slice_min"].is_array());
+        assert!(st["result"]["slice_max"].is_array());
+        assert!(st["result"]["has_classifications"].is_boolean());
+        // road_z_slab: false cleanly disables the slice.
+        let slab_off = app
+            .handle_control_rpc(json!(7022), "pcc.view", &json!({"road_z_slab": false}))
+            .unwrap();
+        assert_eq!(slab_off["result"]["updated"], true);
+        assert!(!app.slice.enabled);
+
+        // Sibling *-asprs-grid.bin next to dxf_path auto-loads and classifies cloud points.
+        let stem = format!("pcc_autoload_{}", std::process::id());
+        let dxf_path = std::env::temp_dir().join(format!("{}.dxf", stem));
+        let grid_path = std::env::temp_dir().join(format!("{}-asprs-grid.bin", stem));
+        let o = app.cloud.origin_world;
+        let mut doc = DxfDocument::default();
+        doc.add_polyline(
+            "MARKING",
+            vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]],
+            false,
+        )
+        .unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PCCASPR1");
+        buf.extend_from_slice(&100.0f32.to_le_bytes()); // huge cell covering demo cloud
+        buf.extend_from_slice(&o.x.to_le_bytes());
+        buf.extend_from_slice(&o.y.to_le_bytes());
+        buf.extend_from_slice(&o.z.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 record
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0.0f32.to_le_bytes()); // ground_z
+        buf.push(11); // Road Surface
+        buf.push(5); // High Veg (14 bytes per record)
+        std::fs::write(&grid_path, &buf).unwrap();
+
+        app.cloud.has_classifications = false;
+        let loaded = app
+            .handle_control_rpc(
+                json!(703),
+                "pcc.load_overlay",
+                &json!({"dxf_path": dxf_path.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(loaded["result"]["loaded"], true);
+        assert!(loaded["result"]["asprs_classified"].as_u64().unwrap() > 0);
+        assert!(app.cloud.has_classifications);
+        assert!(app.class_counts[11] > 0);
+
+        // Atomic load_overlay: valid dxf_path + missing explicit asprs_grid_path must NOT mutate state.
+        app.overlay_dxf = None;
+        app.undo_stack.push(crate::workspace::UndoSnapshot {
+            overlay_polylines: None,
+            drafted_polylines: Vec::new(),
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
+            qa_flags: app.qa_queue.flags.clone(),
+            active_feature_id: None,
+        });
+        let bad_load = app
+            .handle_control_rpc(
+                json!(704),
+                "pcc.load_overlay",
+                &json!({
+                    "dxf_path": dxf_path.to_string_lossy(),
+                    "asprs_grid_path": "/tmp/does-not-exist-pcc-grid.bin"
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_load["error"]["code"], -32000);
+        assert!(app.overlay_dxf.is_none());
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Non-string asprs_grid_path returns -32602.
+        let bad_type = app
+            .handle_control_rpc(
+                json!(705),
+                "pcc.load_overlay",
+                &json!({"asprs_grid_path": 123}),
+            )
+            .unwrap();
+        assert_eq!(bad_type["error"]["code"], -32602);
+
+        // Auto-load is skipped when cloud already has authoritative classifications.
+        app.cloud.has_classifications = true;
+        let skip_auto = app
+            .handle_control_rpc(
+                json!(706),
+                "pcc.load_overlay",
+                &json!({"dxf_path": dxf_path.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(skip_auto["result"]["loaded"], true);
+        assert_eq!(skip_auto["result"]["asprs_classified"], 0);
+
+        let _ = std::fs::remove_file(&dxf_path);
+        let _ = std::fs::remove_file(&grid_path);
     }
 }

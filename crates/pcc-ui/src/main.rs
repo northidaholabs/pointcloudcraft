@@ -73,6 +73,7 @@ struct PccApp {
     redo_stack: Vec<UndoSnapshot>,
     point_size: f32,
     auto_point_size: bool,
+    intensity_range: [f32; 2],
     edl_enabled: bool,
     compute_raster: bool,
     fast_orbit_lod: bool,
@@ -132,15 +133,13 @@ struct PccApp {
     copilot_config: CopilotConfig,
     copilot_rx: Option<Receiver<pcc_core::Result<CopilotPlan>>>,
     copilot_started: Option<Instant>,
-    /// Brief activity toast for external MCP / control-socket agent actions (shown in top-center AI island).
+    /// Brief activity toast for external MCP / control-socket agent actions.
     agent_toast: Option<(String, Instant)>,
-    /// Persistent external agent activity indicator (set via `pcc.activity` while external GPU jobs run),
-    /// bound to the cloud it started on with a heartbeat TTL so crashed agents auto-expire.
+    /// Persistent external agent activity indicator (heartbeat TTL auto-expires crashed agents).
     external_agent_activity: Option<ExternalAgentActivity>,
-    /// Set to true when the user clicks Stop on an external agent banner so MCP agents can observe and kill their job.
+    /// Set true when user clicks Stop on external agent banner so MCP agents halt cleanly.
     external_agent_stop_requested: bool,
-    /// Staged LLM-proposed QA decisions awaiting explicit human click confirmation
-    /// (prevents untrusted LAS/CRS prompt-injection from silently signing off QA receipts).
+    /// Staged LLM-proposed QA decisions awaiting human click confirmation.
     pending_copilot_qa: Vec<(String, QaStatus)>,
     show_guide: bool,
     guide_step: GuideStep,
@@ -259,6 +258,7 @@ impl PccApp {
             redo_stack: Vec::new(),
             point_size: 2.6,
             auto_point_size: true,
+            intensity_range: [0.0, 1.0],
             edl_enabled: true,
             compute_raster: false,
             fast_orbit_lod: false,
@@ -635,6 +635,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         redo_stack: Vec::new(),
         point_size: 2.6,
         auto_point_size: true,
+        intensity_range: [0.0, 1.0],
         edl_enabled: true,
         compute_raster: false,
         fast_orbit_lod: false,

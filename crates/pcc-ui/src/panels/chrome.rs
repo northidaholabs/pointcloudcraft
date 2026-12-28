@@ -9,6 +9,55 @@ use eframe::egui;
 use pcc_core::QaStatus;
 
 impl PccApp {
+    /// Anchor a road elevation Z-slab (`-0.45 m .. +0.65 m`) on estimated ground/road elevation
+    /// rather than bbox center (which sits in the canopy on tall-tree corridors).
+    pub(crate) fn apply_road_z_slab(&mut self) {
+        let min_b = self.cloud.bounds.min_local;
+        let max_b = self.cloud.bounds.max_local;
+        let ground_z = {
+            let pts = &self.cloud.points;
+            let step = (pts.len() / 20_000).max(1);
+            let tx = self.camera.target.x;
+            let ty = self.camera.target.y;
+            let mut near_ground = Vec::new();
+            let mut all_ground = Vec::new();
+            let mut all_z = Vec::new();
+            for pt in pts.iter().step_by(step) {
+                let z = pt.pos[2];
+                all_z.push(z);
+                if self.cloud.has_classifications {
+                    let cls = pt.classification();
+                    if cls == 2 || cls == 11 {
+                        all_ground.push(z);
+                        let dx = pt.pos[0] - tx;
+                        let dy = pt.pos[1] - ty;
+                        if dx * dx + dy * dy <= 25.0 * 25.0 {
+                            near_ground.push(z);
+                        }
+                    }
+                }
+            }
+            let pick = |vals: &mut Vec<f32>, pct: f32| -> Option<f32> {
+                if vals.is_empty() {
+                    return None;
+                }
+                let k = (((vals.len() - 1) as f32) * pct).round() as usize;
+                let k = k.min(vals.len() - 1);
+                let (_, v, _) = vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                Some(*v)
+            };
+            pick(&mut near_ground, 0.5)
+                .or_else(|| pick(&mut all_ground, 0.5))
+                .or_else(|| pick(&mut all_z, 0.05))
+                .unwrap_or_else(|| self.camera.target.z.clamp(min_b[2], max_b[2]))
+        };
+        let z = ground_z.clamp(min_b[2], max_b[2]);
+        self.slice.min = [min_b[0], min_b[1], (z - 0.45).max(min_b[2])];
+        self.slice.max = [max_b[0], max_b[1], (z + 0.65).min(max_b[2])];
+        self.slice.enabled = true;
+        self.profile_sync_3d = false;
+    }
+
     pub(crate) fn draw_top_bar(&mut self, ctx: &egui::Context) {
         let top_frame = egui::Frame::NONE
             .fill(theme::PANEL_SURFACE)
@@ -188,6 +237,45 @@ impl PccApp {
                         .on_hover_text("Automatically scale point size with camera zoom distance");
                     ui.checkbox(&mut self.edl_enabled, "EDL")
                         .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
+                    if self.color_mode == pcc_render::ColorMode::Intensity {
+                        ui.separator();
+                        let min_cap = (self.intensity_range[1] - 0.02).max(0.0);
+                        ui.add(
+                            egui::DragValue::new(&mut self.intensity_range[0])
+                                .range(0.0..=min_cap)
+                                .speed(0.01)
+                                .fixed_decimals(2)
+                                .prefix("Int "),
+                        )
+                        .on_hover_text("Clip low intensity floor to suppress dark asphalt noise");
+                        let max_floor = (self.intensity_range[0] + 0.02).min(1.0);
+                        ui.add(
+                            egui::DragValue::new(&mut self.intensity_range[1])
+                                .range(max_floor..=1.0)
+                                .speed(0.01)
+                                .fixed_decimals(2)
+                                .prefix("–"),
+                        )
+                        .on_hover_text("Upper intensity ceiling for contrast stretch");
+                        if ui
+                            .small_button("Paint")
+                            .on_hover_text(
+                                "High-contrast road-marking stretch (0.20–0.72) with EDL off",
+                            )
+                            .clicked()
+                        {
+                            self.intensity_range = [0.20, 0.72];
+                            self.edl_enabled = false;
+                        }
+                        if ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset intensity range to 0.00–1.00 and restore EDL")
+                            .clicked()
+                        {
+                            self.intensity_range = [0.0, 1.0];
+                            self.edl_enabled = true;
+                        }
+                    }
                     ui.menu_button("Engine", |ui| {
                         ui.checkbox(&mut self.compute_raster, "Compute Rasterizer")
                             .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");
@@ -574,11 +662,23 @@ impl PccApp {
                         )
                         .changed();
                     ui.add_space(4.0);
-                    if ui.add(theme::pill_button("Reset Bounds", false)).clicked() {
-                        self.slice.min = min_b;
-                        self.slice.max = max_b;
-                        changed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::pill_button("Road Z-Slab", false))
+                            .on_hover_text(
+                                "Clamp Z to estimated ground/road elevation (-0.45 m .. +0.65 m) to hide trees & overhead clutter",
+                            )
+                            .clicked()
+                        {
+                            self.apply_road_z_slab();
+                            changed = true;
+                        }
+                        if ui.add(theme::pill_button("Reset Bounds", false)).clicked() {
+                            self.slice.min = min_b;
+                            self.slice.max = max_b;
+                            changed = true;
+                        }
+                    });
                     if changed {
                         self.refresh_lines();
                     }

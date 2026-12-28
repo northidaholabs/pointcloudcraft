@@ -75,6 +75,20 @@ pub fn plan_vbo_chunks(
     Ok(chunks)
 }
 
+/// Clamp intensity stretch bounds into `[0.0, 1.0]` with at least `0.001` span without panicking.
+/// Handles out-of-range, inverted, equal, or non-finite inputs safely (never calls `clamp(lo, hi)`
+/// with a computed bound that could invert).
+pub(crate) fn safe_intensity_bounds(min: f32, max: f32) -> (f32, f32) {
+    let lo = if min.is_finite() {
+        min.clamp(0.0, 0.999)
+    } else {
+        0.0
+    };
+    let hi_raw = if max.is_finite() { max } else { 1.0 };
+    let hi = hi_raw.max(lo + 0.001).min(1.0);
+    (lo, hi)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
     Rgb = 0,
@@ -136,6 +150,8 @@ pub struct RenderParams {
     pub use_compute_raster: bool,
     pub z_min: f32,
     pub z_max: f32,
+    pub intensity_min: f32,
+    pub intensity_max: f32,
     pub slice: SliceBox,
 }
 
@@ -161,6 +177,8 @@ struct RenderCacheKey {
     use_compute_raster: bool,
     z_min_bits: u32,
     z_max_bits: u32,
+    intensity_min_bits: u32,
+    intensity_max_bits: u32,
     slice_enabled: bool,
     slice_min_bits: [u32; 3],
     slice_max_bits: [u32; 3],
@@ -210,6 +228,8 @@ impl RenderCacheKey {
             use_compute_raster: params.use_compute_raster,
             z_min_bits: params.z_min.to_bits(),
             z_max_bits: params.z_max.to_bits(),
+            intensity_min_bits: params.intensity_min.to_bits(),
+            intensity_max_bits: params.intensity_max.to_bits(),
             slice_enabled: params.slice.enabled,
             slice_min_bits: [
                 params.slice.min[0].to_bits(),
@@ -239,8 +259,8 @@ struct UniformsGpu {
     slice_min: [f32; 4],
     slice_max: [f32; 4],
     class_mask: u32,
-    _pad1: u32,
-    _pad2: u32,
+    intensity_min: f32,
+    intensity_max: f32,
     _pad3: u32,
 }
 
@@ -1301,6 +1321,8 @@ impl PointCloudRenderer {
             params.point_size
         };
 
+        let (intensity_min, intensity_max) =
+            safe_intensity_bounds(params.intensity_min, params.intensity_max);
         let uniforms = UniformsGpu {
             view_proj: params.view_proj.to_cols_array_2d(),
             viewport_size: [
@@ -1326,8 +1348,8 @@ impl PointCloudRenderer {
                 0.0,
             ],
             class_mask: params.class_mask,
-            _pad1: 0,
-            _pad2: 0,
+            intensity_min,
+            intensity_max,
             _pad3: 0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -1743,6 +1765,8 @@ mod tests {
             use_compute_raster: false,
             z_min: cloud.bounds.min_local[2],
             z_max: cloud.bounds.max_local[2],
+            intensity_min: 0.0,
+            intensity_max: 1.0,
             slice,
         };
 
@@ -1987,6 +2011,8 @@ mod tests {
             use_compute_raster: true,
             z_min: -5.0,
             z_max: 5.0,
+            intensity_min: 0.0,
+            intensity_max: 1.0,
             slice: SliceBox::default(),
         };
         let mut enc = device.create_command_encoder(&Default::default());
@@ -2260,5 +2286,45 @@ mod tests {
             // Restore full wall cloud for next loop iteration.
             renderer.upload_points(&device, &pts);
         }
+    }
+
+    #[test]
+    fn uniforms_alignment_and_intensity_range_cache_key() {
+        assert_eq!(std::mem::size_of::<UniformsGpu>() % 16, 0);
+        let p0 = RenderParams {
+            view_proj: Mat4::IDENTITY,
+            viewport_size: [100, 100],
+            point_size: 2.0,
+            color_mode: ColorMode::Intensity,
+            highlight_class: None,
+            class_mask: u32::MAX,
+            interactive_lod: false,
+            edl_strength: 0.0,
+            use_compute_raster: false,
+            z_min: 0.0,
+            z_max: 10.0,
+            intensity_min: 0.0,
+            intensity_max: 1.0,
+            slice: SliceBox::default(),
+        };
+        let mut p1 = p0;
+        p1.intensity_min = 0.2;
+        let mut p2 = p0;
+        p2.intensity_max = 0.72;
+        assert_eq!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p0, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p1, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p2, 1));
+
+        // Edge cases must never panic even when raw min is within 0.001 of 1.0 or non-finite.
+        let (lo1, hi1) = safe_intensity_bounds(0.9995, 1.0);
+        assert!(lo1 <= 0.999 && hi1 == 1.0 && lo1 < hi1);
+        let (lo2, hi2) = safe_intensity_bounds(1.0, 1.0);
+        assert!(lo2 == 0.999 && hi2 == 1.0);
+        let (lo3, hi3) = safe_intensity_bounds(0.8, 0.2);
+        assert!(lo3 == 0.8 && (hi3 - 0.801).abs() < 1e-6);
+        let (lo4, hi4) = safe_intensity_bounds(f32::NAN, f32::INFINITY);
+        assert_eq!((lo4, hi4), (0.0, 1.0));
+        let (lo5, hi5) = safe_intensity_bounds(0.2, 0.72);
+        assert_eq!((lo5, hi5), (0.2, 0.72));
     }
 }
