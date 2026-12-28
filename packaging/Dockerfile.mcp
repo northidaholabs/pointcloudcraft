@@ -1,0 +1,9 @@
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.source="https://github.com/northidaholabs/pointcloudcraft"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+LABEL io.modelcontextprotocol.server.name="io.github.northidaholabs/pointcloudcraft"
+
+COPY pcc /usr/local/bin/pcc
+ENTRYPOINT ["pcc"]
+CMD ["mcp"]
