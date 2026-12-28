@@ -13,16 +13,13 @@ pub(crate) const NOISE_CLASS_MASK: u32 = (1u32 << 7) | (1u32 << 18);
 pub(crate) struct PractitionerFxState {
     pub(crate) intensity_colormap: IntensityColormap,
     pub(crate) hide_sor_outliers: bool,
-    pub(crate) sor_cloud_key: Option<(usize, usize)>,
+    pub(crate) sor_cloud_key: Option<u64>,
     pub(crate) sor_outlier_count: usize,
 }
 
 impl PractitionerFxState {
-    pub(crate) fn cloud_key(cloud: &pcc_core::PointCloud) -> (usize, usize) {
-        (
-            Arc::as_ptr(&cloud.points) as *const () as usize,
-            cloud.points.len(),
-        )
+    pub(crate) fn cloud_key(cloud: &pcc_core::PointCloud) -> u64 {
+        cloud.id
     }
 
     pub(crate) fn sync_cloud(&mut self, cloud: &pcc_core::PointCloud) {
@@ -312,8 +309,11 @@ mod tests {
             "cached SOR re-enable must not re-upload GPU buffer"
         );
 
-        // Replacing cloud invalidates cached SOR state automatically.
+        // Replacing cloud with a distinct monotonic id (even identical len) invalidates SOR cache.
+        let prev_len = app.cloud.points.len();
         app.cloud = pcc_core::PointCloud::demo_corridor();
+        assert_eq!(app.cloud.points.len(), prev_len);
+        assert_ne!(Some(app.cloud.id), first_key);
         app.practitioner_fx.sync_cloud(&app.cloud);
         assert!(app.practitioner_fx.sor_cloud_key.is_none());
         assert_eq!(app.practitioner_fx.sor_outlier_count, 0);

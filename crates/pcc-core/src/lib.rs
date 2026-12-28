@@ -44,7 +44,9 @@ pub use bug_report::{
     BugSeverity, BugSource, BugSubmissionReceipt, BUG_REPORT_SCHEMA_V1, DEFAULT_BUG_REPORT_URL,
     ENV_BUG_REPORT_URL, GITHUB_NEW_ISSUE_URL,
 };
-pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
+pub use cloud::{
+    next_cloud_id, CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud,
+};
 pub use control::{
     control_port_from_env, create_and_write_control_token, normalize_control_method,
     parse_control_line, parse_ctl_params, send_control_request, send_control_request_with_token,

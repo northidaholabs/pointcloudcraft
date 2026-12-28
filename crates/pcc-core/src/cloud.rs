@@ -5,7 +5,14 @@ use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_CLOUD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Return a process-unique monotonic identifier for a newly loaded or created `PointCloud`.
+pub fn next_cloud_id() -> u64 {
+    NEXT_CLOUD_ID.fetch_add(1, Ordering::Relaxed)
+}
 use std::sync::Arc;
 
 /// GPU-ready packed point vertex (20 bytes, 17% smaller than 24 B with zero precision loss).
@@ -127,6 +134,8 @@ pub struct CloudSummary {
 
 #[derive(Debug, Clone)]
 pub struct PointCloud {
+    /// Monotonic process-unique identity used to invalidate caches across equal-length reloads.
+    pub id: u64,
     pub source_path: Option<PathBuf>,
     /// Load-time SHA-256 of the source file so receipts attest to the exact bytes loaded.
     pub input_sha256: Option<String>,
@@ -462,6 +471,7 @@ impl PointCloud {
                     .to_string();
 
                 Ok(Self {
+                    id: next_cloud_id(),
                     source_path: Some(path.to_path_buf()),
                     input_sha256: None,
                     name,
@@ -1281,6 +1291,7 @@ impl PointCloud {
             .to_string();
 
         Ok(Self {
+            id: next_cloud_id(),
             source_path: Some(path.to_path_buf()),
             input_sha256,
             name,
@@ -1422,6 +1433,7 @@ impl PointCloud {
         };
 
         Self {
+            id: next_cloud_id(),
             source_path: None,
             input_sha256: None,
             name: "demo_corridor.laz (synthetic)".to_string(),

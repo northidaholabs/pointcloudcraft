@@ -1960,5 +1960,30 @@ mod tests {
             snapped_x,
             o.x + 0.8
         );
+
+        // RPC intensity_colormap:"paint" applies UI Paint preset defaults unless explicitly overridden.
+        app.intensity_range = [0.0, 1.0];
+        app.edl_enabled = true;
+        let paint_res = app
+            .handle_control_rpc(
+                json!(808),
+                "pcc.view",
+                &json!({"intensity_colormap": "paint"}),
+            )
+            .unwrap();
+        assert_eq!(paint_res["result"]["updated"], true);
+        assert_eq!(app.intensity_range, [0.20, 0.72]);
+        assert!(!app.edl_enabled);
+
+        let override_res = app
+            .handle_control_rpc(
+                json!(809),
+                "pcc.view",
+                &json!({"intensity_colormap": "paint", "intensity_range": [0.1, 0.9], "edl": true}),
+            )
+            .unwrap();
+        assert_eq!(override_res["result"]["updated"], true);
+        assert_eq!(app.intensity_range, [0.1, 0.9]);
+        assert!(app.edl_enabled);
     }
 }

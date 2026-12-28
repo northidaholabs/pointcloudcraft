@@ -221,6 +221,18 @@ impl PccApp {
             self.pending_gpu_upload = Some(Arc::clone(&demo.points));
             self.qa_queue = QaQueue::demo_corridor_flags();
             self.class_mask = u32::MAX;
+            self.overlay_dxf = None;
+            self.overlay_hidden_layers.clear();
+            self.draft_active.clear();
+            self.drafted_polylines.clear();
+            self.added_points.clear();
+            self.feature_reviews.clear();
+            self.active_feature_id = None;
+            self.measure_points.clear();
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.camera.orthographic = false;
+            self.practitioner_fx = Default::default();
             self.class_counts = compute_class_counts(&demo.points);
             self.cloud = demo;
             self.refresh_lines();
@@ -358,5 +370,34 @@ mod tests {
         // Plain unmodified A accepts QA-001.
         app.handle_unmodified_key(egui::Key::A, egui::Modifiers::NONE);
         assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+    }
+
+    #[test]
+    fn demo_command_clears_overlay_undo_ortho_and_practitioner_fx() {
+        let mut app = test_app(false);
+        app.overlay_dxf = Some(pcc_core::DxfDocument::default());
+        app.overlay_hidden_layers.insert("CURB".into());
+        app.drafted_polylines.push(pcc_core::DxfPolyline3d {
+            layer: "CURB".into(),
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            closed: false,
+        });
+        app.push_undo_snapshot();
+        app.camera.orthographic = true;
+        app.practitioner_fx.intensity_colormap = pcc_render::IntensityColormap::Ironbow;
+        app.practitioner_fx.hide_sor_outliers = true;
+
+        app.execute_command("demo");
+        assert!(app.overlay_dxf.is_none());
+        assert!(app.overlay_hidden_layers.is_empty());
+        assert!(app.drafted_polylines.is_empty());
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+        assert!(!app.camera.orthographic);
+        assert_eq!(
+            app.practitioner_fx.intensity_colormap,
+            pcc_render::IntensityColormap::Grayscale
+        );
+        assert!(!app.practitioner_fx.hide_sor_outliers);
     }
 }

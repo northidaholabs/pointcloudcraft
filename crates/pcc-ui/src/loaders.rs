@@ -180,6 +180,7 @@ impl PccApp {
                     self.pending_gpu_chunks.clear();
                     self.pending_gpu_clear = true;
                     self.cloud = PointCloud {
+                        id: pcc_core::next_cloud_id(),
                         source_path: Some(source_path),
                         input_sha256: None,
                         name: name.clone(),

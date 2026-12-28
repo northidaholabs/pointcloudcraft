@@ -408,6 +408,14 @@ impl PccApp {
         }
         if let Some(cmap) = parsed_colormap {
             self.practitioner_fx.intensity_colormap = cmap;
+            if cmap == IntensityColormap::Paint {
+                if parsed_intensity_range.is_none() {
+                    self.intensity_range = [0.20, 0.72];
+                }
+                if parsed_edl.is_none() {
+                    self.edl_enabled = false;
+                }
+            }
         }
         if let Some(edl) = parsed_edl {
             self.edl_enabled = edl;

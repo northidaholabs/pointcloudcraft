@@ -391,6 +391,7 @@ mod tests {
             .map(|p| CloudPointGpu::new(p, 0.5, [120, 120, 120, 255], 0))
             .collect();
         PointCloud {
+            id: crate::next_cloud_id(),
             source_path: None,
             input_sha256: None,
             name: "test".into(),
