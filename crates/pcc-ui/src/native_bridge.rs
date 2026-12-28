@@ -168,10 +168,15 @@ impl PccApp {
             }
         };
 
+        if self.narrow_ai_rx.is_some() {
+            return err(-32000, "An AI extraction job is already running");
+        }
         if let Some(explicit_dir) = &model_dir_param {
             if let Err(e) = load_and_verify_manifest(explicit_dir) {
                 return err(-32000, &e.to_string());
             }
+        } else if !self.native_ai.has_any_model() {
+            return err(-32000, "Select a local ONNX model folder first");
         }
         let model_dir = model_dir_param.or_else(|| self.native_ai.explicit_model_dir.clone());
         let matches_open_cloud = match &cloud_path_param {
@@ -185,65 +190,76 @@ impl PccApp {
             cloud_path_param.as_deref()
         };
         let out_dxf = resolve_native_out_dxf(effective_source, out_dxf_param);
-        let cancel = AtomicBool::new(false);
+        let out_dxf_worker = out_dxf.clone();
+        let cloud_worker = matches_open_cloud.then(|| self.cloud.clone());
+        let cloud_path_worker = cloud_path_param.clone();
 
-        let result = if matches_open_cloud {
-            run_native_extraction_cloud_with_profile(
-                &self.cloud,
-                &out_dxf,
-                model_dir.as_deref(),
-                profile,
-                &cancel,
-                |_| {},
-            )
-        } else if let Some(cp) = &cloud_path_param {
-            run_native_extraction_path_with_profile(
-                cp,
-                &out_dxf,
-                model_dir.as_deref(),
-                profile,
-                &cancel,
-                |_| {},
-            )
-        } else {
-            run_native_extraction_cloud_with_profile(
-                &self.cloud,
-                &out_dxf,
-                model_dir.as_deref(),
-                profile,
-                &cancel,
-                |_| {},
-            )
-        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.narrow_ai_rx = Some(rx);
+        self.narrow_ai_cancel = Some(cancel);
+        self.narrow_ai_started = Some(Instant::now());
+        self.narrow_ai_started_sha256 = matches_open_cloud
+            .then(|| self.cloud.input_sha256.clone())
+            .flatten();
+        self.narrow_ai_active_label =
+            format!("Native ONNX Extraction ({})", profile.display_name());
+        self.narrow_ai_progress_text =
+            format!("Native ONNX ({}) · Starting…", profile.display_name());
+        self.narrow_ai_last_msg = self.narrow_ai_progress_text.clone();
+        self.status_msg = format!(
+            "Running Native ONNX Extraction ({})…",
+            profile.display_name()
+        );
+        self.show_narrow_ai = false;
 
-        match result {
-            Ok(res) => {
-                if matches_open_cloud {
-                    self.apply_extraction_artifacts(res.artifacts.clone());
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let on_prog = |prog| {
+                if let Err(err) = tx_prog.send(NarrowAiWorkerEvent::Progress(prog)) {
+                    eprintln!("[pcc-ui] native progress receiver dropped: {err}");
                 }
-                ok(json!({
-                    "ok": true,
-                    "dxf_path": res.artifacts.dxf_path,
-                    "qa_path": res.artifacts.qa_json_path,
-                    "receipt_path": res.artifacts.receipt_path,
-                    "asprs_grid_path": res.artifacts.asprs_grid_path,
-                    "model_version": res.model_version,
-                    "sensor_profile": res.active_profile.as_str(),
-                    "profile_requested": res.profile_decision.requested.as_str(),
-                    "profile_reason": res.profile_decision.reason,
-                    "profile_metrics": res.profile_decision.metrics,
-                    "profile_fallback_note": res.fallback_note,
-                    "tile_count": res.tile_count,
-                    "polyline_count": res.summary.polyline_count,
-                    "point_count": res.summary.point_count,
-                    "qa_flag_count": res.summary.qa_flag_count,
-                    "classified_points": res.summary.classified_points,
-                    "loaded_in_viewport": matches_open_cloud,
-                    "disclaimer": "Drafting aid for licensed QA review — not a sealed survey."
-                }))
+            };
+            let res = if let Some(cloud) = cloud_worker {
+                run_native_extraction_cloud_with_profile(
+                    &cloud,
+                    &out_dxf_worker,
+                    model_dir.as_deref(),
+                    profile,
+                    &cancel_worker,
+                    on_prog,
+                )
+                .map(|r| r.artifacts)
+            } else if let Some(cp) = cloud_path_worker {
+                run_native_extraction_path_with_profile(
+                    &cp,
+                    &out_dxf_worker,
+                    model_dir.as_deref(),
+                    profile,
+                    &cancel_worker,
+                    on_prog,
+                )
+                .map(|r| r.artifacts)
+            } else {
+                Err(pcc_core::PccError::InvalidData(
+                    "Missing cloud source for native extraction".into(),
+                ))
+            };
+            if let Err(err) = tx.send(NarrowAiWorkerEvent::Finished(Box::new(res))) {
+                eprintln!("[pcc-ui] native extraction receiver dropped: {err}");
             }
-            Err(e) => err(-32000, &e.to_string()),
-        }
+        });
+
+        ok(json!({
+            "ok": true,
+            "started": true,
+            "async": true,
+            "out_dxf": out_dxf,
+            "profile": profile.as_str(),
+            "loaded_in_viewport_on_complete": matches_open_cloud,
+            "disclaimer": "Drafting aid for licensed QA review — not a sealed survey."
+        }))
     }
 
     pub(crate) fn poll_native_ai(&mut self) {
@@ -526,5 +542,58 @@ mod tests {
             )
             .unwrap();
         assert_eq!(missing["error"]["code"], -32000);
+
+        // Busy guard: rejects cleanly with -32000 when an extraction is already running.
+        let (_tx, rx) = mpsc::channel();
+        app.narrow_ai_rx = Some(rx);
+        let busy = app
+            .handle_control_rpc(json!(6), "pcc.extract_native", &json!({}))
+            .unwrap();
+        assert_eq!(busy["error"]["code"], -32000);
+        assert!(busy["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("already running"));
+        app.narrow_ai_rx = None;
+
+        // No model available fails closed cleanly before spawning.
+        app.native_ai.model_dir = None;
+        app.native_ai.model_version = None;
+        app.native_ai.airborne_model_dir = None;
+        app.native_ai.airborne_model_version = None;
+        let no_model = app
+            .handle_control_rpc(json!(7), "pcc.extract_native", &json!({}))
+            .unwrap();
+        assert_eq!(no_model["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn rpc_extract_native_dispatches_async_without_blocking() {
+        let mut app = test_app(false);
+        app.native_ai.model_dir = None;
+        app.native_ai.model_version = Some("mock-v6.2".into());
+        app.native_ai.airborne_model_dir = None;
+        app.native_ai.airborne_model_version = None;
+        app.native_ai.explicit_model_dir = Some(PathBuf::from("/tmp/pcc_nonexistent_async_test"));
+
+        let resp = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.extract_native",
+                &json!({"out_dxf": "/tmp/pcc_async_test.dxf", "profile": "auto"}),
+            )
+            .unwrap();
+        assert_eq!(resp["result"]["ok"], true);
+        assert_eq!(resp["result"]["started"], true);
+        assert_eq!(resp["result"]["async"], true);
+        assert!(app.narrow_ai_rx.is_some());
+        assert!(app.narrow_ai_cancel.is_some());
+        // Clean up worker channel cleanly.
+        app.narrow_ai_cancel
+            .as_ref()
+            .unwrap()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        app.narrow_ai_rx = None;
     }
 }
