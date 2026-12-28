@@ -11,6 +11,7 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 | 1-click `Road Z-Slab` clip-box preset (`-0.45 m .. +0.65 m`) | Hide trees, poles, and overhead clutter during planimetric QA | PR #48 |
 | Sibling `*-asprs-grid.bin` auto-load in `pcc.load_overlay` | Open classified corridor scans immediately without manual class import | PR #48 |
 | `intensity_range`, `edl`, `point_size`, `auto_point_size`, `slice_z`, `road_z_slab` RPC/MCP controls | Script repeatable, low-noise practitioner views via CLI/MCP | PR #48 |
+| Inline `Modify / Edit` in `QA Flags` & on point assets (`POLE`, `SIGN`, `SIGNAL`) + 3D vertex drag | Fix ~80%-right AI hits in place (move/nudge, Pick-on-Cloud, reclassify, 3D vertex drag) with full Undo/Redo for cleaner Local Adapt truth | `feat/inline-qa-modify-edit` |
 
 ## Open Ranked Gaps
 

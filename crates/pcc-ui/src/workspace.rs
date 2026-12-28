@@ -45,6 +45,8 @@ pub(crate) struct ReviewFeatureItem {
 #[derive(Debug, Clone)]
 pub(crate) struct UndoSnapshot {
     pub(crate) overlay_polylines: Option<Vec<DxfPolyline3d>>,
+    pub(crate) overlay_points: Option<Vec<DxfPoint3d>>,
+    pub(crate) overlay_header_comment: Option<String>,
     pub(crate) drafted_polylines: Vec<DxfPolyline3d>,
     pub(crate) added_points: Vec<DxfPoint3d>,
     pub(crate) qa_flags: Vec<QaFlag>,
@@ -406,6 +408,11 @@ impl PccApp {
     pub(crate) fn push_undo_snapshot(&mut self) {
         self.undo_stack.push(UndoSnapshot {
             overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
+            overlay_points: self.overlay_dxf.as_ref().map(|d| d.points.clone()),
+            overlay_header_comment: self
+                .overlay_dxf
+                .as_ref()
+                .and_then(|d| d.header_comment.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
@@ -446,29 +453,6 @@ impl PccApp {
         }
         if active_matched {
             self.active_feature_id = new_ids.first().cloned();
-        }
-    }
-
-    fn restore_overlay_polylines(&mut self, overlay_polylines: Option<Vec<DxfPolyline3d>>) {
-        match overlay_polylines {
-            Some(pls) => {
-                if let Some(ov) = &mut self.overlay_dxf {
-                    ov.polylines = pls;
-                } else {
-                    self.overlay_dxf = Some(DxfDocument {
-                        polylines: pls,
-                        ..DxfDocument::default()
-                    });
-                }
-            }
-            None => {
-                if let Some(ov) = &mut self.overlay_dxf {
-                    ov.polylines.clear();
-                    if ov.points.is_empty() {
-                        self.overlay_dxf = None;
-                    }
-                }
-            }
         }
     }
 
@@ -584,13 +568,23 @@ impl PccApp {
         };
         self.redo_stack.push(UndoSnapshot {
             overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
+            overlay_points: self.overlay_dxf.as_ref().map(|d| d.points.clone()),
+            overlay_header_comment: self
+                .overlay_dxf
+                .as_ref()
+                .and_then(|d| d.header_comment.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
             active_feature_id: self.active_feature_id.clone(),
         });
-        self.restore_overlay_polylines(prev.overlay_polylines);
+        self.restore_overlay(
+            prev.overlay_polylines,
+            prev.overlay_points,
+            prev.overlay_header_comment,
+        );
+        self.inline_edit.clear_active_tools();
         self.drafted_polylines = prev.drafted_polylines;
         self.added_points = prev.added_points;
         self.qa_queue.flags = prev.qa_flags;
@@ -607,13 +601,23 @@ impl PccApp {
         };
         self.undo_stack.push(UndoSnapshot {
             overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
+            overlay_points: self.overlay_dxf.as_ref().map(|d| d.points.clone()),
+            overlay_header_comment: self
+                .overlay_dxf
+                .as_ref()
+                .and_then(|d| d.header_comment.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
             active_feature_id: self.active_feature_id.clone(),
         });
-        self.restore_overlay_polylines(next.overlay_polylines);
+        self.restore_overlay(
+            next.overlay_polylines,
+            next.overlay_points,
+            next.overlay_header_comment,
+        );
+        self.inline_edit.clear_active_tools();
         self.drafted_polylines = next.drafted_polylines;
         self.added_points = next.added_points;
         self.qa_queue.flags = next.qa_flags;
@@ -766,6 +770,7 @@ impl PccApp {
         self.feature_reviews = ws.feature_reviews.clone();
         self.active_feature_id = None;
         self.draft_active.clear();
+        self.inline_edit.clear_active_tools();
         self.refresh_lines();
         Ok(ws)
     }

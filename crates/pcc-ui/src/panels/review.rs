@@ -32,7 +32,7 @@ pub(crate) fn format_qa_card_title(flag_id: &str, layer: &str) -> String {
 
 pub(crate) const VERIFY_ACTION_LABEL: &str = "+ Verify (A)";
 pub(crate) const QA_SHORTCUT_HINT: &str =
-    "[A] Verify · [R] Reject · [Space] Next · [Bksp] Prev · [P] +Point";
+    "[A] Verify · [R] Reject · [E] Modify · [Space] Next · [Bksp] Prev · [P] +Point";
 
 pub(crate) fn qa_actions_enabled(visible_flag_count: usize) -> bool {
     visible_flag_count > 0
@@ -76,6 +76,7 @@ impl PccApp {
                         .clicked()
                     {
                         self.review_tab = ReviewTab::QaFlags;
+                        self.inline_edit.clear_active_tools();
                     }
                     if ui
                         .add(theme::pill_button(
@@ -85,6 +86,7 @@ impl PccApp {
                         .clicked()
                     {
                         self.review_tab = ReviewTab::AllFeatures;
+                        self.inline_edit.clear_active_tools();
                     }
                 });
                 ui.add_space(4.0);
@@ -172,6 +174,7 @@ impl PccApp {
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.active_feature_id = None;
+                        self.inline_edit.clear_active_tools();
                         self.status_msg = "Cleared CAD DXF overlay".into();
                         self.refresh_lines();
                     }
@@ -179,6 +182,7 @@ impl PccApp {
                         self.qa_queue = QaQueue::default();
                         self.undo_stack.clear();
                         self.redo_stack.clear();
+                        self.inline_edit.clear_active_tools();
                         self.status_msg = "Cleared Glass-Box QA queue".into();
                         self.refresh_lines();
                     }
@@ -342,6 +346,7 @@ impl PccApp {
                         });
                     if let Some(idx) = clicked_idx {
                         self.qa_queue.active_index = idx;
+                        self.inline_edit.clear_active_tools();
                         self.focus_active_qa();
                     }
 
@@ -379,6 +384,9 @@ impl PccApp {
                             self.focus_active_qa();
                         }
                     });
+                    if can_act {
+                        self.draw_qa_inline_modify_bar(ui);
+                    }
                     self.draw_local_adapt_section(ui);
                 } else {
                     // All Features Punchcard Tab
@@ -499,6 +507,7 @@ impl PccApp {
                             }
                         });
                     if let Some(item) = clicked_feat {
+                        self.inline_edit.clear_active_tools();
                         self.focus_review_feature(&item);
                     }
                     if let Some(sel) = self
@@ -514,7 +523,10 @@ impl PccApp {
                             FeatureRef::DraftedPolyline(idx) => {
                                 Some((PolylineEditTarget::Drafted, idx))
                             }
-                            FeatureRef::OverlayPoint(_) | FeatureRef::AddedPoint(_) => None,
+                            FeatureRef::OverlayPoint(_) | FeatureRef::AddedPoint(_) => {
+                                self.draw_point_asset_inline_edit(ui, &sel);
+                                None
+                            }
                         };
                         if let Some((target, poly_idx)) = poly_target {
                             ui.separator();
@@ -677,6 +689,20 @@ impl PccApp {
                                                 self.status_msg = format!("Edit error: {}", e);
                                             }
                                         }
+                                    }
+                                }
+                                if ui
+                                    .add(theme::pill_button(
+                                        "Drag Vtx",
+                                        self.inline_edit.vertex_drag_mode,
+                                    ))
+                                    .on_hover_text("Toggle draggable 3D vertex handles")
+                                    .clicked()
+                                {
+                                    self.inline_edit.vertex_drag_mode =
+                                        !self.inline_edit.vertex_drag_mode;
+                                    if self.inline_edit.vertex_drag_mode {
+                                        self.inline_edit.pick_move_target = None;
                                     }
                                 }
                             });
