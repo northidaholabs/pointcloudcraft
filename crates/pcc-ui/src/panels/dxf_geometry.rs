@@ -1,9 +1,9 @@
 use crate::workspace::QaStatusFilter;
 use crate::PccApp;
 use pcc_core::{
-    feature_id_for_point, feature_id_for_polyline, nearest_dxf_point_to_world_with_mode,
-    DxfDocument, DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, PointMeasurement, QaFlag,
-    QaStatus,
+    feature_id_for_point, feature_id_for_polyline, measure_distance,
+    nearest_dxf_point_to_world_with_mode, polygon_area_2d, DxfDocument, DxfPoint3d, DxfPolyline3d,
+    FeatureReviewStatus, PointMeasurement, QaFlag, QaStatus,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -202,6 +202,138 @@ impl PccApp {
         }
 
         (polylines, points)
+    }
+
+    pub(crate) fn handle_rpc_measure(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+        if let Some(m_mode) = params.get("measure_mode").and_then(|v| v.as_bool()) {
+            self.measure_mode = m_mode;
+            if m_mode {
+                self.draft_mode = false;
+                self.drop_point_mode = false;
+            }
+        }
+        if let Some(snap) = params.get("dxf_snap").and_then(|v| v.as_bool()) {
+            self.measure_dxf_snap = snap;
+        }
+        if params.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+            self.measure_points.clear();
+            self.refresh_lines();
+            return ok(json!({ "cleared": true }));
+        }
+        if let Some(from_val) = params.get("nearest_dxf_from") {
+            return self.handle_rpc_measure_nearest_dxf(id, params, from_val);
+        }
+        if let Some(ui_pts_val) = params.get("set_ui_points") {
+            let Some(arr) = ui_pts_val.as_array() else {
+                return err(
+                    -32602,
+                    "Invalid params: 'set_ui_points' must be an array of [x, y, z]",
+                );
+            };
+            let o = self.cloud.origin_world;
+            let mut next = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(w) = parse_pt3_local(item) else {
+                    return err(
+                        -32602,
+                        "Invalid params: every point in set_ui_points must be [x, y, z] finite numbers",
+                    );
+                };
+                next.push(PointMeasurement {
+                    world_xyz: w,
+                    local_xyz: [
+                        (w[0] - o.x) as f32,
+                        (w[1] - o.y) as f32,
+                        (w[2] - o.z) as f32,
+                    ],
+                    classification: 0,
+                    intensity: 0.0,
+                    snap_kind: Some("manual".to_string()),
+                    snap_layer: None,
+                });
+            }
+            self.measure_points = next;
+            self.measure_mode = true;
+            self.draft_mode = false;
+            self.drop_point_mode = false;
+            self.refresh_lines();
+            return ok(json!({
+                "points": self.measure_points,
+                "measure_mode": self.measure_mode,
+                "dxf_snap": self.measure_dxf_snap,
+            }));
+        }
+        if let (Some(v1), Some(v2)) = (params.get("p1"), params.get("p2")) {
+            let (Some(p1), Some(p2)) = (parse_pt3_local(v1), parse_pt3_local(v2)) else {
+                return err(
+                    -32602,
+                    "Invalid params: p1 and p2 must be [x, y, z] finite numbers",
+                );
+            };
+            let d = measure_distance(p1, p2);
+            return ok(serde_json::to_value(d).unwrap_or(Value::Null));
+        }
+        if let Some(pts_val) = params.get("points") {
+            let Some(arr) = pts_val.as_array() else {
+                return err(
+                    -32602,
+                    "Invalid params: 'points' must be an array of [x, y, z]",
+                );
+            };
+            let mut pts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(p) = parse_pt3_local(item) else {
+                    return err(
+                        -32602,
+                        "Invalid params: every point must be [x, y, z] finite numbers",
+                    );
+                };
+                pts.push(p);
+            }
+            let mut total_slope = 0.0f64;
+            let mut total_horiz = 0.0f64;
+            for seg in pts.windows(2) {
+                let d = measure_distance(seg[0], seg[1]);
+                total_slope += d.slope_dist;
+                total_horiz += d.horiz_dist;
+            }
+            let area_2d = polygon_area_2d(&pts);
+            return ok(json!({
+                "point_count": pts.len(),
+                "total_slope_dist": total_slope,
+                "total_horiz_dist": total_horiz,
+                "polygon_area_2d": area_2d,
+            }));
+        }
+        let world_pts: Vec<[f64; 3]> = self.measure_points.iter().map(|m| m.world_xyz).collect();
+        let last_distance = if world_pts.len() >= 2 {
+            let n = world_pts.len();
+            Some(measure_distance(world_pts[n - 2], world_pts[n - 1]))
+        } else {
+            None
+        };
+        let area_2d = polygon_area_2d(&world_pts);
+        ok(json!({
+            "points": self.measure_points,
+            "last_distance": last_distance,
+            "polygon_area_2d": area_2d,
+            "measure_mode": self.measure_mode,
+            "dxf_snap": self.measure_dxf_snap,
+        }))
     }
 
     pub(crate) fn handle_rpc_measure_nearest_dxf(
