@@ -284,13 +284,13 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "type": "object",
                             "properties": {
                                 "lens": { "type": "string" },
-                                "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min < max <= 1.0" },
+                                "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min <= max - 0.02 and max <= 1.0" },
                                 "edl": { "type": "boolean", "description": "Enable/disable Eye-Dome Lighting" },
                                 "point_size": { "type": "number", "description": "Manual point size in logical pixels (1.0-8.0)" },
                                 "auto_point_size": { "type": "boolean", "description": "Enable/disable zoom-adaptive point sizing" },
                                 "slice_enabled": { "type": "boolean", "description": "Enable/disable 3D clip box" },
-                                "slice_z": { "type": "array", "items": { "type": "number" }, "description": "Clamp Z clip bounds [z_min, z_max] in local meters" },
-                                "road_z_slab": { "type": "boolean", "description": "One-click road elevation Z-slab (-0.45 m .. +0.65 m around camera target Z)" },
+                                "slice_z": { "type": "array", "items": { "type": "number" }, "description": "Z clip bounds [z_min, z_max] in local meters (resets X/Y to cloud bounds and clamps to Z bounds)" },
+                                "road_z_slab": { "type": "boolean", "description": "true: ground-anchored road elevation Z-slab (-0.45 m .. +0.65 m); false: disable clip box" },
                                 "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
                                 "hidden_classes": { "type": "array", "items": { "type": "integer" }, "description": "ASPRS class codes (0-31) to hide on GPU (empty array shows all classes)" },
                                 "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
@@ -820,6 +820,17 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_sync"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_report_bug"));
+        assert!(tools.iter().any(|t| {
+            t["name"] == "pcc_live_view"
+                && t["inputSchema"]["properties"]["intensity_range"].is_object()
+                && t["inputSchema"]["properties"]["edl"].is_object()
+                && t["inputSchema"]["properties"]["road_z_slab"].is_object()
+                && t["inputSchema"]["properties"]["slice_z"].is_object()
+        }));
+        assert!(tools.iter().any(|t| {
+            t["name"] == "pcc_load_overlay"
+                && t["inputSchema"]["properties"]["asprs_grid_path"].is_object()
+        }));
         assert_eq!(tools.len(), 24);
 
         let bad_path = handle_mcp_line(

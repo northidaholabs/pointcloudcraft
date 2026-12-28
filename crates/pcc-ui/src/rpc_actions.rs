@@ -215,19 +215,26 @@ impl PccApp {
         let parsed_intensity_range: Option<[f32; 2]> = match params.get("intensity_range") {
             None | Some(Value::Null) => None,
             Some(Value::Array(arr)) if arr.len() == 2 => {
-                let (Some(lo), Some(hi)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                let (Some(lo_f64), Some(hi_f64)) = (arr[0].as_f64(), arr[1].as_f64()) else {
                     return err(
                         -32602,
                         "Invalid intensity_range: expected [min, max] numbers",
                     );
                 };
-                if !lo.is_finite() || !hi.is_finite() || !(0.0..hi).contains(&lo) || hi > 1.0 {
+                let lo = lo_f64 as f32;
+                let hi = hi_f64 as f32;
+                if !lo.is_finite()
+                    || !hi.is_finite()
+                    || lo < 0.0
+                    || hi > 1.0
+                    || (hi - lo) < 0.02 - 1e-6
+                {
                     return err(
                         -32602,
-                        "Invalid intensity_range: require 0.0 <= min < max <= 1.0",
+                        "Invalid intensity_range: require 0.0 <= min <= max - 0.02 and max <= 1.0",
                     );
                 }
-                Some([lo as f32, hi as f32])
+                Some([lo, hi])
             }
             Some(_) => {
                 return err(-32602, "Invalid intensity_range: expected [min, max] array");
@@ -278,6 +285,45 @@ impl PccApp {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return err(-32602, "Invalid road_z_slab: expected boolean"),
         };
+        if parsed_sync.is_some()
+            && (parsed_slice_enabled.is_some()
+                || parsed_slice_z.is_some()
+                || parsed_road_z_slab.is_some())
+        {
+            return err(
+                -32602,
+                "Conflicting params: 'sync_3d' cannot be combined with 'slice_enabled', 'slice_z', or 'road_z_slab'",
+            );
+        }
+        if parsed_slice_enabled == Some(false)
+            && (parsed_slice_z.is_some() || parsed_road_z_slab == Some(true))
+        {
+            return err(
+                -32602,
+                "Conflicting params: 'slice_enabled: false' cannot be combined with 'slice_z' or 'road_z_slab: true'",
+            );
+        }
+        if parsed_slice_z.is_some() && parsed_road_z_slab.is_some() {
+            return err(
+                -32602,
+                "Conflicting params: 'slice_z' and 'road_z_slab' are mutually exclusive",
+            );
+        }
+        let clamped_slice_z = if let Some([zmin, zmax]) = parsed_slice_z {
+            let bmin = self.cloud.bounds.min_local[2];
+            let bmax = self.cloud.bounds.max_local[2];
+            let cz0 = zmin.clamp(bmin, bmax);
+            let cz1 = zmax.clamp(bmin, bmax);
+            if cz0 >= cz1 {
+                return err(
+                    -32602,
+                    "Invalid slice_z: range does not overlap cloud Z bounds",
+                );
+            }
+            Some([cz0, cz1])
+        } else {
+            None
+        };
 
         // Phase 2: Apply all validated changes atomically.
         let mut lines_dirty = false;
@@ -300,21 +346,22 @@ impl PccApp {
             self.slice.enabled = en;
             lines_dirty = true;
         }
-        if let Some([zmin, zmax]) = parsed_slice_z {
-            self.slice.min[2] = zmin;
-            self.slice.max[2] = zmax;
+        if let Some([zmin, zmax]) = clamped_slice_z {
+            let min_b = self.cloud.bounds.min_local;
+            let max_b = self.cloud.bounds.max_local;
+            self.slice.min = [min_b[0], min_b[1], zmin];
+            self.slice.max = [max_b[0], max_b[1], zmax];
             self.slice.enabled = true;
             self.profile_sync_3d = false;
             lines_dirty = true;
         }
-        if parsed_road_z_slab == Some(true) {
-            let min_b = self.cloud.bounds.min_local;
-            let max_b = self.cloud.bounds.max_local;
-            let z = self.camera.target.z.clamp(min_b[2], max_b[2]);
-            self.slice.min = [min_b[0], min_b[1], (z - 0.45).max(min_b[2])];
-            self.slice.max = [max_b[0], max_b[1], (z + 0.65).min(max_b[2])];
-            self.slice.enabled = true;
-            self.profile_sync_3d = false;
+        if let Some(enable_slab) = parsed_road_z_slab {
+            if enable_slab {
+                self.apply_road_z_slab();
+            } else {
+                self.slice.enabled = false;
+                self.profile_sync_3d = false;
+            }
             lines_dirty = true;
         }
         if let Some(hc) = parsed_highlight {
