@@ -115,7 +115,6 @@ impl PccApp {
         ));
     }
 
-    /// Collect all currently visible DXF polylines and points lives in `panels::dxf_geometry`.
     pub(crate) fn all_review_features(&self) -> Vec<ReviewFeatureItem> {
         let mut out = Vec::new();
         let o = self.cloud.origin_world;

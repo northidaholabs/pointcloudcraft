@@ -386,14 +386,55 @@ pub fn pick_nearest_dxf_to_ray(
     None
 }
 
+/// Resolve whether a Measure (`M`) click should snap to a DXF hit or a cloud point.
+/// Scales the depth bias modestly with ray distance (`max(0.25, 0.015 * ct)`) so planimetric
+/// DXF linework slightly below ground still snaps reliably without pulling through distant walls.
+pub fn choose_measure_hit(
+    dxf_hit: Option<DxfRayHit>,
+    cloud_hit: Option<(f32, CloudPointGpu)>,
+    origin_world: DVec3,
+) -> Option<PointMeasurement> {
+    match (dxf_hit, cloud_hit) {
+        (Some(dh), Some((ct, _))) if dh.ray_t <= ct + 0.25f32.max(0.015 * ct) => {
+            Some(dh.measurement)
+        }
+        (Some(dh), None) => Some(dh.measurement),
+        (_, Some((_, pt))) => Some(PointMeasurement::from_gpu_point(pt, origin_world)),
+        (None, None) => None,
+    }
+}
+
 /// Find the exact nearest point on any visible DXF point or polyline segment to `world_pt`
 /// in full f64 survey coordinates (optionally filtered case-insensitively by `layer_filter`).
+/// Uses 2D plan (XY) projection and interpolates Z at that station so horizontal offset is exact
+/// even on sloped 3D breaklines. Use [`nearest_dxf_point_to_world_with_mode`] with `use_3d = true`
+/// when true 3D Euclidean nearest-point projection is requested.
 pub fn nearest_dxf_point_to_world(
     world_pt: [f64; 3],
     polylines: &[DxfPolyline3d],
     points: &[DxfPoint3d],
     origin_world: DVec3,
     layer_filter: Option<&str>,
+) -> Option<(PointMeasurement, DistanceMeasurement)> {
+    nearest_dxf_point_to_world_with_mode(
+        world_pt,
+        polylines,
+        points,
+        origin_world,
+        layer_filter,
+        false,
+    )
+}
+
+/// Same as [`nearest_dxf_point_to_world`], switching between XY plan projection (`use_3d = false`,
+/// default surveyor offset) and full 3D Euclidean segment projection (`use_3d = true`).
+pub fn nearest_dxf_point_to_world_with_mode(
+    world_pt: [f64; 3],
+    polylines: &[DxfPolyline3d],
+    points: &[DxfPoint3d],
+    origin_world: DVec3,
+    layer_filter: Option<&str>,
+    use_3d: bool,
 ) -> Option<(PointMeasurement, DistanceMeasurement)> {
     let filter_norm = layer_filter
         .map(str::trim)
@@ -407,15 +448,35 @@ pub fn nearest_dxf_point_to_world(
     };
 
     let p = DVec3::from_array(world_pt);
-    let mut best: Option<(f64, [f64; 3], &str, &str)> = None; // (dist2, world, kind, layer)
+    let score_of = |w: [f64; 3]| -> (f64, f64) {
+        let diff = DVec3::from_array(w) - p;
+        if use_3d {
+            (diff.length_squared(), 0.0)
+        } else {
+            let xy2 = diff.x * diff.x + diff.y * diff.y;
+            (xy2, diff.z * diff.z)
+        }
+    };
+    struct BestDxfHit<'a> {
+        score: (f64, f64),
+        world: [f64; 3],
+        kind: &'a str,
+        layer: &'a str,
+    }
+    let mut best: Option<BestDxfHit<'_>> = None;
 
     for pt in points {
         if !layer_ok(&pt.layer) {
             continue;
         }
-        let d2 = (DVec3::from_array(pt.pos) - p).length_squared();
-        if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
-            best = Some((d2, pt.pos, "dxf_point", pt.layer.as_str()));
+        let sc = score_of(pt.pos);
+        if best.as_ref().is_none_or(|b| sc < b.score) {
+            best = Some(BestDxfHit {
+                score: sc,
+                world: pt.pos,
+                kind: "dxf_point",
+                layer: pt.layer.as_str(),
+            });
         }
     }
 
@@ -429,9 +490,14 @@ pub fn nearest_dxf_point_to_world(
         }
         if n == 1 {
             let w = pl.vertices[0];
-            let d2 = (DVec3::from_array(w) - p).length_squared();
-            if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
-                best = Some((d2, w, "dxf_vertex", pl.layer.as_str()));
+            let sc = score_of(w);
+            if best.as_ref().is_none_or(|b| sc < b.score) {
+                best = Some(BestDxfHit {
+                    score: sc,
+                    world: w,
+                    kind: "dxf_vertex",
+                    layer: pl.layer.as_str(),
+                });
             }
             continue;
         }
@@ -440,28 +506,48 @@ pub fn nearest_dxf_point_to_world(
             let a = DVec3::from_array(pl.vertices[i]);
             let b = DVec3::from_array(pl.vertices[(i + 1) % n]);
             let ab = b - a;
-            let len2 = ab.length_squared();
-            let s = if len2 > 1e-18 {
-                ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+            let s = if use_3d {
+                let len2 = ab.length_squared();
+                if len2 > 1e-18 {
+                    ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             } else {
-                0.0
+                let ab_xy2 = ab.x * ab.x + ab.y * ab.y;
+                if ab_xy2 > 1e-18 {
+                    let pa_x = p.x - a.x;
+                    let pa_y = p.y - a.y;
+                    ((pa_x * ab.x + pa_y * ab.y) / ab_xy2).clamp(0.0, 1.0)
+                } else if ab.z.abs() > 1e-9 {
+                    // Purely vertical linework (e.g. pole axis): project along Z.
+                    ((p.z - a.z) / ab.z).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             };
             let proj = a + ab * s;
-            let d2 = (proj - p).length_squared();
+            let proj_arr = proj.to_array();
+            let sc = score_of(proj_arr);
             let kind = if s <= 1e-6 || s >= 1.0 - 1e-6 {
                 "dxf_vertex"
             } else {
                 "dxf_segment"
             };
-            if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
-                best = Some((d2, proj.to_array(), kind, pl.layer.as_str()));
+            if best.as_ref().is_none_or(|b| sc < b.score) {
+                best = Some(BestDxfHit {
+                    score: sc,
+                    world: proj_arr,
+                    kind,
+                    layer: pl.layer.as_str(),
+                });
             }
         }
     }
 
-    best.map(|(_, w_hit, kind, layer)| {
-        let m = PointMeasurement::from_dxf_snap(w_hit, origin_world, kind, layer);
-        let d = measure_distance(world_pt, w_hit);
+    best.map(|b| {
+        let m = PointMeasurement::from_dxf_snap(b.world, origin_world, b.kind, b.layer);
+        let d = measure_distance(world_pt, b.world);
         (m, d)
     })
 }
@@ -626,7 +712,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit_close.measurement.snap_layer.as_deref(), Some("CURB"));
+        assert!((hit_close.measurement.world_xyz[0] - origin.x).abs() < 1e-3);
         assert!((hit_close.measurement.world_xyz[1] - (origin.y + 22.0)).abs() < 1e-3);
+        assert!((hit_close.measurement.world_xyz[2] - (origin.z + 1.0)).abs() < 1e-3);
 
         // Aim at POLE DxfPoint3d.
         let dir_pole = Vec3::new(8.0, 12.0, 3.0).normalize().to_array();
@@ -721,5 +809,90 @@ mod tests {
         assert_eq!(m_curb.snap_layer.as_deref(), Some("CURB"));
         assert!((d_curb.horiz_dist - 0.47).abs() < 1e-9);
         assert!((d_curb.delta_z - 0.14).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nearest_dxf_sloped_breakline_uses_plan_xy_projection() {
+        let origin = DVec3::new(400_000.0, 4_500_000.0, 100.0);
+        // 10% grade line from (0, 0, 0) to (10, 0, 1).
+        let polylines = vec![DxfPolyline3d {
+            layer: "CURB".to_string(),
+            vertices: vec![
+                [origin.x, origin.y, origin.z],
+                [origin.x + 10.0, origin.y, origin.z + 1.0],
+            ],
+            closed: false,
+        }];
+        // Cloud point at (4, 0.03, 0.9): true plan offset = 0.03 m, line Z at station 4 = 0.4 m.
+        let (m, d) = nearest_dxf_point_to_world(
+            [origin.x + 4.0, origin.y + 0.03, origin.z + 0.9],
+            &polylines,
+            &[],
+            origin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(m.snap_kind.as_deref(), Some("dxf_segment"));
+        assert!((m.world_xyz[0] - (origin.x + 4.0)).abs() < 1e-9);
+        assert!((m.world_xyz[1] - origin.y).abs() < 1e-9);
+        assert!((m.world_xyz[2] - (origin.z + 0.4)).abs() < 1e-9);
+        assert!((d.horiz_dist - 0.03).abs() < 1e-9);
+        assert!((d.delta_z - (-0.5)).abs() < 1e-9);
+
+        // Explicit 3D mode slides along the sloped line toward p.z=0.9 (s = 40.9/101).
+        let (m3d, d3d) = nearest_dxf_point_to_world_with_mode(
+            [origin.x + 4.0, origin.y + 0.03, origin.z + 0.9],
+            &polylines,
+            &[],
+            origin,
+            None,
+            true,
+        )
+        .unwrap();
+        let s3d = 40.9f64 / 101.0;
+        assert!((m3d.world_xyz[0] - (origin.x + 10.0 * s3d)).abs() < 1e-9);
+        assert!(d3d.horiz_dist > 0.05);
+    }
+
+    #[test]
+    fn choose_measure_hit_scales_depth_tolerance_with_distance() {
+        let origin = DVec3::ZERO;
+        let cloud_pt = CloudPointGpu::new([0.0, 40.0, 0.0], 0.5, [255, 255, 255, 255], 2);
+        let dxf_close = DxfRayHit {
+            measurement: PointMeasurement::from_dxf_snap(
+                [0.0, 40.5, -0.4],
+                origin,
+                "dxf_vertex",
+                "CURB",
+            ),
+            ray_t: 40.5, // within max(0.25, 0.015 * 40.0 = 0.60)
+            tan_sq: 0.0,
+        };
+        let dxf_wall = DxfRayHit {
+            measurement: PointMeasurement::from_dxf_snap(
+                [0.0, 42.0, 0.0],
+                origin,
+                "dxf_vertex",
+                "CURB",
+            ),
+            ray_t: 42.0, // beyond 40.6
+            tan_sq: 0.0,
+        };
+        let picked = choose_measure_hit(Some(dxf_close), Some((40.0, cloud_pt)), origin).unwrap();
+        assert_eq!(picked.snap_layer.as_deref(), Some("CURB"));
+        let picked_cloud =
+            choose_measure_hit(Some(dxf_wall), Some((40.0, cloud_pt)), origin).unwrap();
+        assert!(picked_cloud.snap_layer.is_none());
+    }
+
+    #[test]
+    fn point_measurement_serde_backwards_compatible() {
+        let legacy = r#"{"world_xyz":[1.0,2.0,3.0],"local_xyz":[0.0,0.0,0.0],"classification":2,"intensity":0.5}"#;
+        let parsed: PointMeasurement = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.snap_kind.is_none());
+        assert!(parsed.snap_layer.is_none());
+        let roundtrip = serde_json::to_string(&parsed).unwrap();
+        assert!(!roundtrip.contains("snap_kind"));
+        assert!(!roundtrip.contains("snap_layer"));
     }
 }

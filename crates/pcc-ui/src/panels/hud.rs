@@ -413,6 +413,8 @@ impl PccApp {
                     _ => "dxf",
                 };
                 format!("DXF {} · {}", layer, kind)
+            } else if m.snap_kind.as_deref() == Some("manual") {
+                "Manual".to_string()
             } else {
                 format!("Cloud · Cls {}", m.classification)
             }
@@ -436,10 +438,15 @@ impl PccApp {
                                 .color(theme::ACCENT_AMBER),
                             );
                             ui.checkbox(&mut self.measure_dxf_snap, "DXF Snap");
-                            if !self.measure_points.is_empty() && has_dxf
+                            let can_snap_nearest = has_dxf
+                                && self
+                                    .measure_points
+                                    .last()
+                                    .is_some_and(|m| m.snap_layer.is_none());
+                            if can_snap_nearest
                                 && ui
                                     .small_button("-> Nearest DXF")
-                                    .on_hover_text("Measure offset from last point to nearest visible DXF geometry")
+                                    .on_hover_text("Measure offset from last cloud point to nearest visible DXF geometry")
                                     .clicked()
                             {
                                 snap_nearest_clicked = true;

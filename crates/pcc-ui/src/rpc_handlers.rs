@@ -1013,6 +1013,59 @@ mod tests {
         assert!((app.camera.target.y - 0.013).abs() < 1e-3);
         assert!(app.measure_mode);
         assert_eq!(app.measure_points.len(), 2);
+        // Error paths & contract checks.
+        let m_bad = app
+            .handle_control_rpc(
+                json!(1043),
+                "pcc.measure",
+                &json!({"nearest_dxf_from": [1.0, 2.0]}),
+            )
+            .unwrap();
+        assert_eq!(m_bad["error"]["code"], -32602);
+        let m_bad_mode = app
+            .handle_control_rpc(
+                json!(1044),
+                "pcc.measure",
+                &json!({"nearest_dxf_from": [o0.x, o0.y, o0.z], "offset_mode": "diag"}),
+            )
+            .unwrap();
+        assert_eq!(m_bad_mode["error"]["code"], -32602);
+        let m_missing = app
+            .handle_control_rpc(
+                json!(1045),
+                "pcc.measure",
+                &json!({"nearest_dxf_from": [o0.x, o0.y, o0.z], "layer": "NO_SUCH_LAYER"}),
+            )
+            .unwrap();
+        assert_eq!(m_missing["error"]["code"], -32000);
+        // Default clear_first is false (appends instead of wiping existing points).
+        let _ = app.handle_control_rpc(
+            json!(1046),
+            "pcc.measure",
+            &json!({"nearest_dxf_from": [o0.x + 5.0, o0.y + 0.05, o0.z], "layer": "ROAD_MARKING", "show_in_ui": false}),
+        );
+        assert_eq!(app.measure_points.len(), 2);
+        let _ = app.handle_control_rpc(
+            json!(1047),
+            "pcc.measure",
+            &json!({"nearest_dxf_from": [o0.x + 5.0, o0.y + 0.05, o0.z], "layer": "ROAD_MARKING", "snap_from_cloud": true}),
+        );
+        assert_eq!(app.measure_points.len(), 4);
+        // set_ui_points tags manual points and query echoes measure_mode/dxf_snap.
+        let m_set = app
+            .handle_control_rpc(
+                json!(1048),
+                "pcc.measure",
+                &json!({"set_ui_points": [[o0.x, o0.y, o0.z]], "dxf_snap": false}),
+            )
+            .unwrap();
+        assert_eq!(m_set["result"]["points"][0]["snap_kind"], "manual");
+        let m_q = app
+            .handle_control_rpc(json!(1049), "pcc.measure", &json!({}))
+            .unwrap();
+        assert_eq!(m_q["result"]["measure_mode"], true);
+        assert_eq!(m_q["result"]["dxf_snap"], false);
+        app.measure_dxf_snap = true;
         app.handle_control_rpc(json!(1042), "pcc.measure", &json!({"clear": true}))
             .unwrap();
         assert!(app.measure_points.is_empty());

@@ -1,13 +1,40 @@
 use crate::workspace::QaStatusFilter;
 use crate::PccApp;
 use pcc_core::{
-    feature_id_for_point, feature_id_for_polyline, DxfDocument, DxfPoint3d, DxfPolyline3d,
-    FeatureReviewStatus, QaStatus,
+    feature_id_for_point, feature_id_for_polyline, nearest_dxf_point_to_world_with_mode,
+    DxfDocument, DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, PointMeasurement, QaFlag,
+    QaStatus,
 };
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+fn is_qa_flag_snappable(
+    flag: &QaFlag,
+    hidden_layers: &BTreeSet<String>,
+    show_rejected: bool,
+) -> bool {
+    if flag.polyline_local.len() < 2 || flag.status == QaStatus::Accepted {
+        return false;
+    }
+    !hidden_layers.contains(&flag.layer) && (flag.status != QaStatus::Rejected || show_rejected)
+}
+
+fn parse_pt3_local(v: &Value) -> Option<[f64; 3]> {
+    let arr = v.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let z = arr[2].as_f64()?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
 
 impl PccApp {
-    /// Early-exit check whether any DXF polyline or point is currently visible,
+    /// Early-exit check whether any snappable DXF polyline or point is currently visible,
     /// avoiding per-frame cloning inside HUD rendering.
+    /// Note: rejected QA flags are excluded unless `qa_status_filter == QaStatusFilter::Rejected`
+    /// (faded-red rejected flags remain drawn in `build_scene_lines` for review context only).
     pub(crate) fn has_visible_dxf_geometry(&self) -> bool {
         let show_rejected = self.qa_status_filter == QaStatusFilter::Rejected;
         let keep_id = |id: &str, default_status: FeatureReviewStatus| -> bool {
@@ -61,8 +88,7 @@ impl PccApp {
                 let target_layer = flag.layer.strip_prefix("SUGGEST_").unwrap_or(&flag.layer);
                 !self.overlay_hidden_layers.contains(target_layer)
             } else {
-                !self.overlay_hidden_layers.contains(&flag.layer)
-                    && (flag.status != QaStatus::Rejected || show_rejected)
+                is_qa_flag_snappable(flag, &self.overlay_hidden_layers, show_rejected)
             }
         }) {
             return true;
@@ -85,8 +111,10 @@ impl PccApp {
         false
     }
 
-    /// Collect all currently visible DXF polylines and points (overlay, drafted, human-added,
-    /// and built-in cloud/QA polylines) matching `build_scene_lines` visibility filters.
+    /// Collect all currently snappable DXF polylines and points (overlay, drafted, human-added,
+    /// accepted/pending QA polylines, and built-in cloud baseline). Rejected QA flags are
+    /// excluded unless `qa_status_filter == QaStatusFilter::Rejected` (even though
+    /// `build_scene_lines` still draws them in faded red for review context).
     pub(crate) fn visible_dxf_geometry(&self) -> (Vec<DxfPolyline3d>, Vec<DxfPoint3d>) {
         let show_rejected = self.qa_status_filter == QaStatusFilter::Rejected;
         let keep_id = |id: &str, default_status: FeatureReviewStatus| -> bool {
@@ -159,11 +187,7 @@ impl PccApp {
 
         let o = self.cloud.origin_world;
         for flag in &self.qa_queue.flags {
-            if flag.polyline_local.len() < 2
-                || flag.status == QaStatus::Accepted
-                || self.overlay_hidden_layers.contains(&flag.layer)
-                || (flag.status == QaStatus::Rejected && !show_rejected)
-            {
+            if !is_qa_flag_snappable(flag, &self.overlay_hidden_layers, show_rejected) {
                 continue;
             }
             polylines.push(DxfPolyline3d {
@@ -178,5 +202,236 @@ impl PccApp {
         }
 
         (polylines, points)
+    }
+
+    pub(crate) fn handle_rpc_measure_nearest_dxf(
+        &mut self,
+        id: Value,
+        params: &Value,
+        from_val: &Value,
+    ) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+        let Some(raw_from_world) = parse_pt3_local(from_val) else {
+            return err(
+                -32602,
+                "Invalid params: nearest_dxf_from must be [x, y, z] finite numbers",
+            );
+        };
+        let use_3d = match params.get("offset_mode").and_then(|v| v.as_str()) {
+            None | Some("xy") => false,
+            Some("3d") => true,
+            Some(_) => {
+                return err(
+                    -32602,
+                    "Invalid params: offset_mode must be 'xy' (default) or '3d'",
+                );
+            }
+        };
+        let layer_filter = params.get("layer").and_then(|v| v.as_str());
+        let show_in_ui = params
+            .get("show_in_ui")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let clear_first = params
+            .get("clear_first")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let snap_from_cloud = params
+            .get("snap_from_cloud")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let focus = params
+            .get("focus")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let focus_dist = params
+            .get("focus_distance")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(1.0, 100.0))
+            .unwrap_or(5.0);
+
+        let o = self.cloud.origin_world;
+        let from_meas = if snap_from_cloud && !self.cloud.points.is_empty() {
+            let q = glam::Vec3::new(
+                (raw_from_world[0] - o.x) as f32,
+                (raw_from_world[1] - o.y) as f32,
+                (raw_from_world[2] - o.z) as f32,
+            );
+            let slice_bounds = self
+                .slice
+                .enabled
+                .then_some((self.slice.min, self.slice.max));
+            let mut best: Option<(f32, pcc_core::CloudPointGpu)> = None;
+            for &pt in self.cloud.points.iter() {
+                let cls_bit = 1u32 << (pt.classification().min(31));
+                if (self.class_mask & cls_bit) == 0 {
+                    continue;
+                }
+                if let Some((mn, mx)) = slice_bounds {
+                    if pt.pos[0] < mn[0]
+                        || pt.pos[0] > mx[0]
+                        || pt.pos[1] < mn[1]
+                        || pt.pos[1] > mx[1]
+                        || pt.pos[2] < mn[2]
+                        || pt.pos[2] > mx[2]
+                    {
+                        continue;
+                    }
+                }
+                let d2 = (glam::Vec3::from_array(pt.pos) - q).length_squared();
+                if best.is_none_or(|(bd2, _)| d2 < bd2) {
+                    best = Some((d2, pt));
+                }
+            }
+            match best {
+                Some((_, pt)) => PointMeasurement::from_gpu_point(pt, o),
+                None => PointMeasurement {
+                    world_xyz: raw_from_world,
+                    local_xyz: [q.x, q.y, q.z],
+                    classification: 0,
+                    intensity: 0.0,
+                    snap_kind: Some("manual".to_string()),
+                    snap_layer: None,
+                },
+            }
+        } else {
+            PointMeasurement {
+                world_xyz: raw_from_world,
+                local_xyz: [
+                    (raw_from_world[0] - o.x) as f32,
+                    (raw_from_world[1] - o.y) as f32,
+                    (raw_from_world[2] - o.z) as f32,
+                ],
+                classification: 0,
+                intensity: 0.0,
+                snap_kind: Some("manual".to_string()),
+                snap_layer: None,
+            }
+        };
+        let from_world = from_meas.world_xyz;
+        let (polylines, points) = self.visible_dxf_geometry();
+        let Some((dxf_meas, dist)) = nearest_dxf_point_to_world_with_mode(
+            from_world,
+            &polylines,
+            &points,
+            self.cloud.origin_world,
+            layer_filter,
+            use_3d,
+        ) else {
+            return err(
+                -32000,
+                "No visible DXF geometry matched for nearest_dxf_from",
+            );
+        };
+        if show_in_ui {
+            if clear_first {
+                self.measure_points.clear();
+            }
+            self.measure_points.push(from_meas.clone());
+            self.measure_points.push(dxf_meas.clone());
+            self.measure_mode = true;
+            self.draft_mode = false;
+            self.drop_point_mode = false;
+            self.refresh_lines();
+        }
+        if focus {
+            let mid = [
+                0.5 * (from_meas.local_xyz[0] + dxf_meas.local_xyz[0]),
+                0.5 * (from_meas.local_xyz[1] + dxf_meas.local_xyz[1]),
+                0.5 * (from_meas.local_xyz[2] + dxf_meas.local_xyz[2]),
+            ];
+            self.camera.focus_on(mid, focus_dist);
+            self.profile_center_x = mid[0];
+            self.sync_slice_to_profile();
+        }
+        ok(json!({
+            "from": from_meas,
+            "to": dxf_meas,
+            "distance": dist,
+            "offset_mode": if use_3d { "3d" } else { "xy" },
+            "layer": dxf_meas.snap_layer,
+            "snap_kind": dxf_meas.snap_kind,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+
+    #[test]
+    fn has_visible_dxf_geometry_matches_visible_dxf_geometry_filters() {
+        let mut app = test_app(false);
+        app.qa_queue.flags.clear();
+        app.drafted_polylines.clear();
+        app.added_points.clear();
+        app.overlay_dxf = None;
+
+        // Add one accepted SUGGEST_ flag, one rejected flag, and verify parity across filters.
+        app.qa_queue.flags.push(QaFlag {
+            id: "QA-ACC".to_string(),
+            layer: "SUGGEST_CURB".to_string(),
+            reason: "Missing curb".to_string(),
+            confidence: 0.9,
+            pos_local: [0.0, 0.0, 0.0],
+            polyline_local: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            status: QaStatus::Accepted,
+        });
+        app.qa_queue.flags.push(QaFlag {
+            id: "QA-REJ".to_string(),
+            layer: "NOISE".to_string(),
+            reason: "Noise".to_string(),
+            confidence: 0.3,
+            pos_local: [5.0, 0.0, 0.0],
+            polyline_local: vec![[5.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+            status: QaStatus::Rejected,
+        });
+
+        // Hide CURB (stripped target of SUGGEST_CURB) and verify rejected NOISE is hidden in All.
+        app.overlay_hidden_layers.insert("CURB".to_string());
+        app.qa_status_filter = QaStatusFilter::All;
+        let (p1, pts1) = app.visible_dxf_geometry();
+        let non_empty1 = !p1.is_empty() || !pts1.is_empty();
+        assert_eq!(app.has_visible_dxf_geometry(), non_empty1);
+        assert!(!p1.iter().any(|pl| pl.layer == "NOISE"));
+
+        // Under Rejected filter, NOISE becomes snappable.
+        app.qa_status_filter = QaStatusFilter::Rejected;
+        let (p2, pts2) = app.visible_dxf_geometry();
+        let non_empty2 = !p2.is_empty() || !pts2.is_empty();
+        assert_eq!(app.has_visible_dxf_geometry(), non_empty2);
+        assert!(p2.iter().any(|pl| pl.layer == "NOISE"));
+
+        // Rejecting an overlay polyline hides it under All and keeps parity.
+        let o = app.cloud.origin_world;
+        let verts = vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]];
+        let id = feature_id_for_polyline("TEST_L", &verts);
+        let mut doc = DxfDocument::default();
+        doc.add_polyline("TEST_L", verts, false).unwrap();
+        app.overlay_dxf = Some(doc);
+        app.feature_reviews
+            .insert(id, FeatureReviewStatus::Rejected);
+        app.qa_status_filter = QaStatusFilter::All;
+        let (p3, pts3) = app.visible_dxf_geometry();
+        assert_eq!(
+            app.has_visible_dxf_geometry(),
+            !p3.is_empty() || !pts3.is_empty()
+        );
+        assert!(!p3.iter().any(|pl| pl.layer == "TEST_L"));
     }
 }

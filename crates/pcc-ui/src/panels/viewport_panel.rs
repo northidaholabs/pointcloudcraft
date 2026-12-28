@@ -159,17 +159,11 @@ impl PccApp {
                                 (t, pt)
                             });
 
-                            let chosen = match (dxf_hit, cloud_hit) {
-                                (Some(dh), Some((ct, _))) if dh.ray_t <= ct + 0.25 => {
-                                    Some(dh.measurement)
-                                }
-                                (Some(dh), None) => Some(dh.measurement),
-                                (_, Some((_, pt))) => Some(PointMeasurement::from_gpu_point(
-                                    pt,
-                                    self.cloud.origin_world,
-                                )),
-                                (None, None) => None,
-                            };
+                            let chosen = pcc_core::choose_measure_hit(
+                                dxf_hit,
+                                cloud_hit,
+                                self.cloud.origin_world,
+                            );
 
                             if let Some(m) = chosen {
                                 let unit_suffix =
