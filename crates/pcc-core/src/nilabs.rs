@@ -66,7 +66,9 @@ impl NarrowAiWorkflow {
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "corridor" | "corridor-linework" | "road" | "planimetrics" => Some(Self::Corridor),
+            "corridor" | "corridor-linework" | "road" | "roadway" | "roadways" | "planimetrics" => {
+                Some(Self::Corridor)
+            }
             "canopy" | "canopy-tree" | "tree" | "trees" | "forest" => Some(Self::Canopy),
             _ => None,
         }
@@ -1074,9 +1076,26 @@ mod tests {
             Some(NarrowAiWorkflow::Corridor)
         );
         assert_eq!(
+            NarrowAiWorkflow::from_str_loose("roadway"),
+            Some(NarrowAiWorkflow::Corridor)
+        );
+        assert_eq!(
+            NarrowAiWorkflow::from_str_loose(" Roadway "),
+            Some(NarrowAiWorkflow::Corridor)
+        );
+        assert_eq!(
+            NarrowAiWorkflow::from_str_loose("roadways"),
+            Some(NarrowAiWorkflow::Corridor)
+        );
+        assert_eq!(
             NarrowAiWorkflow::from_str_loose("trees"),
             Some(NarrowAiWorkflow::Canopy)
         );
+        assert_eq!(
+            NarrowAiWorkflow::from_str_loose("canopy"),
+            Some(NarrowAiWorkflow::Canopy)
+        );
+        assert_eq!(NarrowAiWorkflow::from_str_loose("bogus"), None);
         assert_eq!(
             NarrowAiWorkflow::Corridor.display_name(),
             "Roadway Extraction AI"
