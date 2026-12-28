@@ -1,0 +1,17 @@
+# Smithery configuration for PointCloudCraft (pcc mcp)
+# https://smithery.ai/docs/config
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      pccBinary:
+        type: string
+        default: pcc
+        description: Path to the installed PointCloudCraft CLI binary (pcc or pcc.exe).
+  commandFunction: |-
+    (config) => ({
+      command: config.pccBinary || 'pcc',
+      args: ['mcp'],
+      env: {}
+    })
