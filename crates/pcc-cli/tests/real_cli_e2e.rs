@@ -301,3 +301,100 @@ fn pcc_inspect_audit_and_mcp_work_on_real_laz() {
         t_mcp.elapsed().as_millis()
     );
 }
+
+#[test]
+fn pcc_batch_accepts_help_advertised_workflow_aliases() {
+    let help_out = Command::new(pcc_bin())
+        .args(["batch", "--help"])
+        .output()
+        .expect("run pcc batch --help");
+    assert!(
+        help_out.status.success(),
+        "pcc batch --help failed: {}",
+        String::from_utf8_lossy(&help_out.stderr)
+    );
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_text.contains("roadway|corridor"),
+        "expected roadway|corridor in batch --help:\n{}",
+        help_text
+    );
+    assert!(
+        help_text.contains("canopy|trees"),
+        "expected canopy|trees in batch --help:\n{}",
+        help_text
+    );
+
+    let missing_file = std::env::temp_dir()
+        .join(format!(
+            "pcc_batch_alias_nonexistent_{}.laz",
+            std::process::id()
+        ))
+        .to_string_lossy()
+        .to_string();
+
+    let out = Command::new(pcc_bin())
+        .args([
+            "batch",
+            "-w",
+            "roadway",
+            "-w",
+            "trees",
+            &missing_file,
+            "--target",
+            "local",
+        ])
+        .env("PCC_NILABS_LOCAL_URL", "http://127.0.0.1:1")
+        .output()
+        .expect("run pcc batch with roadway and trees");
+    assert!(
+        out.status.success(),
+        "pcc batch -w roadway -w trees failed (status={:?})\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse batch JSON output");
+    assert_eq!(parsed["total"], 2);
+    assert_eq!(parsed["items"][0]["workflow"], "corridor");
+    assert_eq!(parsed["items"][1]["workflow"], "canopy");
+
+    let dedup_out = Command::new(pcc_bin())
+        .args([
+            "batch",
+            "-w",
+            "roadway",
+            "-w",
+            "corridor",
+            &missing_file,
+            "--target",
+            "local",
+        ])
+        .env("PCC_NILABS_LOCAL_URL", "http://127.0.0.1:1")
+        .output()
+        .expect("run pcc batch with duplicate roadway and corridor");
+    assert!(
+        dedup_out.status.success(),
+        "pcc batch -w roadway -w corridor failed (status={:?})\nstdout: {}\nstderr: {}",
+        dedup_out.status,
+        String::from_utf8_lossy(&dedup_out.stdout),
+        String::from_utf8_lossy(&dedup_out.stderr)
+    );
+    let dedup_parsed: Value =
+        serde_json::from_slice(&dedup_out.stdout).expect("parse dedup batch JSON output");
+    assert_eq!(dedup_parsed["total"], 1);
+    assert_eq!(dedup_parsed["items"][0]["workflow"], "corridor");
+
+    let bogus_out = Command::new(pcc_bin())
+        .args(["batch", "-w", "bogus", &missing_file, "--target", "local"])
+        .env("PCC_NILABS_LOCAL_URL", "http://127.0.0.1:1")
+        .output()
+        .expect("run pcc batch with bogus workflow");
+    assert!(!bogus_out.status.success());
+    let bogus_stderr = String::from_utf8_lossy(&bogus_out.stderr);
+    assert!(
+        bogus_stderr.contains("Unknown workflow 'bogus'"),
+        "expected Unknown workflow 'bogus' in stderr, got:\n{}",
+        bogus_stderr
+    );
+}
