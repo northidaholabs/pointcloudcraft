@@ -112,6 +112,7 @@ impl PccApp {
             self.qa_status_filter,
             &self.draft_active,
             &self.measure_points,
+            self.active_feature_id.as_deref(),
         ));
     }
 
@@ -265,8 +266,16 @@ impl PccApp {
     pub(crate) fn focus_review_feature(&mut self, item: &ReviewFeatureItem) {
         self.active_feature_id = Some(item.id.clone());
         self.camera.focus_on(item.center_local, item.focus_dist);
+        if matches!(
+            item.source,
+            FeatureRef::OverlayPoint(_) | FeatureRef::AddedPoint(_)
+        ) && self.camera.pitch > 1.15
+        {
+            self.camera.pitch = 0.45;
+        }
         self.profile_center_x = item.center_local[0];
         self.sync_slice_to_profile();
+        self.refresh_lines();
         self.scroll_to_active_review = true;
     }
 
@@ -786,6 +795,9 @@ impl PccApp {
         if let Some(f) = self.qa_queue.active() {
             let pos = f.pos_local;
             self.camera.focus_on(pos, 14.0);
+            if self.camera.pitch > 1.15 {
+                self.camera.pitch = 0.45;
+            }
             self.profile_center_x = pos[0];
             self.sync_slice_to_profile();
         }
@@ -922,6 +934,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         let v_res = app
             .handle_control_rpc(
@@ -949,6 +962,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         assert!(filtered_lines.len() < baseline_lines.len());
 
@@ -1055,6 +1069,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         let rej_lines = build_scene_lines(
             &app.cloud,
@@ -1069,6 +1084,7 @@ mod tests {
             QaStatusFilter::Rejected,
             &[],
             &[],
+            None,
         );
         assert!(rej_lines.len() > norm_lines.len());
 
@@ -1192,5 +1208,32 @@ mod tests {
         assert!(!app.undo());
         assert_eq!(app.drafted_polylines.len(), 1);
         assert!(!app.show_grid);
+    }
+
+    #[test]
+    fn focusing_point_or_qa_from_top_view_tilts_to_oblique_pitch() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [o.x + 5.0, o.y + 3.0, o.z]).unwrap();
+        app.overlay_dxf = Some(ov);
+
+        // Top-down view on QA flag tilts obliquely so vertical poles remain visible.
+        app.camera.set_top_view();
+        assert!(app.camera.pitch > 1.15);
+        app.focus_active_qa();
+        assert!((app.camera.pitch - 0.45).abs() < 1e-4);
+
+        // Top-down view on All Features point tilts obliquely and refreshes lines.
+        app.camera.set_top_view();
+        app.pending_lines_upload = None;
+        let item = app
+            .all_review_features()
+            .into_iter()
+            .find(|it| it.layer == "POLE")
+            .unwrap();
+        app.focus_review_feature(&item);
+        assert!((app.camera.pitch - 0.45).abs() < 1e-4);
+        assert!(app.pending_lines_upload.is_some());
     }
 }

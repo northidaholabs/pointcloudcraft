@@ -420,7 +420,7 @@ impl PccApp {
             self.focus_active_qa();
         }
 
-        // Draw a glowing cyan/white 3D halo around the active feature in `All Features` punchcard mode.
+        // Draw a glowing cyan/white 3D halo + label pill around the active feature in `All Features` punchcard mode.
         if self.review_tab == ReviewTab::AllFeatures {
             if let Some(active_id) = &self.active_feature_id {
                 if let Some(item) = self
@@ -445,6 +445,24 @@ impl PccApp {
                                 19.0,
                                 egui::Stroke::new(1.2_f32, theme::BORDER_CYAN_ACTIVE),
                             );
+                            let galley = painter.layout_no_wrap(
+                                item.label.clone(),
+                                egui::FontId::proportional(11.5),
+                                theme::TEXT_PRIMARY,
+                            );
+                            let tag_pos = egui::pos2(sp.x + 22.0, sp.y - galley.size().y * 0.5);
+                            let tag_rect = egui::Rect::from_min_size(
+                                tag_pos - egui::vec2(6.0, 2.5),
+                                galley.size() + egui::vec2(12.0, 5.0),
+                            );
+                            painter.rect_filled(tag_rect, 6.0, theme::GLASS_STRONG);
+                            painter.rect_stroke(
+                                tag_rect,
+                                6.0,
+                                egui::Stroke::new(1.2_f32, theme::ACCENT_CYAN),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(tag_pos, galley, theme::TEXT_PRIMARY);
                         }
                     }
                 }
