@@ -683,36 +683,43 @@ impl PccApp {
                         }
                     }
                     ui.separator();
+                    let can_act = qa_actions_enabled(vis_features.len());
                     ui.horizontal(|ui| {
                         if ui
-                            .add(theme::accent_button(
-                                "+ Verify (A)",
-                                theme::EMERALD_SOLID,
-                                theme::TEXT_PRIMARY,
-                            ))
+                            .add_enabled(
+                                can_act,
+                                theme::accent_button(
+                                    VERIFY_ACTION_LABEL,
+                                    theme::EMERALD_SOLID,
+                                    theme::TEXT_PRIMARY,
+                                ),
+                            )
                             .clicked()
                         {
                             self.punch_active_feature(FeatureReviewStatus::Verified);
                         }
                         if ui
-                            .add(theme::accent_button(
-                                "x Reject (R)",
-                                theme::ROSE_SOLID,
-                                theme::TEXT_PRIMARY,
-                            ))
+                            .add_enabled(
+                                can_act,
+                                theme::accent_button(
+                                    "x Reject (R)",
+                                    theme::ROSE_SOLID,
+                                    theme::TEXT_PRIMARY,
+                                ),
+                            )
                             .clicked()
                         {
                             self.punch_active_feature(FeatureReviewStatus::Rejected);
                         }
                         if ui
-                            .small_button("<")
+                            .add_enabled(can_act, egui::Button::new("<").small())
                             .on_hover_text("Previous (Backspace)")
                             .clicked()
                         {
                             self.step_visible_review(-1);
                         }
                         if ui
-                            .small_button(">")
+                            .add_enabled(can_act, egui::Button::new(">").small())
                             .on_hover_text("Next (Space)")
                             .clicked()
                         {
@@ -726,7 +733,38 @@ impl PccApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_qa_card_title, qa_actions_enabled, QA_SHORTCUT_HINT, VERIFY_ACTION_LABEL};
+    use super::*;
+    use crate::test_app;
+    use pcc_core::DxfPoint3d;
+    use std::collections::BTreeMap;
+
+    fn button_disabled_states(app: &mut PccApp) -> BTreeMap<String, bool> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            app.draw_review_panel(ctx);
+        });
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit_update should be emitted when accesskit is enabled");
+        let mut states = BTreeMap::new();
+        for (_id, node) in update.nodes {
+            if node.role() == egui::accesskit::Role::Button {
+                if let Some(label) = node.label() {
+                    states.insert(label.to_string(), node.is_disabled());
+                }
+            }
+        }
+        states
+    }
 
     #[test]
     fn qa_card_title_includes_flag_id_when_present() {
@@ -742,5 +780,47 @@ mod tests {
         assert!(qa_actions_enabled(5));
         assert_eq!(VERIFY_ACTION_LABEL, "+ Verify (A)");
         assert!(QA_SHORTCUT_HINT.contains("[A] Verify"));
+    }
+
+    #[test]
+    fn all_features_action_buttons_disabled_when_empty_or_filtered_out() {
+        let mut app = test_app(false);
+        app.show_qa = true;
+        app.review_tab = ReviewTab::AllFeatures;
+
+        // Case 1: empty (0 features).
+        let empty = button_disabled_states(&mut app);
+        for label in [VERIFY_ACTION_LABEL, "x Reject (R)", "<", ">"] {
+            assert_eq!(
+                empty.get(label).copied(),
+                Some(true),
+                "expected button {label:?} to exist and be disabled when empty; got {empty:?}"
+            );
+        }
+
+        // Case 2: populated (1 visible feature).
+        app.added_points.push(DxfPoint3d {
+            layer: "POLE".into(),
+            pos: [1.0, 2.0, 3.0],
+        });
+        let populated = button_disabled_states(&mut app);
+        for label in [VERIFY_ACTION_LABEL, "x Reject (R)", "<", ">"] {
+            assert_eq!(
+                populated.get(label).copied(),
+                Some(false),
+                "expected button {label:?} to exist and be enabled with 1 visible feature; got {populated:?}"
+            );
+        }
+
+        // Case 3: filtered to 0 visible features.
+        app.overlay_hidden_layers.insert("POLE".into());
+        let filtered = button_disabled_states(&mut app);
+        for label in [VERIFY_ACTION_LABEL, "x Reject (R)", "<", ">"] {
+            assert_eq!(
+                filtered.get(label).copied(),
+                Some(true),
+                "expected button {label:?} to exist and be disabled when filtered empty; got {filtered:?}"
+            );
+        }
     }
 }
