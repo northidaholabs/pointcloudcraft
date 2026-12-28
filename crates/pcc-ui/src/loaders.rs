@@ -1,5 +1,6 @@
 use crate::viewport::{compute_class_counts, default_color_mode_for_cloud};
-use crate::PccApp;
+use crate::{PccApp, INTERACTIVE_REFINE_DELAY};
+use eframe::egui;
 use pcc_core::{
     feature_id_for_point, feature_id_for_polyline, CloudPointGpu, DxfDocument, DxfPoint3d,
     DxfPolyline3d, FeatureReviewStatus, LoadStreamEvent, PointCloud, QaQueue, Receipt,
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) struct InFlightLoad {
     pub(crate) started: Instant,
@@ -491,6 +492,41 @@ impl PccApp {
                 self.status_msg = "Save dialog closed unexpectedly".into();
             }
             _ => {}
+        }
+    }
+
+    /// Idle-friendly repainting: keep polling only when background workers or screenshot
+    /// capture are active; otherwise sleep at 0% GPU until the next user event.
+    pub(crate) fn schedule_idle_repaint(&self, ctx: &egui::Context) {
+        let has_bg_work = self.loading.is_some()
+            || self.export_rx.is_some()
+            || self.pick_file_rx.is_some()
+            || self.save_file_rx.is_some()
+            || self.profile_inflight.is_some()
+            || self.copilot_rx.is_some()
+            || self.narrow_ai_rx.is_some()
+            || self.native_ai.pick_model_dir_rx.is_some()
+            || self.x9_scanner.has_bg_work()
+            || self.narrow_ai_health_rx.is_some()
+            || self.local_adapt.in_flight.is_some()
+            || self.local_adapt.adapters_rx.is_some()
+            || self.local_adapt.starting_engine_since.is_some()
+            || self.cloud_otp_rx.is_some()
+            || self.batch_rx.is_some()
+            || self.pick_batch_files_rx.is_some()
+            || self.agent_toast.is_some()
+            || self.external_agent_activity.is_some()
+            || self.rpc_screenshot_reply.is_some()
+            || self.screenshot_out.is_some();
+        if has_bg_work {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if let Some(t) = self.last_camera_interaction {
+            let elapsed = Instant::now().saturating_duration_since(t);
+            if let Some(rem) = INTERACTIVE_REFINE_DELAY.checked_sub(elapsed) {
+                ctx.request_repaint_after(rem.max(Duration::from_millis(16)));
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 }
