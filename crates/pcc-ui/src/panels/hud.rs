@@ -443,7 +443,7 @@ impl PccApp {
                             ui.checkbox(&mut self.measure_dxf_snap, "DXF Snap");
                             if !self.measure_points.is_empty() && has_dxf
                                 && ui
-                                    .small_button("→ Nearest DXF")
+                                    .small_button("-> Nearest DXF")
                                     .on_hover_text("Measure offset from last point to nearest visible DXF geometry")
                                     .clicked()
                             {
@@ -491,7 +491,7 @@ impl PccApp {
                                 };
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{} → {}",
+                                        "{} -> {}",
                                         label_of(a),
                                         label_of(b)
                                     ))
