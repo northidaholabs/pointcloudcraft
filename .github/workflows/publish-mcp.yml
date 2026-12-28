@@ -90,17 +90,12 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ steps.ver.outputs.version }}"
-          TOKEN="$(curl -fsSL "https://ghcr.io/token?scope=repository:northidaholabs/pointcloudcraft:pull" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')"
-          CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" "https://ghcr.io/v2/northidaholabs/pointcloudcraft/manifests/${VERSION}" || echo 000)"
-          echo "GHCR anonymous manifest check -> HTTP ${CODE}"
-          if [ "$CODE" = "401" ] || [ "$CODE" = "403" ]; then
-            echo "::error::ghcr.io/northidaholabs/pointcloudcraft is not publicly pullable (HTTP ${CODE}). Switch package visibility to Public at https://github.com/orgs/northidaholabs/packages/container/package/pointcloudcraft/settings and re-run this workflow."
-            exit 1
-          fi
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Unexpected HTTP status ${CODE} checking GHCR manifest."
-            exit 1
-          fi
+          # docker buildx publishes an OCI image index (platform manifest + attestation).
+          # GHCR returns HTTP 404 MANIFEST_UNKNOWN unless Accept includes index/list types.
+          python3 packaging/check_ghcr_manifest.py \
+            --repository northidaholabs/pointcloudcraft \
+            --tag "${VERSION}" \
+            --tag latest
 
       - name: Align server.json version and OCI tag
         run: |
