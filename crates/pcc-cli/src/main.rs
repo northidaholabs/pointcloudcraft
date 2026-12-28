@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod bug_report;
 mod commands;
 
@@ -362,13 +364,24 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_measure",
-                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, and 2D polygon area (pass p1+p2, points array, clear:true, or {} to read active UI measurements).",
+                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, and cloud-to-DXF offset (pass p1+p2, points array, nearest_dxf_from + optional layer, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "p1": { "type": "array", "items": { "type": "number" } },
                                 "p2": { "type": "array", "items": { "type": "number" } },
                                 "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                                "nearest_dxf_from": { "type": "array", "items": { "type": "number" }, "description": "World [x, y, z] point to project onto nearest visible DXF line/point (ignores slice box)" },
+                                "layer": { "type": "string", "description": "Optional DXF layer filter for nearest_dxf_from" },
+                                "offset_mode": { "type": "string", "enum": ["xy", "3d"], "description": "Projection mode for nearest_dxf_from: 'xy' (default, exact plan offset) or '3d'" },
+                                "snap_from_cloud": { "type": "boolean", "description": "Snap nearest_dxf_from to the nearest visible cloud return first (respects slice box if enabled)" },
+                                "focus": { "type": "boolean", "description": "Focus viewport camera on measured midpoint (nearest_dxf_from)" },
+                                "focus_distance": { "type": "number", "description": "Camera distance in meters when focus is true (default 5.0)" },
+                                "measure_mode": { "type": "boolean" },
+                                "dxf_snap": { "type": "boolean" },
+                                "show_in_ui": { "type": "boolean", "description": "Show nearest_dxf_from segment in the live UI (default true)" },
+                                "clear_first": { "type": "boolean", "description": "Clear existing measure points before adding nearest_dxf_from (default false)" },
+                                "set_ui_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
                                 "clear": { "type": "boolean" }
                             }
                         }
@@ -782,7 +795,13 @@ mod tests {
             && t["inputSchema"]["properties"]["force"]["type"] == "boolean"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_status"));
-        assert!(tools.iter().any(|t| t["name"] == "pcc_measure"));
+        assert!(tools.iter().any(|t| {
+            t["name"] == "pcc_measure"
+                && t["inputSchema"]["properties"]["nearest_dxf_from"].is_object()
+                && t["inputSchema"]["properties"]["offset_mode"].is_object()
+                && t["inputSchema"]["properties"]["snap_from_cloud"].is_object()
+                && t["inputSchema"]["properties"]["dxf_snap"].is_object()
+        }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_draft_polyline"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_save_workspace"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));

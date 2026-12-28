@@ -2,7 +2,7 @@ use crate::workspace::{QaStatusFilter, ReviewTab};
 use crate::PccApp;
 use pcc_core::{
     feature_id_for_point, measure_distance, polygon_area_2d, CameraViewArg, DxfDocument,
-    DxfPoint3d, FeatureReviewStatus, QaStatus,
+    DxfPoint3d, FeatureReviewStatus, PointMeasurement, QaStatus,
 };
 use pcc_render::ColorMode;
 use serde_json::{json, Value};
@@ -300,10 +300,63 @@ impl PccApp {
                 None
             }
         };
+        if let Some(m_mode) = params.get("measure_mode").and_then(|v| v.as_bool()) {
+            self.measure_mode = m_mode;
+            if m_mode {
+                self.draft_mode = false;
+                self.drop_point_mode = false;
+            }
+        }
+        if let Some(snap) = params.get("dxf_snap").and_then(|v| v.as_bool()) {
+            self.measure_dxf_snap = snap;
+        }
         if params.get("clear").and_then(|v| v.as_bool()) == Some(true) {
             self.measure_points.clear();
             self.refresh_lines();
             return ok(json!({ "cleared": true }));
+        }
+        if let Some(from_val) = params.get("nearest_dxf_from") {
+            return self.handle_rpc_measure_nearest_dxf(id, params, from_val);
+        }
+        if let Some(ui_pts_val) = params.get("set_ui_points") {
+            let Some(arr) = ui_pts_val.as_array() else {
+                return err(
+                    -32602,
+                    "Invalid params: 'set_ui_points' must be an array of [x, y, z]",
+                );
+            };
+            let o = self.cloud.origin_world;
+            let mut next = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(w) = parse_pt3(item) else {
+                    return err(
+                        -32602,
+                        "Invalid params: every point in set_ui_points must be [x, y, z] finite numbers",
+                    );
+                };
+                next.push(PointMeasurement {
+                    world_xyz: w,
+                    local_xyz: [
+                        (w[0] - o.x) as f32,
+                        (w[1] - o.y) as f32,
+                        (w[2] - o.z) as f32,
+                    ],
+                    classification: 0,
+                    intensity: 0.0,
+                    snap_kind: Some("manual".to_string()),
+                    snap_layer: None,
+                });
+            }
+            self.measure_points = next;
+            self.measure_mode = true;
+            self.draft_mode = false;
+            self.drop_point_mode = false;
+            self.refresh_lines();
+            return ok(json!({
+                "points": self.measure_points,
+                "measure_mode": self.measure_mode,
+                "dxf_snap": self.measure_dxf_snap,
+            }));
         }
         if let (Some(v1), Some(v2)) = (params.get("p1"), params.get("p2")) {
             let (Some(p1), Some(p2)) = (parse_pt3(v1), parse_pt3(v2)) else {
@@ -359,6 +412,8 @@ impl PccApp {
             "points": self.measure_points,
             "last_distance": last_distance,
             "polygon_area_2d": area_2d,
+            "measure_mode": self.measure_mode,
+            "dxf_snap": self.measure_dxf_snap,
         }))
     }
 

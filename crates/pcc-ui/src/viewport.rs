@@ -215,19 +215,47 @@ pub(crate) fn build_scene_lines(
         }
     }
 
-    if measure_points.len() >= 2 {
-        for seg in measure_points.windows(2) {
-            let a = [
-                seg[0].local_xyz[0],
-                seg[0].local_xyz[1],
-                seg[0].local_xyz[2] + 0.05,
-            ];
-            let b = [
-                seg[1].local_xyz[0],
-                seg[1].local_xyz[1],
-                seg[1].local_xyz[2] + 0.05,
-            ];
-            push_segment_lines(&mut lines, a, b, [1.0, 0.88, 0.18, 1.0], false);
+    if !measure_points.is_empty() {
+        let amber = [1.0, 0.88, 0.18, 1.0];
+        let tick = 0.08f32;
+        for mp in measure_points {
+            let p = [mp.local_xyz[0], mp.local_xyz[1], mp.local_xyz[2] + 0.05];
+            push_segment_lines(
+                &mut lines,
+                [p[0] - tick, p[1], p[2]],
+                [p[0] + tick, p[1], p[2]],
+                amber,
+                false,
+            );
+            push_segment_lines(
+                &mut lines,
+                [p[0], p[1] - tick, p[2]],
+                [p[0], p[1] + tick, p[2]],
+                amber,
+                false,
+            );
+            push_segment_lines(
+                &mut lines,
+                [p[0], p[1], p[2] - tick],
+                [p[0], p[1], p[2] + tick],
+                amber,
+                false,
+            );
+        }
+        if measure_points.len() >= 2 {
+            for seg in measure_points.windows(2) {
+                let a = [
+                    seg[0].local_xyz[0],
+                    seg[0].local_xyz[1],
+                    seg[0].local_xyz[2] + 0.05,
+                ];
+                let b = [
+                    seg[1].local_xyz[0],
+                    seg[1].local_xyz[1],
+                    seg[1].local_xyz[2] + 0.05,
+                ];
+                push_segment_lines(&mut lines, a, b, amber, false);
+            }
         }
     }
 

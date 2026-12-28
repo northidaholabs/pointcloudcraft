@@ -29,7 +29,6 @@ pub(crate) fn format_profile_station_label(center_x: f32, depth: f32, units: &st
     }
 }
 
-
 /// Compute horizontal (X/cross) and vertical (Z) grid minor/major spacing matching the profile renderer.
 pub(crate) fn compute_profile_grid_steps(c_span: f32, z_span: f32) -> (i32, i32, i32, i32) {
     let c_step = (c_span.max(1.0) / 150.0).ceil().max(1.0) as i32;
@@ -515,8 +514,14 @@ mod tests {
         assert_eq!(format_world_z_label(684.0, 0, ""), "684");
         assert_eq!(format_world_z_label(650.0, 5, "m"), "655 m");
         assert_eq!(format_world_z_label(650.0, 5, "us-ft"), "655 us-ft");
-        assert_eq!(format_profile_station_label(-28.0, 2.0, "unknown"), "Station X = -28.0 · Depth 2.0");
-        assert_eq!(format_profile_station_label(-28.0, 2.0, "m"), "Station X = -28.0 m · Depth 2.0 m");
+        assert_eq!(
+            format_profile_station_label(-28.0, 2.0, "unknown"),
+            "Station X = -28.0 · Depth 2.0"
+        );
+        assert_eq!(
+            format_profile_station_label(-28.0, 2.0, "m"),
+            "Station X = -28.0 m · Depth 2.0 m"
+        );
     }
 
     #[test]
