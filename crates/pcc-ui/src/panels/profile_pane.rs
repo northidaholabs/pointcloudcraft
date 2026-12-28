@@ -1,4 +1,7 @@
-use crate::profile::{format_world_z_label, grid_start_aligned};
+use crate::profile::{
+    format_profile_grid_label, format_profile_station_label, format_world_z_label,
+    grid_start_aligned,
+};
 use crate::theme;
 use crate::PccApp;
 use eframe::egui;
@@ -27,24 +30,19 @@ impl PccApp {
                             .color(theme::TEXT_PRIMARY),
                     );
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Station X = {:.1} {} · Depth {:.1} {}",
+                        egui::RichText::new(format_profile_station_label(
                             self.profile_center_x,
-                            self.cloud.crs.units,
                             self.profile_depth,
-                            self.cloud.crs.units
+                            &self.cloud.crs.units,
                         ))
                         .small()
                         .color(theme::ACCENT_CYAN),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Major grid: 10 {} · Minor grid: 1 {}",
-                                self.cloud.crs.units, self.cloud.crs.units
-                            ))
-                            .small()
-                            .color(theme::TEXT_MUTED),
+                            egui::RichText::new(format_profile_grid_label(&self.cloud.crs.units))
+                                .small()
+                                .color(theme::TEXT_MUTED),
                         );
                     });
                 });

@@ -420,14 +420,17 @@ impl PccApp {
                                 clear_clicked = true;
                             }
                         });
+                        let unit_suffix = crate::viewport::clean_units(&self.cloud.crs.units)
+                            .map(|u| format!(" {}", u))
+                            .unwrap_or_default();
                         if let Some(last) = self.measure_points.last() {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "E {:.3} · N {:.3} · Z {:.3} {} (Cls {})",
+                                    "E {:.3} · N {:.3} · Z {:.3}{} (Cls {})",
                                     last.world_xyz[0],
                                     last.world_xyz[1],
                                     last.world_xyz[2],
-                                    self.cloud.crs.units,
+                                    unit_suffix,
                                     last.classification
                                 ))
                                 .small()
@@ -453,12 +456,8 @@ impl PccApp {
                             };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "3D {:.3} · Horiz {:.3} · dZ {:+.3} {} · Grade {}",
-                                    d.slope_dist,
-                                    d.horiz_dist,
-                                    d.delta_z,
-                                    self.cloud.crs.units,
-                                    grade_str
+                                    "3D {:.3} · Horiz {:.3} · dZ {:+.3}{} · Grade {}",
+                                    d.slope_dist, d.horiz_dist, d.delta_z, unit_suffix, grade_str
                                 ))
                                 .small()
                                 .color(theme::ACCENT_CYAN),
@@ -468,13 +467,15 @@ impl PccApp {
                             let wpts: Vec<[f64; 3]> =
                                 self.measure_points.iter().map(|m| m.world_xyz).collect();
                             let area = polygon_area_2d(&wpts);
+                            let area_label =
+                                match crate::viewport::clean_units(&self.cloud.crs.units) {
+                                    Some(u) => format!("2D Area: {:.2} sq {}", area, u),
+                                    None => format!("2D Area: {:.2} sq units", area),
+                                };
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "2D Area: {:.2} sq {}",
-                                    area, self.cloud.crs.units
-                                ))
-                                .small()
-                                .color(theme::ACCENT_EMERALD),
+                                egui::RichText::new(area_label)
+                                    .small()
+                                    .color(theme::ACCENT_EMERALD),
                             );
                         }
                     });

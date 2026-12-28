@@ -139,12 +139,16 @@ impl PccApp {
                         ) {
                             let m = PointMeasurement::from_gpu_point(pt, self.cloud.origin_world);
                             if self.measure_mode {
+                                let unit_suffix =
+                                    crate::viewport::clean_units(&self.cloud.crs.units)
+                                        .map(|u| format!(" {}", u))
+                                        .unwrap_or_default();
                                 self.status_msg = format!(
-                                    "Picked E {:.3}, N {:.3}, Z {:.3} {} (ASPRS {})",
+                                    "Picked E {:.3}, N {:.3}, Z {:.3}{} (ASPRS {})",
                                     m.world_xyz[0],
                                     m.world_xyz[1],
                                     m.world_xyz[2],
-                                    self.cloud.crs.units,
+                                    unit_suffix,
                                     m.classification
                                 );
                                 self.measure_points.push(m);
