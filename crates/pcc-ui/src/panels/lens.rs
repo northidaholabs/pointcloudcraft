@@ -117,13 +117,15 @@ impl PccApp {
                                 .strong()
                                 .color(theme::ACCENT_CYAN),
                         );
+                        let range_label = match crate::viewport::clean_units(&self.cloud.crs.units)
+                        {
+                            Some(u) => format!("{:.1} – {:.1} {}", z0, z1, u),
+                            None => format!("{:.1} – {:.1}", z0, z1),
+                        };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{:.1} – {:.1} {}",
-                                z0, z1, self.cloud.crs.units
-                            ))
-                            .small()
-                            .color(theme::TEXT_SECONDARY),
+                            egui::RichText::new(range_label)
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
                         );
                     }
                 });

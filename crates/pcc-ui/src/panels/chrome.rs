@@ -1,8 +1,8 @@
 use crate::palette::{filtered_palette_commands, resolve_palette_enter};
 use crate::theme;
 use crate::viewport::{
-    asprs_class_name, cloud_is_unclassified_only, format_compact_count, DRAFT_LAYERS,
-    DROP_POINT_LAYERS,
+    asprs_class_name, cloud_is_unclassified_only, format_compact_count, format_top_bar_cloud_badge,
+    DRAFT_LAYERS, DROP_POINT_LAYERS,
 };
 use crate::PccApp;
 use eframe::egui;
@@ -51,11 +51,10 @@ impl PccApp {
                                     )
                                     .on_hover_text(&self.cloud.name);
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} pts · {} {}",
-                                            format_compact_count(self.cloud.points.len()),
-                                            self.cloud.crs.label,
-                                            self.cloud.crs.units
+                                        egui::RichText::new(format_top_bar_cloud_badge(
+                                            self.cloud.points.len(),
+                                            &self.cloud.crs.label,
+                                            &self.cloud.crs.units,
                                         ))
                                         .small()
                                         .color(theme::TEXT_SECONDARY),

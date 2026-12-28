@@ -321,6 +321,31 @@ pub(crate) fn format_compact_count(n: usize) -> String {
     }
 }
 
+pub(crate) fn clean_units(units: &str) -> Option<&str> {
+    let trimmed = units.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn format_top_bar_cloud_badge(
+    point_count: usize,
+    crs_label: &str,
+    crs_units: &str,
+) -> String {
+    match clean_units(crs_units) {
+        Some(u) => format!(
+            "{} pts · {} {}",
+            format_compact_count(point_count),
+            crs_label,
+            u
+        ),
+        None => format!("{} pts · {}", format_compact_count(point_count), crs_label),
+    }
+}
+
 pub(crate) fn cloud_is_unclassified_only(counts: &[usize; 32]) -> bool {
     let total: usize = counts.iter().sum();
     if total == 0 {
@@ -445,5 +470,33 @@ mod tests {
         let solo_g = solo_class_bits(u32::MAX, ground);
         assert_eq!(solo_g, ground);
         assert_eq!(solo_class_bits(solo_g, ground), u32::MAX);
+    }
+
+    #[test]
+    fn top_bar_cloud_badge_omits_unknown_and_empty_units() {
+        assert_eq!(
+            format_top_bar_cloud_badge(1_200_000, "Local / Unknown CRS", "unknown"),
+            "1.2M pts · Local / Unknown CRS"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(500, "Local / Unknown CRS", "Unknown"),
+            "500 pts · Local / Unknown CRS"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(500, "Local / Unknown CRS", ""),
+            "500 pts · Local / Unknown CRS"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(500, "EPSG:2243", "unknown"),
+            "500 pts · EPSG:2243"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(135_000, "Local Metric (Demo Corridor)", "m"),
+            "135.0k pts · Local Metric (Demo Corridor) m"
+        );
+        assert_eq!(
+            format_top_bar_cloud_badge(1_200_000, "EPSG:2243", "us-ft"),
+            "1.2M pts · EPSG:2243 us-ft"
+        );
     }
 }

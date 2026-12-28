@@ -1,3 +1,4 @@
+use crate::viewport::clean_units;
 use crate::PccApp;
 use pcc_core::PointCloud;
 use pcc_render::SliceBox;
@@ -12,7 +13,27 @@ pub(crate) fn grid_start_aligned(min_val: f32, step: i32) -> i32 {
 
 /// Format a 2D profile elevation tick in true f64 world coordinates (`origin_z + local_z`).
 pub(crate) fn format_world_z_label(origin_z: f64, local_z: i32, units: &str) -> String {
-    format!("{:.0} {}", origin_z + local_z as f64, units)
+    match clean_units(units) {
+        Some(u) => format!("{:.0} {}", origin_z + local_z as f64, u),
+        None => format!("{:.0}", origin_z + local_z as f64),
+    }
+}
+
+pub(crate) fn format_profile_station_label(center_x: f32, depth: f32, units: &str) -> String {
+    match clean_units(units) {
+        Some(u) => format!(
+            "Station X = {:.1} {} · Depth {:.1} {}",
+            center_x, u, depth, u
+        ),
+        None => format!("Station X = {:.1} · Depth {:.1}", center_x, depth),
+    }
+}
+
+pub(crate) fn format_profile_grid_label(units: &str) -> String {
+    match clean_units(units) {
+        Some(u) => format!("Major grid: 10 {} · Minor grid: 1 {}", u, u),
+        None => "Major grid: 10 · Minor grid: 1".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -456,5 +477,40 @@ mod tests {
         assert!(start <= -137);
         assert_eq!(start.rem_euclid(3), 0);
         assert_eq!(format_world_z_label(650.0, 5, "m"), "655 m");
+    }
+
+    #[test]
+    fn profile_labels_omit_unknown_and_empty_units() {
+        assert_eq!(format_world_z_label(684.0, 0, "unknown"), "684");
+        assert_eq!(format_world_z_label(684.0, 0, "Unknown"), "684");
+        assert_eq!(format_world_z_label(684.0, 0, ""), "684");
+        assert_eq!(format_world_z_label(650.0, 5, "m"), "655 m");
+        assert_eq!(format_world_z_label(650.0, 5, "us-ft"), "655 us-ft");
+
+        assert_eq!(
+            format_profile_station_label(-28.0, 2.0, "unknown"),
+            "Station X = -28.0 · Depth 2.0"
+        );
+        assert_eq!(
+            format_profile_station_label(-28.0, 2.0, ""),
+            "Station X = -28.0 · Depth 2.0"
+        );
+        assert_eq!(
+            format_profile_station_label(-28.0, 2.0, "m"),
+            "Station X = -28.0 m · Depth 2.0 m"
+        );
+
+        assert_eq!(
+            format_profile_grid_label("unknown"),
+            "Major grid: 10 · Minor grid: 1"
+        );
+        assert_eq!(
+            format_profile_grid_label(""),
+            "Major grid: 10 · Minor grid: 1"
+        );
+        assert_eq!(
+            format_profile_grid_label("us-ft"),
+            "Major grid: 10 us-ft · Minor grid: 1 us-ft"
+        );
     }
 }
