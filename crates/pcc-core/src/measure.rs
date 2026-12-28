@@ -1,4 +1,4 @@
-use crate::CloudPointGpu;
+use crate::{CloudPointGpu, DxfPoint3d, DxfPolyline3d};
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,10 @@ pub struct PointMeasurement {
     pub local_xyz: [f32; 3],
     pub classification: u8,
     pub intensity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_layer: Option<String>,
 }
 
 impl PointMeasurement {
@@ -23,8 +27,38 @@ impl PointMeasurement {
             local_xyz: pt.pos,
             classification: pt.classification(),
             intensity: pt.intensity(),
+            snap_kind: Some("cloud".to_string()),
+            snap_layer: None,
         }
     }
+
+    pub fn from_dxf_snap(
+        world_xyz: [f64; 3],
+        origin_world: DVec3,
+        snap_kind: &str,
+        layer: &str,
+    ) -> Self {
+        Self {
+            world_xyz,
+            local_xyz: [
+                (world_xyz[0] - origin_world.x) as f32,
+                (world_xyz[1] - origin_world.y) as f32,
+                (world_xyz[2] - origin_world.z) as f32,
+            ],
+            classification: 0,
+            intensity: 0.0,
+            snap_kind: Some(snap_kind.to_string()),
+            snap_layer: Some(layer.to_string()),
+        }
+    }
+}
+
+/// Hit result from ray-picking visible DXF points, vertices, or polyline segments.
+#[derive(Debug, Clone)]
+pub struct DxfRayHit {
+    pub measurement: PointMeasurement,
+    pub ray_t: f32,
+    pub tan_sq: f32,
 }
 
 /// Deterministic f64 3D survey distance breakdown between two world-space points.
@@ -149,6 +183,289 @@ pub fn pick_nearest_point_to_ray(
     best.map(|(idx, _, _)| (idx, points[idx]))
 }
 
+fn in_slice_bounds(local: Vec3, slice_bounds: Option<([f32; 3], [f32; 3])>) -> bool {
+    match slice_bounds {
+        None => true,
+        Some((smin, smax)) => {
+            local.x >= smin[0]
+                && local.x <= smax[0]
+                && local.y >= smin[1]
+                && local.y <= smax[1]
+                && local.z >= smin[2]
+                && local.z <= smax[2]
+        }
+    }
+}
+
+/// Closest parameter `s in [0, 1]` on finite segment `[a, b]` to ray `(o, d)` (`d` normalized),
+/// returning `(s, ray_t, tan_sq)` when the closest point lies in front of the camera (`ray_t > 0.05`).
+fn closest_ray_to_segment(o: Vec3, d: Vec3, a: Vec3, b: Vec3) -> Option<(f32, f32, f32)> {
+    let u = b - a;
+    let w0 = a - o;
+    let uu = u.dot(u);
+    if uu < 1e-12 {
+        let t = w0.dot(d);
+        if t <= 0.05 {
+            return None;
+        }
+        let perp_sq = (w0 - d * t).length_squared();
+        return Some((0.0, t, perp_sq / (t * t)));
+    }
+    let du = d.dot(u);
+    let dw = d.dot(w0);
+    let uw = u.dot(w0);
+    let denom = uu - du * du;
+    let mut s = if denom.abs() > 1e-7 {
+        ((du * dw - uw) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut p = a + u * s;
+    let mut v = p - o;
+    let mut t = v.dot(d);
+    if denom.abs() <= 1e-7 {
+        // Nearly parallel ray and segment: choose whichever endpoint projects closer in front.
+        let t0 = (a - o).dot(d);
+        let t1 = (b - o).dot(d);
+        s = if t0 > 0.05 && (t1 <= 0.05 || t0 <= t1) {
+            0.0
+        } else if t1 > 0.05 {
+            1.0
+        } else {
+            return None;
+        };
+        p = a + u * s;
+        v = p - o;
+        t = v.dot(d);
+    }
+    if t <= 0.05 {
+        // Fallback: check endpoints in case the unconstrained closest point landed behind camera.
+        let mut best_ep: Option<(f32, f32, f32)> = None;
+        for (ep_s, ep_p) in [(0.0f32, a), (1.0f32, b)] {
+            let ev = ep_p - o;
+            let et = ev.dot(d);
+            if et > 0.05 {
+                let tan_sq = (ev - d * et).length_squared() / (et * et);
+                if best_ep.is_none_or(|(_, bt, bts)| (bts, bt) > (tan_sq, et)) {
+                    best_ep = Some((ep_s, et, tan_sq));
+                }
+            }
+        }
+        return best_ep;
+    }
+    let perp_sq = (v - d * t).length_squared();
+    Some((s, t, perp_sq / (t * t)))
+}
+
+/// Pick the nearest visible DXF point, polyline vertex, or polyline segment inside the ray cone.
+/// Gives exact vertices and `DxfPoint3d` markers priority over segments within `max_tan_angle * 0.65`
+/// for crisp CAD magnetic vertex snapping.
+pub fn pick_nearest_dxf_to_ray(
+    polylines: &[DxfPolyline3d],
+    points: &[DxfPoint3d],
+    origin_world: DVec3,
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    max_tan_angle: f32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+) -> Option<DxfRayHit> {
+    let o = Vec3::from_array(ray_origin);
+    let d = Vec3::from_array(ray_dir).normalize_or_zero();
+    if d.length_squared() < 0.5 || (polylines.is_empty() && points.is_empty()) {
+        return None;
+    }
+    let max_tan = max_tan_angle.max(1e-4);
+    let max_tan2 = max_tan * max_tan;
+    let vertex_tan2 = (max_tan * 0.65) * (max_tan * 0.65);
+
+    let to_local = |w: [f64; 3]| -> Vec3 {
+        Vec3::new(
+            (w[0] - origin_world.x) as f32,
+            (w[1] - origin_world.y) as f32,
+            (w[2] - origin_world.z) as f32,
+        )
+    };
+
+    let mut best_vertex: Option<(f32, f32, [f64; 3], &str, &str)> = None; // (tan_sq, t, world, kind, layer)
+    let mut best_seg: Option<(f32, f32, [f64; 3], &str)> = None; // (tan_sq, t, world, layer)
+
+    for pt in points {
+        let local = to_local(pt.pos);
+        if !in_slice_bounds(local, slice_bounds) {
+            continue;
+        }
+        let v = local - o;
+        let t = v.dot(d);
+        if t <= 0.05 {
+            continue;
+        }
+        let tan_sq = (v - d * t).length_squared() / (t * t);
+        if tan_sq <= max_tan2
+            && best_vertex.is_none_or(|(bts, bt, _, _, _)| (tan_sq, t) < (bts, bt))
+        {
+            best_vertex = Some((tan_sq, t, pt.pos, "dxf_point", pt.layer.as_str()));
+        }
+    }
+
+    for pl in polylines {
+        let n = pl.vertices.len();
+        if n == 0 {
+            continue;
+        }
+        for &w in &pl.vertices {
+            let local = to_local(w);
+            if !in_slice_bounds(local, slice_bounds) {
+                continue;
+            }
+            let v = local - o;
+            let t = v.dot(d);
+            if t <= 0.05 {
+                continue;
+            }
+            let tan_sq = (v - d * t).length_squared() / (t * t);
+            if tan_sq <= max_tan2
+                && best_vertex.is_none_or(|(bts, bt, _, _, _)| (tan_sq, t) < (bts, bt))
+            {
+                best_vertex = Some((tan_sq, t, w, "dxf_vertex", pl.layer.as_str()));
+            }
+        }
+        let seg_count = if pl.closed && n >= 2 {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
+        for i in 0..seg_count {
+            let wa = pl.vertices[i];
+            let wb = pl.vertices[(i + 1) % n];
+            let la = to_local(wa);
+            let lb = to_local(wb);
+            if let Some((s, t, tan_sq)) = closest_ray_to_segment(o, d, la, lb) {
+                if tan_sq <= max_tan2 {
+                    let s64 = s as f64;
+                    let w_hit = [
+                        wa[0] + s64 * (wb[0] - wa[0]),
+                        wa[1] + s64 * (wb[1] - wa[1]),
+                        wa[2] + s64 * (wb[2] - wa[2]),
+                    ];
+                    if !in_slice_bounds(to_local(w_hit), slice_bounds) {
+                        continue;
+                    }
+                    if best_seg.is_none_or(|(bts, bt, _, _)| (tan_sq, t) < (bts, bt)) {
+                        best_seg = Some((tan_sq, t, w_hit, pl.layer.as_str()));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((v_ts, v_t, v_w, kind, layer)) = best_vertex {
+        if v_ts <= vertex_tan2 || best_seg.is_none() {
+            return Some(DxfRayHit {
+                measurement: PointMeasurement::from_dxf_snap(v_w, origin_world, kind, layer),
+                ray_t: v_t,
+                tan_sq: v_ts,
+            });
+        }
+    }
+    if let Some((s_ts, s_t, s_w, layer)) = best_seg {
+        if let Some((v_ts, v_t, v_w, kind, v_layer)) = best_vertex {
+            if (v_ts, v_t) <= (s_ts, s_t) {
+                return Some(DxfRayHit {
+                    measurement: PointMeasurement::from_dxf_snap(v_w, origin_world, kind, v_layer),
+                    ray_t: v_t,
+                    tan_sq: v_ts,
+                });
+            }
+        }
+        return Some(DxfRayHit {
+            measurement: PointMeasurement::from_dxf_snap(s_w, origin_world, "dxf_segment", layer),
+            ray_t: s_t,
+            tan_sq: s_ts,
+        });
+    }
+    None
+}
+
+/// Find the exact nearest point on any visible DXF point or polyline segment to `world_pt`
+/// in full f64 survey coordinates (optionally filtered case-insensitively by `layer_filter`).
+pub fn nearest_dxf_point_to_world(
+    world_pt: [f64; 3],
+    polylines: &[DxfPolyline3d],
+    points: &[DxfPoint3d],
+    origin_world: DVec3,
+    layer_filter: Option<&str>,
+) -> Option<(PointMeasurement, DistanceMeasurement)> {
+    let filter_norm = layer_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let layer_ok = |layer: &str| -> bool {
+        match &filter_norm {
+            None => true,
+            Some(f) => layer.to_ascii_lowercase() == *f,
+        }
+    };
+
+    let p = DVec3::from_array(world_pt);
+    let mut best: Option<(f64, [f64; 3], &str, &str)> = None; // (dist2, world, kind, layer)
+
+    for pt in points {
+        if !layer_ok(&pt.layer) {
+            continue;
+        }
+        let d2 = (DVec3::from_array(pt.pos) - p).length_squared();
+        if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
+            best = Some((d2, pt.pos, "dxf_point", pt.layer.as_str()));
+        }
+    }
+
+    for pl in polylines {
+        if !layer_ok(&pl.layer) {
+            continue;
+        }
+        let n = pl.vertices.len();
+        if n == 0 {
+            continue;
+        }
+        if n == 1 {
+            let w = pl.vertices[0];
+            let d2 = (DVec3::from_array(w) - p).length_squared();
+            if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
+                best = Some((d2, w, "dxf_vertex", pl.layer.as_str()));
+            }
+            continue;
+        }
+        let seg_count = if pl.closed { n } else { n - 1 };
+        for i in 0..seg_count {
+            let a = DVec3::from_array(pl.vertices[i]);
+            let b = DVec3::from_array(pl.vertices[(i + 1) % n]);
+            let ab = b - a;
+            let len2 = ab.length_squared();
+            let s = if len2 > 1e-18 {
+                ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let proj = a + ab * s;
+            let d2 = (proj - p).length_squared();
+            let kind = if s <= 1e-6 || s >= 1.0 - 1e-6 {
+                "dxf_vertex"
+            } else {
+                "dxf_segment"
+            };
+            if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
+                best = Some((d2, proj.to_array(), kind, pl.layer.as_str()));
+            }
+        }
+    }
+
+    best.map(|(_, w_hit, kind, layer)| {
+        let m = PointMeasurement::from_dxf_snap(w_hit, origin_world, kind, layer);
+        let d = measure_distance(world_pt, w_hit);
+        (m, d)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +548,178 @@ mod tests {
             pick_nearest_point_to_ray(&pts, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.02, u32::MAX, None)
                 .unwrap();
         assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn dxf_ray_picker_snaps_vertices_segments_closing_edges_points_and_respects_slice() {
+        let origin = DVec3::new(500_000.0, 5_000_000.0, 750.0);
+        let polylines = vec![
+            DxfPolyline3d {
+                layer: "ROAD_MARKING".to_string(),
+                vertices: vec![
+                    [origin.x - 5.0, origin.y + 10.0, origin.z],
+                    [origin.x + 5.0, origin.y + 10.0, origin.z],
+                ],
+                closed: false,
+            },
+            DxfPolyline3d {
+                layer: "CURB".to_string(),
+                vertices: vec![
+                    [origin.x - 2.0, origin.y + 20.0, origin.z + 1.0],
+                    [origin.x + 2.0, origin.y + 20.0, origin.z + 1.0],
+                    [origin.x + 2.0, origin.y + 24.0, origin.z + 1.0],
+                ],
+                closed: true,
+            },
+        ];
+        let points = vec![DxfPoint3d {
+            layer: "POLE".to_string(),
+            pos: [origin.x + 8.0, origin.y + 12.0, origin.z + 3.0],
+        }];
+
+        // Midpoint of ROAD_MARKING segment.
+        let hit_seg = pick_nearest_dxf_to_ray(
+            &polylines,
+            &points,
+            origin,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            0.01,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hit_seg.measurement.snap_kind.as_deref(),
+            Some("dxf_segment")
+        );
+        assert_eq!(
+            hit_seg.measurement.snap_layer.as_deref(),
+            Some("ROAD_MARKING")
+        );
+        assert!((hit_seg.measurement.world_xyz[0] - origin.x).abs() < 1e-4);
+        assert!((hit_seg.measurement.world_xyz[1] - (origin.y + 10.0)).abs() < 1e-4);
+
+        // Aim slightly off the left vertex (inside magnetic vertex cone) -> prefers dxf_vertex.
+        let hit_vtx = pick_nearest_dxf_to_ray(
+            &polylines,
+            &points,
+            origin,
+            [-4.96, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            0.01,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit_vtx.measurement.snap_kind.as_deref(), Some("dxf_vertex"));
+        assert!((hit_vtx.measurement.world_xyz[0] - (origin.x - 5.0)).abs() < 1e-6);
+
+        // Aim at closing segment of CURB triangle (from (+2,+24) back to (-2,+20)) at (0, +22, +1).
+        let dir_close = Vec3::new(0.0, 22.0, 1.0).normalize().to_array();
+        let hit_close = pick_nearest_dxf_to_ray(
+            &polylines,
+            &points,
+            origin,
+            [0.0, 0.0, 0.0],
+            dir_close,
+            0.01,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit_close.measurement.snap_layer.as_deref(), Some("CURB"));
+        assert!((hit_close.measurement.world_xyz[1] - (origin.y + 22.0)).abs() < 1e-3);
+
+        // Aim at POLE DxfPoint3d.
+        let dir_pole = Vec3::new(8.0, 12.0, 3.0).normalize().to_array();
+        let hit_pt = pick_nearest_dxf_to_ray(
+            &polylines,
+            &points,
+            origin,
+            [0.0, 0.0, 0.0],
+            dir_pole,
+            0.01,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit_pt.measurement.snap_kind.as_deref(), Some("dxf_point"));
+        assert_eq!(hit_pt.measurement.snap_layer.as_deref(), Some("POLE"));
+
+        // Slice box excluding y=10 skips ROAD_MARKING and finds nothing along y-axis z=0.
+        let slice = Some(([-10.0, 15.0, -5.0], [10.0, 25.0, 5.0]));
+        assert!(pick_nearest_dxf_to_ray(
+            &polylines,
+            &points,
+            origin,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            0.01,
+            slice,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn nearest_dxf_point_to_world_projects_clamps_and_filters_layer() {
+        let origin = DVec3::new(400_000.0, 4_500_000.0, 100.0);
+        let polylines = vec![
+            DxfPolyline3d {
+                layer: "ROAD_MARKING".to_string(),
+                vertices: vec![
+                    [origin.x, origin.y, origin.z],
+                    [origin.x + 10.0, origin.y, origin.z],
+                ],
+                closed: false,
+            },
+            DxfPolyline3d {
+                layer: "CURB".to_string(),
+                vertices: vec![
+                    [origin.x, origin.y + 0.5, origin.z + 0.15],
+                    [origin.x + 10.0, origin.y + 0.5, origin.z + 0.15],
+                ],
+                closed: false,
+            },
+        ];
+        let points = vec![DxfPoint3d {
+            layer: "POLE".to_string(),
+            pos: [origin.x + 20.0, origin.y + 1.0, origin.z],
+        }];
+
+        // Point 3 cm lateral and 1 cm above the middle of ROAD_MARKING.
+        let (m, d) = nearest_dxf_point_to_world(
+            [origin.x + 4.0, origin.y + 0.03, origin.z + 0.01],
+            &polylines,
+            &points,
+            origin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(m.snap_kind.as_deref(), Some("dxf_segment"));
+        assert_eq!(m.snap_layer.as_deref(), Some("ROAD_MARKING"));
+        assert!((d.horiz_dist - 0.03).abs() < 1e-9);
+        assert!((d.delta_z + 0.01).abs() < 1e-9);
+
+        // Beyond segment end clamps to endpoint (dxf_vertex).
+        let (m_end, d_end) = nearest_dxf_point_to_world(
+            [origin.x - 2.0, origin.y, origin.z],
+            &polylines,
+            &points,
+            origin,
+            Some("road_marking"),
+        )
+        .unwrap();
+        assert_eq!(m_end.snap_kind.as_deref(), Some("dxf_vertex"));
+        assert!((d_end.horiz_dist - 2.0).abs() < 1e-9);
+
+        // Layer filter picks CURB instead of closer ROAD_MARKING.
+        let (m_curb, d_curb) = nearest_dxf_point_to_world(
+            [origin.x + 4.0, origin.y + 0.03, origin.z + 0.01],
+            &polylines,
+            &points,
+            origin,
+            Some("CURB"),
+        )
+        .unwrap();
+        assert_eq!(m_curb.snap_layer.as_deref(), Some("CURB"));
+        assert!((d_curb.horiz_dist - 0.47).abs() < 1e-9);
+        assert!((d_curb.delta_z - 0.14).abs() < 1e-9);
     }
 }

@@ -6,8 +6,8 @@ use crate::workspace::{qa_flag_is_visible, ReviewTab};
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    feature_id_for_point, pick_nearest_point_to_ray, DxfPoint3d, FeatureReviewStatus,
-    PointMeasurement, QaStatus,
+    feature_id_for_point, pick_nearest_dxf_to_ray, pick_nearest_point_to_ray, DxfPoint3d,
+    FeatureReviewStatus, PointMeasurement, QaStatus,
 };
 use pcc_render::RenderParams;
 use std::time::Instant;
@@ -129,7 +129,86 @@ impl PccApp {
                             .slice
                             .enabled
                             .then_some((self.slice.min, self.slice.max));
-                        if let Some((_, pt)) = pick_nearest_point_to_ray(
+                        if self.measure_mode {
+                            let dxf_hit = if self.measure_dxf_snap {
+                                let (polylines, points) = self.visible_dxf_geometry();
+                                pick_nearest_dxf_to_ray(
+                                    &polylines,
+                                    &points,
+                                    self.cloud.origin_world,
+                                    orig,
+                                    dir,
+                                    0.0085,
+                                    slice_bounds,
+                                )
+                            } else {
+                                None
+                            };
+                            let cloud_hit = pick_nearest_point_to_ray(
+                                &self.cloud.points,
+                                orig,
+                                dir,
+                                0.015,
+                                self.class_mask,
+                                slice_bounds,
+                            )
+                            .map(|(_, pt)| {
+                                let t = (glam::Vec3::from_array(pt.pos)
+                                    - glam::Vec3::from_array(orig))
+                                .dot(glam::Vec3::from_array(dir).normalize_or_zero());
+                                (t, pt)
+                            });
+
+                            let chosen = match (dxf_hit, cloud_hit) {
+                                (Some(dh), Some((ct, _))) if dh.ray_t <= ct + 0.25 => {
+                                    Some(dh.measurement)
+                                }
+                                (Some(dh), None) => Some(dh.measurement),
+                                (_, Some((_, pt))) => Some(PointMeasurement::from_gpu_point(
+                                    pt,
+                                    self.cloud.origin_world,
+                                )),
+                                (None, None) => None,
+                            };
+
+                            if let Some(m) = chosen {
+                                let unit_suffix =
+                                    crate::viewport::clean_units(&self.cloud.crs.units)
+                                        .map(|u| format!(" {}", u))
+                                        .unwrap_or_default();
+                                if let Some(layer) = &m.snap_layer {
+                                    let kind = match m.snap_kind.as_deref() {
+                                        Some("dxf_vertex") => "vertex",
+                                        Some("dxf_segment") => "seg",
+                                        Some("dxf_point") => "pt",
+                                        _ => "dxf",
+                                    };
+                                    self.status_msg = format!(
+                                        "Snapped DXF {} ({}) E {:.3}, N {:.3}, Z {:.3}{}",
+                                        layer,
+                                        kind,
+                                        m.world_xyz[0],
+                                        m.world_xyz[1],
+                                        m.world_xyz[2],
+                                        unit_suffix
+                                    );
+                                } else {
+                                    self.status_msg = format!(
+                                        "Picked Cloud E {:.3}, N {:.3}, Z {:.3}{} (ASPRS {})",
+                                        m.world_xyz[0],
+                                        m.world_xyz[1],
+                                        m.world_xyz[2],
+                                        unit_suffix,
+                                        m.classification
+                                    );
+                                }
+                                self.measure_points.push(m);
+                                self.refresh_lines();
+                            } else {
+                                self.status_msg =
+                                    "No visible point or DXF geometry under cursor".into();
+                            }
+                        } else if let Some((_, pt)) = pick_nearest_point_to_ray(
                             &self.cloud.points,
                             orig,
                             dir,
@@ -138,22 +217,7 @@ impl PccApp {
                             slice_bounds,
                         ) {
                             let m = PointMeasurement::from_gpu_point(pt, self.cloud.origin_world);
-                            if self.measure_mode {
-                                let unit_suffix =
-                                    crate::viewport::clean_units(&self.cloud.crs.units)
-                                        .map(|u| format!(" {}", u))
-                                        .unwrap_or_default();
-                                self.status_msg = format!(
-                                    "Picked E {:.3}, N {:.3}, Z {:.3}{} (ASPRS {})",
-                                    m.world_xyz[0],
-                                    m.world_xyz[1],
-                                    m.world_xyz[2],
-                                    unit_suffix,
-                                    m.classification
-                                );
-                                self.measure_points.push(m);
-                                self.refresh_lines();
-                            } else if self.draft_mode {
+                            if self.draft_mode {
                                 self.draft_active.push(m.world_xyz);
                                 self.status_msg = format!(
                                     "Draft {}: {} vertices (Enter or Finish to commit)",

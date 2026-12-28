@@ -402,6 +402,26 @@ impl PccApp {
         }
         let pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 62.0);
         let mut clear_clicked = false;
+        let mut snap_nearest_clicked = false;
+        let (vis_polys, vis_pts) = if !self.measure_points.is_empty() {
+            self.visible_dxf_geometry()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_dxf = !vis_polys.is_empty() || !vis_pts.is_empty();
+        let format_source = |m: &pcc_core::PointMeasurement| -> String {
+            if let Some(layer) = &m.snap_layer {
+                let kind = match m.snap_kind.as_deref() {
+                    Some("dxf_vertex") => "vtx",
+                    Some("dxf_segment") => "seg",
+                    Some("dxf_point") => "pt",
+                    _ => "dxf",
+                };
+                format!("DXF {} · {}", layer, kind)
+            } else {
+                format!("Cloud · Cls {}", m.classification)
+            }
+        };
         egui::Area::new(egui::Id::new("pcc_measure_hud"))
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(pos)
@@ -420,6 +440,15 @@ impl PccApp {
                                 .strong()
                                 .color(theme::ACCENT_AMBER),
                             );
+                            ui.checkbox(&mut self.measure_dxf_snap, "DXF Snap");
+                            if !self.measure_points.is_empty() && has_dxf
+                                && ui
+                                    .small_button("→ Nearest DXF")
+                                    .on_hover_text("Measure offset from last point to nearest visible DXF geometry")
+                                    .clicked()
+                            {
+                                snap_nearest_clicked = true;
+                            }
                             if !self.measure_points.is_empty() && ui.small_button("Clear").clicked()
                             {
                                 clear_clicked = true;
@@ -431,12 +460,12 @@ impl PccApp {
                         if let Some(last) = self.measure_points.last() {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "E {:.3} · N {:.3} · Z {:.3}{} (Cls {})",
+                                    "E {:.3} · N {:.3} · Z {:.3}{} [{}]",
                                     last.world_xyz[0],
                                     last.world_xyz[1],
                                     last.world_xyz[2],
                                     unit_suffix,
-                                    last.classification
+                                    format_source(last)
                                 ))
                                 .small()
                                 .monospace()
@@ -444,17 +473,34 @@ impl PccApp {
                             );
                         } else {
                             ui.label(
-                                egui::RichText::new("Click any point on the cloud to measure")
+                                egui::RichText::new("Click any cloud point or DXF line to measure")
                                     .small()
                                     .color(theme::TEXT_MUTED),
                             );
                         }
                         if self.measure_points.len() >= 2 {
                             let n = self.measure_points.len();
-                            let d = measure_distance(
-                                self.measure_points[n - 2].world_xyz,
-                                self.measure_points[n - 1].world_xyz,
-                            );
+                            let a = &self.measure_points[n - 2];
+                            let b = &self.measure_points[n - 1];
+                            if a.snap_layer.is_some() || b.snap_layer.is_some() {
+                                let label_of = |m: &pcc_core::PointMeasurement| -> String {
+                                    match &m.snap_layer {
+                                        Some(l) => format!("DXF {}", l),
+                                        None => "Cloud".to_string(),
+                                    }
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} → {}",
+                                        label_of(a),
+                                        label_of(b)
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(theme::ACCENT_AMBER),
+                                );
+                            }
+                            let d = measure_distance(a.world_xyz, b.world_xyz);
                             let grade_str = match d.grade_pct {
                                 Some(g) => format!("{:+.1}%", g),
                                 None => "vert".to_string(),
@@ -485,6 +531,25 @@ impl PccApp {
                         }
                     });
             });
+        if snap_nearest_clicked {
+            if let Some(last) = self.measure_points.last() {
+                if let Some((dxf_m, dist)) = pcc_core::nearest_dxf_point_to_world(
+                    last.world_xyz,
+                    &vis_polys,
+                    &vis_pts,
+                    self.cloud.origin_world,
+                    None,
+                ) {
+                    let layer = dxf_m.snap_layer.clone().unwrap_or_default();
+                    self.status_msg = format!(
+                        "Offset to DXF {}: Horiz {:.3} · dZ {:+.3}",
+                        layer, dist.horiz_dist, dist.delta_z
+                    );
+                    self.measure_points.push(dxf_m);
+                    self.refresh_lines();
+                }
+            }
+        }
         if clear_clicked {
             self.measure_points.clear();
             self.refresh_lines();

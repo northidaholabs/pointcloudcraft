@@ -986,6 +986,38 @@ mod tests {
             .unwrap();
         assert!((m_poly["result"]["polygon_area_2d"].as_f64().unwrap() - 40.0).abs() < 1e-9);
 
+        // 2b. Cloud-to-DXF offset readout via pcc.measure nearest_dxf_from.
+        let o0 = app.cloud.origin_world;
+        app.drafted_polylines.push(pcc_core::DxfPolyline3d {
+            layer: "ROAD_MARKING".to_string(),
+            vertices: vec![[o0.x, o0.y, o0.z], [o0.x + 10.0, o0.y, o0.z]],
+            closed: false,
+        });
+        let m_dxf = app
+            .handle_control_rpc(
+                json!(1041),
+                "pcc.measure",
+                &json!({
+                    "nearest_dxf_from": [o0.x + 4.0, o0.y + 0.026, o0.z + 0.008],
+                    "layer": "ROAD_MARKING",
+                    "focus": true,
+                    "focus_distance": 4.5
+                }),
+            )
+            .unwrap();
+        assert_eq!(m_dxf["result"]["layer"], "ROAD_MARKING");
+        assert_eq!(m_dxf["result"]["snap_kind"], "dxf_segment");
+        assert!((m_dxf["result"]["distance"]["horiz_dist"].as_f64().unwrap() - 0.026).abs() < 1e-9);
+        assert!((m_dxf["result"]["distance"]["delta_z"].as_f64().unwrap() + 0.008).abs() < 1e-9);
+        assert!((app.camera.target.x - 4.0).abs() < 1e-3);
+        assert!((app.camera.target.y - 0.013).abs() < 1e-3);
+        assert!(app.measure_mode);
+        assert_eq!(app.measure_points.len(), 2);
+        app.handle_control_rpc(json!(1042), "pcc.measure", &json!({"clear": true}))
+            .unwrap();
+        assert!(app.measure_points.is_empty());
+        app.drafted_polylines.clear();
+
         // 3. Manual 3D polyline drafting + Undo/Redo via pcc.draft.
         let o = app.cloud.origin_world;
         let d_ok = app

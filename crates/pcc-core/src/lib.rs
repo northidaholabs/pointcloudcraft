@@ -78,8 +78,8 @@ pub use license::{
     DEFAULT_VERIFYING_KEY_HEX, ENV_LICENSE_PATH, ENV_VERIFYING_KEY_HEX, LICENSE_SCHEMA_V1,
 };
 pub use measure::{
-    measure_distance, pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement,
-    PointMeasurement,
+    measure_distance, nearest_dxf_point_to_world, pick_nearest_dxf_to_ray,
+    pick_nearest_point_to_ray, polygon_area_2d, DistanceMeasurement, DxfRayHit, PointMeasurement,
 };
 pub use native_extract::{
     decrypt_verified_bundle_in_memory, discover_native_model_dir, discover_native_model_dir_exact,

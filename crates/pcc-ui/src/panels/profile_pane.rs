@@ -1,7 +1,6 @@
 use crate::profile::{
     compute_profile_grid_steps, format_profile_grid_legend, format_profile_station_label,
-    format_world_z_label,
-    grid_start_aligned,
+    format_world_z_label, grid_start_aligned,
 };
 use crate::theme;
 use crate::PccApp;

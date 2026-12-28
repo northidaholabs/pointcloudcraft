@@ -2,8 +2,7 @@ use crate::palette::{filtered_palette_commands, resolve_palette_enter};
 use crate::theme;
 use crate::viewport::{
     asprs_class_name, cloud_is_unclassified_only, format_compact_count, format_grouped_count,
-    format_top_bar_cloud_badge,
-    DRAFT_LAYERS, DROP_POINT_LAYERS,
+    format_top_bar_cloud_badge, DRAFT_LAYERS, DROP_POINT_LAYERS,
 };
 use crate::PccApp;
 use eframe::egui;

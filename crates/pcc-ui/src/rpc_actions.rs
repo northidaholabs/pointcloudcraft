@@ -1,8 +1,8 @@
 use crate::workspace::{QaStatusFilter, ReviewTab};
 use crate::PccApp;
 use pcc_core::{
-    feature_id_for_point, measure_distance, polygon_area_2d, CameraViewArg, DxfDocument,
-    DxfPoint3d, FeatureReviewStatus, QaStatus,
+    feature_id_for_point, measure_distance, nearest_dxf_point_to_world, polygon_area_2d,
+    CameraViewArg, DxfDocument, DxfPoint3d, FeatureReviewStatus, PointMeasurement, QaStatus,
 };
 use pcc_render::ColorMode;
 use serde_json::{json, Value};
@@ -300,10 +300,177 @@ impl PccApp {
                 None
             }
         };
+        if let Some(m_mode) = params.get("measure_mode").and_then(|v| v.as_bool()) {
+            self.measure_mode = m_mode;
+            if m_mode {
+                self.draft_mode = false;
+                self.drop_point_mode = false;
+            }
+        }
+        if let Some(snap) = params.get("dxf_snap").and_then(|v| v.as_bool()) {
+            self.measure_dxf_snap = snap;
+        }
         if params.get("clear").and_then(|v| v.as_bool()) == Some(true) {
             self.measure_points.clear();
             self.refresh_lines();
             return ok(json!({ "cleared": true }));
+        }
+        if let Some(from_val) = params.get("nearest_dxf_from") {
+            let Some(raw_from_world) = parse_pt3(from_val) else {
+                return err(
+                    -32602,
+                    "Invalid params: nearest_dxf_from must be [x, y, z] finite numbers",
+                );
+            };
+            let layer_filter = params.get("layer").and_then(|v| v.as_str());
+            let show_in_ui = params
+                .get("show_in_ui")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let clear_first = params
+                .get("clear_first")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let snap_from_cloud = params
+                .get("snap_from_cloud")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let focus = params
+                .get("focus")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let focus_dist = params
+                .get("focus_distance")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| (v as f32).clamp(1.0, 100.0))
+                .unwrap_or(5.0);
+
+            let o = self.cloud.origin_world;
+            let from_meas = if snap_from_cloud && !self.cloud.points.is_empty() {
+                let q = glam::Vec3::new(
+                    (raw_from_world[0] - o.x) as f32,
+                    (raw_from_world[1] - o.y) as f32,
+                    (raw_from_world[2] - o.z) as f32,
+                );
+                let mut best: Option<(f32, pcc_core::CloudPointGpu)> = None;
+                for &pt in self.cloud.points.iter() {
+                    let cls_bit = 1u32 << (pt.classification().min(31));
+                    if (self.class_mask & cls_bit) == 0 {
+                        continue;
+                    }
+                    let d2 = (glam::Vec3::from_array(pt.pos) - q).length_squared();
+                    if best.is_none_or(|(bd2, _)| d2 < bd2) {
+                        best = Some((d2, pt));
+                    }
+                }
+                match best {
+                    Some((_, pt)) => PointMeasurement::from_gpu_point(pt, o),
+                    None => PointMeasurement {
+                        world_xyz: raw_from_world,
+                        local_xyz: [q.x, q.y, q.z],
+                        classification: 0,
+                        intensity: 0.0,
+                        snap_kind: Some("cloud".to_string()),
+                        snap_layer: None,
+                    },
+                }
+            } else {
+                PointMeasurement {
+                    world_xyz: raw_from_world,
+                    local_xyz: [
+                        (raw_from_world[0] - o.x) as f32,
+                        (raw_from_world[1] - o.y) as f32,
+                        (raw_from_world[2] - o.z) as f32,
+                    ],
+                    classification: 0,
+                    intensity: 0.0,
+                    snap_kind: Some("cloud".to_string()),
+                    snap_layer: None,
+                }
+            };
+            let from_world = from_meas.world_xyz;
+            let (polylines, points) = self.visible_dxf_geometry();
+            let Some((dxf_meas, dist)) = nearest_dxf_point_to_world(
+                from_world,
+                &polylines,
+                &points,
+                self.cloud.origin_world,
+                layer_filter,
+            ) else {
+                return err(
+                    -32000,
+                    "No visible DXF geometry matched for nearest_dxf_from",
+                );
+            };
+            if show_in_ui {
+                if clear_first {
+                    self.measure_points.clear();
+                }
+                self.measure_points.push(from_meas.clone());
+                self.measure_points.push(dxf_meas.clone());
+                self.measure_mode = true;
+                self.draft_mode = false;
+                self.drop_point_mode = false;
+                self.refresh_lines();
+            }
+            if focus {
+                let mid = [
+                    0.5 * (from_meas.local_xyz[0] + dxf_meas.local_xyz[0]),
+                    0.5 * (from_meas.local_xyz[1] + dxf_meas.local_xyz[1]),
+                    0.5 * (from_meas.local_xyz[2] + dxf_meas.local_xyz[2]),
+                ];
+                self.camera.focus_on(mid, focus_dist);
+                self.profile_center_x = mid[0];
+                self.sync_slice_to_profile();
+            }
+            return ok(json!({
+                "from": from_meas,
+                "to": dxf_meas,
+                "distance": dist,
+                "layer": dxf_meas.snap_layer,
+                "snap_kind": dxf_meas.snap_kind,
+            }));
+        }
+        if let Some(ui_pts_val) = params.get("set_ui_points") {
+            let Some(arr) = ui_pts_val.as_array() else {
+                return err(
+                    -32602,
+                    "Invalid params: 'set_ui_points' must be an array of [x, y, z]",
+                );
+            };
+            let o = self.cloud.origin_world;
+            let mut next = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(w) = parse_pt3(item) else {
+                    return err(
+                        -32602,
+                        "Invalid params: every point in set_ui_points must be [x, y, z] finite numbers",
+                    );
+                };
+                next.push(PointMeasurement {
+                    world_xyz: w,
+                    local_xyz: [
+                        (w[0] - o.x) as f32,
+                        (w[1] - o.y) as f32,
+                        (w[2] - o.z) as f32,
+                    ],
+                    classification: 0,
+                    intensity: 0.0,
+                    snap_kind: Some("cloud".to_string()),
+                    snap_layer: None,
+                });
+            }
+            self.measure_points = next;
+            self.measure_mode = true;
+            self.draft_mode = false;
+            self.drop_point_mode = false;
+            self.refresh_lines();
+            return ok(json!({
+                "points": self.measure_points,
+                "measure_mode": self.measure_mode,
+                "dxf_snap": self.measure_dxf_snap,
+            }));
         }
         if let (Some(v1), Some(v2)) = (params.get("p1"), params.get("p2")) {
             let (Some(p1), Some(p2)) = (parse_pt3(v1), parse_pt3(v2)) else {

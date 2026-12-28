@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod bug_report;
 mod commands;
 
@@ -362,13 +364,23 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_measure",
-                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, and 2D polygon area (pass p1+p2, points array, clear:true, or {} to read active UI measurements).",
+                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, and cloud-to-DXF offset (pass p1+p2, points array, nearest_dxf_from + optional layer, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "p1": { "type": "array", "items": { "type": "number" } },
                                 "p2": { "type": "array", "items": { "type": "number" } },
                                 "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                                "nearest_dxf_from": { "type": "array", "items": { "type": "number" }, "description": "World [x, y, z] point to project onto nearest visible DXF line/point" },
+                                "layer": { "type": "string", "description": "Optional DXF layer filter for nearest_dxf_from" },
+                                "snap_from_cloud": { "type": "boolean", "description": "Snap nearest_dxf_from to the nearest visible cloud return first" },
+                                "focus": { "type": "boolean", "description": "Focus viewport camera on measured midpoint" },
+                                "focus_distance": { "type": "number", "description": "Camera distance in meters when focus is true (default 5.0)" },
+                                "measure_mode": { "type": "boolean" },
+                                "dxf_snap": { "type": "boolean" },
+                                "show_in_ui": { "type": "boolean" },
+                                "clear_first": { "type": "boolean" },
+                                "set_ui_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
                                 "clear": { "type": "boolean" }
                             }
                         }
