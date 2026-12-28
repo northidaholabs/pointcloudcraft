@@ -323,6 +323,19 @@ pub(crate) fn color_mode_available(
     }
 }
 
+pub(crate) fn format_grouped_count(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(crate) fn format_compact_count(n: usize) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -520,5 +533,14 @@ mod tests {
         assert!(color_mode_available(ColorMode::Rgb, true, false));
         assert!(!color_mode_available(ColorMode::AsprsClass, true, false));
         assert!(color_mode_available(ColorMode::AsprsClass, false, true));
+    }
+
+    #[test]
+    fn grouped_count_inserts_thousand_separators() {
+        assert_eq!(format_grouped_count(0), "0");
+        assert_eq!(format_grouped_count(999), "999");
+        assert_eq!(format_grouped_count(1_000), "1,000");
+        assert_eq!(format_grouped_count(12_345), "12,345");
+        assert_eq!(format_grouped_count(15_263_334), "15,263,334");
     }
 }
