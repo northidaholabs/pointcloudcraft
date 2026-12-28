@@ -245,3 +245,51 @@ pub(crate) fn run_headless_extract_native_mcp(
         "disclaimer": "Drafting aid for licensed QA review — not a sealed survey."
     }))
 }
+
+pub(crate) struct ExtractNativeMcpArgs {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) out_dxf: Option<PathBuf>,
+    pub(crate) model_dir: Option<PathBuf>,
+    pub(crate) profile: Option<String>,
+    pub(crate) live: Option<bool>,
+}
+
+pub(crate) fn parse_extract_native_mcp_args(
+    args_val: &Value,
+) -> std::result::Result<ExtractNativeMcpArgs, String> {
+    let opt_str = |key: &str, msg: &str| -> std::result::Result<Option<String>, String> {
+        match args_val.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+            Some(_) => Err(msg.to_string()),
+        }
+    };
+    let path =
+        opt_str("path", "Invalid params: 'path' must be a non-empty string")?.map(PathBuf::from);
+    let out_dxf = opt_str(
+        "out_dxf",
+        "Invalid params: 'out_dxf' must be a non-empty string",
+    )?
+    .map(PathBuf::from);
+    let model_dir = opt_str(
+        "model_dir",
+        "Invalid params: 'model_dir' must be a non-empty string",
+    )?
+    .map(PathBuf::from);
+    let profile = opt_str(
+        "profile",
+        "Invalid params: 'profile' must be a non-empty string (auto|mls|airborne)",
+    )?;
+    let live = match args_val.get("live") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("Invalid params: 'live' must be a boolean".into()),
+    };
+    Ok(ExtractNativeMcpArgs {
+        path,
+        out_dxf,
+        model_dir,
+        profile,
+        live,
+    })
+}

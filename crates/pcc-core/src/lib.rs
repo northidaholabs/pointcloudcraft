@@ -2,6 +2,8 @@ pub mod asprs_grid;
 pub mod audit;
 pub mod bev;
 pub mod bev_features;
+pub mod bug_redact;
+pub mod bug_report;
 pub mod cloud;
 pub mod control;
 pub mod copc;
@@ -31,6 +33,15 @@ pub use bev::{
     build_bev_scene_from_las_path_scaled, build_channels, build_channels_with_intensity_mask,
     build_tiles, meters_per_linear_unit, scale_intensity, BevColumns, BevPoint, BevScene, BevTile,
     TileEntry, FEATURE_SPEC_HASH,
+};
+pub use bug_report::{
+    build_github_issue_url, build_redacted_bug_report, collect_environment,
+    compute_bug_fingerprint, default_bug_report_dir, extract_cloud_metadata_from_path,
+    format_utc_timestamp, generate_bug_id, hash_receipt_file, redact_sensitive_text,
+    submit_bug_report, validate_bug_report_url, write_bug_report_file, BugCloudMetadata,
+    BugComponent, BugEnvironment, BugRedactionSummary, BugReportInput, BugReportPayload,
+    BugSeverity, BugSource, BugSubmissionReceipt, BUG_REPORT_SCHEMA_V1, DEFAULT_BUG_REPORT_URL,
+    ENV_BUG_REPORT_URL, GITHUB_NEW_ISSUE_URL,
 };
 pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
 pub use control::{

@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 23, "expected exactly 23 MCP tools");
+    assert_eq!(tools.len(), 24, "expected exactly 24 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -172,6 +172,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_live_ui",
         "pcc_x9_status",
         "pcc_x9_sync",
+        "pcc_report_bug",
     ]
     .into_iter()
     .collect();
@@ -440,4 +441,52 @@ fn mcp_protocol_robustness_handles_unknown_tools_bad_args_and_notifications() {
 
     assert!(resps[4]["id"].is_null());
     assert_eq!(resps[4]["error"]["code"], -32600);
+}
+
+#[test]
+fn mcp_report_bug_stdio_e2e_writes_redacted_bundle() {
+    let dir = std::env::temp_dir().join(format!("pcc_mcp_report_bug_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_report_bug",
+                "arguments": {
+                    "title": "Stdio E2E bug on /home/alice/site.laz",
+                    "description": "Saw token nilc_abc999 during pcc_extract_native call",
+                    "component": "mcp",
+                    "severity": "medium",
+                    "command_or_tool": "pcc_extract_native",
+                    "reporter_agent": "antigravity",
+                    "out": dir.display().to_string(),
+                    "submit": false
+                }
+            }
+        })
+        .to_string(),
+    ];
+
+    let resps = run_mcp_session(&reqs, &[]);
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[1]["id"], 2);
+    assert!(resps[1]["result"]["isError"].is_null());
+    let text = resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    let parsed: Value = serde_json::from_str(text).expect("json payload");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["submitted"], false);
+    let saved_path = PathBuf::from(parsed["local_path"].as_str().expect("local_path"));
+    let saved = std::fs::read_to_string(&saved_path).expect("saved bug report");
+    assert!(!saved.contains("/home/alice"));
+    assert!(!saved.contains("site.laz"));
+    assert!(!saved.contains("nilc_abc999"));
+    assert!(saved.contains("pcc.bug_report.v1"));
+    assert!(saved.contains("\"raw_cloud_included\": false"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

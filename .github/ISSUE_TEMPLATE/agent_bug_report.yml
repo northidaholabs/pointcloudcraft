@@ -1,0 +1,93 @@
+name: Agent Bug Report
+description: Structured, redacted bug report for PointCloudCraft (matches pcc.bug_report.v1)
+title: "[Bug]: "
+labels: ["bug", "agent-reported"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit a **redacted** bug report for PointCloudCraft. Never paste raw customer point clouds, local paths, cloud filenames, API tokens (`nilc_*`), 64-hex control tokens, or credentials.
+        Generate a pre-redacted JSON bundle locally with `pcc report-bug` or MCP tool `pcc_report_bug`, and review it before posting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - cli
+        - mcp
+        - native_extract
+        - viewer
+        - dxf
+        - las_laz
+        - tzf
+        - x9
+        - qa
+        - license
+        - adapt
+        - batch
+        - other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - blocker
+        - high
+        - medium
+        - low
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      placeholder: "0.6.0"
+    validations:
+      required: true
+
+  - type: input
+    id: bug_id
+    attributes:
+      label: Local / Intake Bug ID (optional)
+      placeholder: "pcc-20261227-1a2b3c4d"
+
+  - type: input
+    id: command_or_tool
+    attributes:
+      label: CLI Command or MCP Tool (optional)
+      placeholder: "pcc extract-native / pcc_extract_native"
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of expected vs. actual behavior (redacted).
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Reproduction Steps
+      placeholder: |
+        1. Run ...
+        2. Call ...
+        3. Observe ...
+
+  - type: textarea
+    id: error_message
+    attributes:
+      label: Error Message / Diagnostic Snippet (redacted)
+      render: text
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / Non-Identifying Cloud Metadata
+      description: OS, arch, CRS label/units, point count, file extension, receipt SHA-256 (no paths or filenames).
+      render: json

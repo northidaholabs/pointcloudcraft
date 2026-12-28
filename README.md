@@ -25,7 +25,19 @@ cargo run --release -p pcc-cli -- inspect path/to/corridor.laz
 
 # Start the stdio MCP server for Claude Code / Cursor / Antigravity
 cargo run --release -p pcc-cli -- mcp
+
+# Generate a redacted local bug report bundle (air-gap default; add --submit with human approval)
+cargo run --release -p pcc-cli -- report-bug \
+  --title "Short summary" \
+  --description "Expected vs actual behavior" \
+  --component native_extract \
+  --severity high
 ```
+
+## Agent & CLI Bug Reporting
+Agents and users can report bugs via `pcc report-bug` (alias `pcc bug-report`), the `pcc_report_bug` MCP tool, or the [Agent Bug Report GitHub template](https://github.com/northidaholabs/pointcloudcraft/issues/new?template=agent_bug_report.yml).
+- **Air-gap safe by default:** Reports are written locally (`pcc.bug_report.v1`). Structured metadata never reads or attaches raw point clouds, cloud filenames, or 3D coordinates, and automated redaction scrubs local paths, spatial/CAD/data filenames, tokens (`nilc_*`, `ghp_*`, `Bearer`, bare 64-hex control tokens), and free-text emails. Review the local JSON before submitting.
+- **Explicit opt-in submission:** Pass `--submit` (CLI) or `submit: true` (MCP) only after human approval to POST the redacted payload over HTTPS to `https://cad.northidaholabs.com/api/corridor/bugs`.
 
 ## License
 `PointCloudCraft` (`pcc-core`, `pcc-render`, `pcc-ui`, `pcc-cli`) is licensed under the **Apache-2.0 License**. North Idaho Labs' trained AI model weights and local inference engine are proprietary and licensed separately.

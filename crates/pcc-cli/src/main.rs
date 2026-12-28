@@ -1,3 +1,4 @@
+mod bug_report;
 mod commands;
 
 use clap::{Parser, Subcommand};
@@ -100,6 +101,9 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         profile: String,
     },
+    /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
+    #[command(visible_alias = "bug-report")]
+    ReportBug(bug_report::ReportBugArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
     Mcp,
 }
@@ -156,6 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model_dir,
             profile,
         } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
+        Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
         Commands::Mcp => run_mcp_stdio()?,
     }
     Ok(())
@@ -514,6 +519,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "project_id": { "type": "string", "description": "Optional project_id to sync" }
                             }
                         }
+                    },
+                    {
+                        "name": "pcc_report_bug",
+                        "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
+                        "inputSchema": bug_report::mcp_input_schema()
                     }
                 ]
             }
@@ -659,85 +669,42 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.adapt", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_report_bug" => {
+                    mcp_tool_result(id, bug_report::run_mcp_report_bug(&args_val, port))
+                }
                 "pcc_extract_native" => {
-                    let path = match args_val.get("path") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
-                        Some(_) => {
+                    let parsed = match commands::parse_extract_native_mcp_args(&args_val) {
+                        Ok(p) => p,
+                        Err(msg) => {
                             return Some(json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "error": { "code": -32602, "message": "Invalid params: 'path' must be a non-empty string" }
+                                "error": { "code": -32602, "message": msg }
                             }));
                         }
                     };
-                    let out_dxf = match args_val.get("out_dxf") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
-                        Some(_) => {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32602, "message": "Invalid params: 'out_dxf' must be a non-empty string" }
-                            }));
-                        }
-                    };
-                    let model_dir = match args_val.get("model_dir") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
-                        Some(_) => {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32602, "message": "Invalid params: 'model_dir' must be a non-empty string" }
-                            }));
-                        }
-                    };
-                    let profile = match args_val.get("profile") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-                        Some(_) => {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32602, "message": "Invalid params: 'profile' must be a non-empty string (auto|mls|airborne)" }
-                            }));
-                        }
-                    };
-                    let live = match args_val.get("live") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::Bool(b)) => Some(*b),
-                        Some(_) => {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32602, "message": "Invalid params: 'live' must be a boolean" }
-                            }));
-                        }
-                    };
-
-                    if let (Some(cloud_path), false) = (&path, live == Some(true)) {
+                    if let (Some(cloud_path), false) = (&parsed.path, parsed.live == Some(true)) {
                         mcp_tool_result(
                             id,
                             commands::run_headless_extract_native_mcp(
                                 cloud_path,
-                                out_dxf.as_deref(),
-                                model_dir.as_deref(),
-                                profile.as_deref(),
+                                parsed.out_dxf.as_deref(),
+                                parsed.model_dir.as_deref(),
+                                parsed.profile.as_deref(),
                             ),
                         )
                     } else {
                         let mut rpc_args = serde_json::Map::new();
-                        if let Some(p) = path {
+                        if let Some(p) = parsed.path {
                             rpc_args.insert("cloud_path".into(), json!(p.display().to_string()));
                         }
-                        if let Some(o) = out_dxf {
+                        if let Some(o) = parsed.out_dxf {
                             rpc_args.insert("out_dxf".into(), json!(o.display().to_string()));
                         }
-                        if let Some(m) = model_dir {
+                        if let Some(m) = parsed.model_dir {
                             rpc_args.insert("model_dir".into(), json!(m.display().to_string()));
                         }
-                        if let Some(pr) = profile {
+                        if let Some(pr) = parsed.profile {
                             rpc_args.insert("profile".into(), json!(pr));
                         }
                         mcp_tool_result(
@@ -825,7 +792,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_extract_native"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_sync"));
-        assert_eq!(tools.len(), 23);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_report_bug"));
+        assert_eq!(tools.len(), 24);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
@@ -902,6 +870,49 @@ mod tests {
             commands::resolve_extract_native_out_path(&cloud, &explicit),
             explicit
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_report_bug_writes_redacted_local_bundle_without_network() {
+        let dir = std::env::temp_dir().join(format!("pcc_mcp_bug_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_report_bug",
+                "arguments": {
+                    "title": "Crash reading /home/alice/secret.laz",
+                    "description": "Failed with token nilc_secret123 during headless extract",
+                    "component": "native_extract",
+                    "severity": "high",
+                    "command_or_tool": "pcc_extract_native",
+                    "reporter_agent": "claude-code",
+                    "out": dir.display().to_string(),
+                    "submit": false
+                }
+            }
+        });
+        let resp = handle_mcp_line(&req.to_string()).unwrap();
+        assert_eq!(resp["id"], 42);
+        assert!(resp["result"]["isError"].is_null());
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["submitted"], false);
+        let local_path = PathBuf::from(parsed["local_path"].as_str().unwrap());
+        assert!(local_path.is_file());
+        let saved = std::fs::read_to_string(&local_path).unwrap();
+        assert!(!saved.contains("/home/alice"));
+        assert!(!saved.contains("secret.laz"));
+        assert!(!saved.contains("nilc_secret123"));
+        assert!(saved.contains("pcc.bug_report.v1"));
+        assert!(saved.contains("\"raw_cloud_included\": false"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
