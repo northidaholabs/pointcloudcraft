@@ -261,6 +261,9 @@ impl PccApp {
                     egui::ScrollArea::vertical()
                         .id_salt("pcc_qa_scroll")
                         .max_height(scroll_h)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
                         .show(ui, |ui| {
                             if self.qa_queue.flags.is_empty() {
                                 ui.label(
@@ -303,20 +306,6 @@ impl PccApp {
                                 let out = frame.show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(badge)
-                                                .small()
-                                                .strong()
-                                                .color(color),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format_qa_card_title(
-                                                &flag.id,
-                                                &flag.layer,
-                                            ))
-                                            .strong()
-                                            .color(theme::TEXT_PRIMARY),
-                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -327,6 +316,32 @@ impl PccApp {
                                                     ))
                                                     .small()
                                                     .color(theme::TEXT_MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(badge)
+                                                                .small()
+                                                                .strong()
+                                                                .color(color),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    format_qa_card_title(
+                                                                        &flag.id,
+                                                                        &flag.layer,
+                                                                    ),
+                                                                )
+                                                                .strong()
+                                                                .color(theme::TEXT_PRIMARY),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
                                                 );
                                             },
                                         );

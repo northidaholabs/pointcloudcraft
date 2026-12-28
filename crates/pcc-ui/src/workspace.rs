@@ -562,29 +562,33 @@ impl PccApp {
         true
     }
 
-    pub(crate) fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
-            return false;
-        };
-        self.redo_stack.push(UndoSnapshot {
-            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
-            overlay_points: self.overlay_dxf.as_ref().map(|d| d.points.clone()),
-            overlay_header_comment: self
-                .overlay_dxf
-                .as_ref()
-                .and_then(|d| d.header_comment.clone()),
+    fn capture_undo_snapshot(&self) -> UndoSnapshot {
+        let ov = self.overlay_dxf.as_ref();
+        UndoSnapshot {
+            overlay_polylines: ov.map(|d| d.polylines.clone()),
+            overlay_points: ov.map(|d| d.points.clone()),
+            overlay_header_comment: ov.and_then(|d| d.header_comment.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
             active_feature_id: self.active_feature_id.clone(),
-        });
+        }
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_undo_snapshot();
+        self.redo_stack.push(cur);
         self.restore_overlay(
             prev.overlay_polylines,
             prev.overlay_points,
             prev.overlay_header_comment,
         );
         self.inline_edit.clear_active_tools();
+        self.agent_toast = None;
         self.drafted_polylines = prev.drafted_polylines;
         self.added_points = prev.added_points;
         self.qa_queue.flags = prev.qa_flags;
@@ -599,25 +603,15 @@ impl PccApp {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(UndoSnapshot {
-            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
-            overlay_points: self.overlay_dxf.as_ref().map(|d| d.points.clone()),
-            overlay_header_comment: self
-                .overlay_dxf
-                .as_ref()
-                .and_then(|d| d.header_comment.clone()),
-            drafted_polylines: self.drafted_polylines.clone(),
-            added_points: self.added_points.clone(),
-            qa_flags: self.qa_queue.flags.clone(),
-            feature_reviews: self.feature_reviews.clone(),
-            active_feature_id: self.active_feature_id.clone(),
-        });
+        let cur = self.capture_undo_snapshot();
+        self.undo_stack.push(cur);
         self.restore_overlay(
             next.overlay_polylines,
             next.overlay_points,
             next.overlay_header_comment,
         );
         self.inline_edit.clear_active_tools();
+        self.agent_toast = None;
         self.drafted_polylines = next.drafted_polylines;
         self.added_points = next.added_points;
         self.qa_queue.flags = next.qa_flags;

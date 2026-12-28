@@ -276,8 +276,14 @@ impl PccApp {
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
-                self.draw_3d_qa_pins(ui, rect);
-                self.draw_vertex_drag_handles(ui, rect);
+                let modal_open = self.show_narrow_ai
+                    || self.show_mcp_connect
+                    || self.x9_scanner.show_window
+                    || self.show_palette;
+                if !modal_open {
+                    self.draw_3d_qa_pins(ui, rect);
+                    self.draw_vertex_drag_handles(ui, rect);
+                }
 
                 if hovering_files {
                     let painter = ui.painter_at(rect);

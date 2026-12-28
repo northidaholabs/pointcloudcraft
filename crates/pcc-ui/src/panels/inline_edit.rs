@@ -946,4 +946,47 @@ mod tests {
         app.execute_command("demo");
         assert!(app.inline_edit.pick_move_target.is_none());
     }
+
+    #[test]
+    fn undo_clears_stale_agent_toast_and_rejected_point_stays_unrendered() {
+        let mut app = test_app(false);
+        app.added_points.push(pcc_core::DxfPoint3d {
+            layer: "POLE".into(),
+            pos: [10.0, 20.0, 30.0],
+        });
+        let pid = app.point_id_at(false, 0).unwrap();
+        app.feature_reviews
+            .insert(pid.clone(), FeatureReviewStatus::Rejected);
+        app.pending_lines_upload = None;
+        app.qa_status_filter = crate::workspace::QaStatusFilter::All;
+
+        // Reclassify via UI edit path preserves Rejected status and keeps point hidden from scene lines.
+        let res = app
+            .handle_control_rpc(
+                serde_json::json!(42),
+                "pcc.edit",
+                &serde_json::json!({
+                    "action": "reclassify_point",
+                    "target": "added",
+                    "point_idx": 0,
+                    "layer": "SIGN",
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["result"]["status"], "rejected");
+        assert!(app.agent_toast.is_some());
+        if let Some(lines) = app.pending_lines_upload.as_ref() {
+            assert!(
+                lines.is_empty()
+                    || lines
+                        .iter()
+                        .all(|v| (v.pos[0] - (10.0 - app.cloud.origin_world.x as f32)).abs() > 0.1),
+                "rejected point must stay absent from uploaded scene lines"
+            );
+        }
+
+        // Undo clears stale agent_toast immediately.
+        assert!(app.undo());
+        assert!(app.agent_toast.is_none());
+    }
 }
