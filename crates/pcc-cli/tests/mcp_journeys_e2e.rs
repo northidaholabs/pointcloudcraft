@@ -490,3 +490,41 @@ fn mcp_report_bug_stdio_e2e_writes_redacted_bundle() {
     assert!(saved.contains("\"raw_cloud_included\": false"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_tools_list_advertises_practitioner_view_params() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }).to_string(),
+    ];
+    let resps = run_mcp_session(&reqs, &[]);
+    let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
+    let view = tools
+        .iter()
+        .find(|t| t["name"] == "pcc_live_view")
+        .expect("pcc_live_view present");
+    let props = view["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties object");
+    for key in [
+        "orthographic",
+        "intensity_colormap",
+        "ground_road_preset",
+        "hide_noise",
+        "sor_filter",
+    ] {
+        assert!(props.contains_key(key), "pcc_live_view missing {}", key);
+    }
+    assert_eq!(props["orthographic"]["type"], "boolean");
+    assert_eq!(props["ground_road_preset"]["type"], "boolean");
+    assert_eq!(props["hide_noise"]["type"], "boolean");
+    assert_eq!(props["sor_filter"]["type"], "boolean");
+    assert_eq!(
+        props["intensity_colormap"]["enum"],
+        json!(["grayscale", "paint", "ironbow"])
+    );
+    assert!(props["camera"]["description"]
+        .as_str()
+        .unwrap_or("")
+        .contains("top_ortho"));
+}

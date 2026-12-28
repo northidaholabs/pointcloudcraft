@@ -97,12 +97,7 @@ impl PccApp {
                     "qa_flags": self.qa_queue.flags,
                 });
                 if let Some(m) = state.as_object_mut() {
-                    m.insert("slice_min".into(), json!(self.slice.min));
-                    m.insert("slice_max".into(), json!(self.slice.max));
-                    m.insert(
-                        "has_classifications".into(),
-                        json!(self.cloud.has_classifications),
-                    );
+                    self.extend_state_with_practitioner_fx(m);
                 }
                 ok(state)
             }
@@ -1860,5 +1855,110 @@ mod tests {
 
         let _ = std::fs::remove_file(&dxf_path);
         let _ = std::fs::remove_file(&grid_path);
+    }
+
+    #[test]
+    fn rpc_view_ortho_colormap_ground_road_noise_and_sor_atomic() {
+        let mut app = test_app(false);
+
+        // Atomic validation rejects bad colormap, conflicting ground_road_preset + hidden_classes, and top_ortho + orthographic:false.
+        assert_eq!(
+            app.handle_control_rpc(
+                json!(801),
+                "pcc.view",
+                &json!({"orthographic": true, "intensity_colormap": "neon"}),
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert!(!app.camera.orthographic);
+        assert_eq!(
+            app.handle_control_rpc(
+                json!(802),
+                "pcc.view",
+                &json!({"ground_road_preset": true, "hidden_classes": [5]}),
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            app.handle_control_rpc(
+                json!(803),
+                "pcc.view",
+                &json!({"camera": "top_ortho", "orthographic": false}),
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+
+        let ok = app
+            .handle_control_rpc(
+                json!(804),
+                "pcc.view",
+                &json!({
+                    "camera": "top_ortho",
+                    "lens": "intensity",
+                    "intensity_colormap": "ironbow",
+                    "ground_road_preset": true,
+                    "hide_noise": true,
+                    "sor_filter": true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"]["updated"], true);
+        let st = app
+            .handle_control_rpc(json!(805), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st["result"]["orthographic"], true);
+        assert_eq!(st["result"]["intensity_colormap"], "ironbow");
+        assert_eq!(st["result"]["hide_sor_outliers"], true);
+        assert_eq!(st["result"]["noise_classes_hidden"], true);
+        assert_eq!(st["result"]["class_mask"], (1u32 << 2) | (1u32 << 11));
+
+        // Toggle back off cleanly.
+        let off = app
+            .handle_control_rpc(
+                json!(806),
+                "pcc.view",
+                &json!({
+                    "orthographic": false,
+                    "ground_road_preset": false,
+                    "hide_noise": false,
+                    "sor_filter": false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(off["result"]["updated"], true);
+        assert!(!app.camera.orthographic);
+        assert!(!app.practitioner_fx.hide_sor_outliers);
+        assert_eq!(app.class_mask, u32::MAX);
+
+        // RPC pcc.measure snap_from_cloud must skip hidden SOR outliers.
+        let o = app.cloud.origin_world;
+        let mut outlier = pcc_core::CloudPointGpu::new([0.0, 0.0, 0.0], 0.9, [255, 0, 0, 255], 11);
+        outlier.set_sor_outlier(true);
+        let inlier = pcc_core::CloudPointGpu::new([0.8, 0.0, 0.0], 0.5, [200, 200, 200, 255], 11);
+        app.cloud.points = Arc::new(vec![outlier, inlier]);
+        app.practitioner_fx.sor_cloud_key =
+            Some(crate::panels::quick_controls::PractitionerFxState::cloud_key(&app.cloud));
+        app.practitioner_fx.hide_sor_outliers = true;
+        let m_res = app
+            .handle_control_rpc(
+                json!(807),
+                "pcc.measure",
+                &json!({
+                    "nearest_dxf_from": [o.x, o.y, o.z],
+                    "snap_from_cloud": true,
+                    "show_in_ui": false,
+                }),
+            )
+            .unwrap();
+        let snapped_x = m_res["result"]["from"]["world_xyz"][0].as_f64().unwrap();
+        assert!(
+            (snapped_x - (o.x + 0.8)).abs() < 1e-3,
+            "snap_from_cloud must skip hidden SOR outlier; got x={} vs expected {}",
+            snapped_x,
+            o.x + 0.8
+        );
     }
 }

@@ -6,7 +6,7 @@ use crate::workspace::{qa_flag_is_visible, ReviewTab};
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    feature_id_for_point, pick_nearest_dxf_to_ray, pick_nearest_point_to_ray, DxfPoint3d,
+    feature_id_for_point, pick_nearest_dxf_to_ray_ex, pick_nearest_point_to_ray_ex, DxfPoint3d,
     FeatureReviewStatus, PointMeasurement, QaStatus,
 };
 use pcc_render::RenderParams;
@@ -47,6 +47,10 @@ impl PccApp {
                     ui.separator();
                     if ui.button("Top View").clicked() {
                         self.camera.set_top_view();
+                        ui.close_menu();
+                    }
+                    if ui.button("Top Ortho (O)").clicked() {
+                        self.camera.set_top_ortho_view();
                         ui.close_menu();
                     }
                     if ui.button("Iso View").clicked() {
@@ -129,10 +133,18 @@ impl PccApp {
                             .slice
                             .enabled
                             .then_some((self.slice.min, self.slice.max));
+                        let ortho_cloud_r = self
+                            .camera
+                            .orthographic
+                            .then(|| (self.camera.ortho_half_height() * 0.025).clamp(0.05, 5.0));
+                        let ortho_dxf_r = self
+                            .camera
+                            .orthographic
+                            .then(|| (self.camera.ortho_half_height() * 0.015).clamp(0.05, 3.0));
                         if self.measure_mode {
                             let dxf_hit = if self.measure_dxf_snap {
                                 let (polylines, points) = self.visible_dxf_geometry();
-                                pick_nearest_dxf_to_ray(
+                                pick_nearest_dxf_to_ray_ex(
                                     &polylines,
                                     &points,
                                     self.cloud.origin_world,
@@ -140,17 +152,20 @@ impl PccApp {
                                     dir,
                                     0.0085,
                                     slice_bounds,
+                                    ortho_dxf_r,
                                 )
                             } else {
                                 None
                             };
-                            let cloud_hit = pick_nearest_point_to_ray(
+                            let cloud_hit = pick_nearest_point_to_ray_ex(
                                 &self.cloud.points,
                                 orig,
                                 dir,
                                 0.015,
                                 self.class_mask,
                                 slice_bounds,
+                                ortho_cloud_r,
+                                self.practitioner_fx.hide_sor_outliers,
                             )
                             .map(|(_, pt)| {
                                 let t = (glam::Vec3::from_array(pt.pos)
@@ -202,13 +217,15 @@ impl PccApp {
                                 self.status_msg =
                                     "No visible point or DXF geometry under cursor".into();
                             }
-                        } else if let Some((_, pt)) = pick_nearest_point_to_ray(
+                        } else if let Some((_, pt)) = pick_nearest_point_to_ray_ex(
                             &self.cloud.points,
                             orig,
                             dir,
                             0.015,
                             self.class_mask,
                             slice_bounds,
+                            ortho_cloud_r,
+                            self.practitioner_fx.hide_sor_outliers,
                         ) {
                             let m = PointMeasurement::from_gpu_point(pt, self.cloud.origin_world);
                             if self.draft_mode {
@@ -256,6 +273,9 @@ impl PccApp {
                     z_max: self.cloud.bounds.max_local[2],
                     intensity_min: self.intensity_range[0],
                     intensity_max: self.intensity_range[1],
+                    intensity_colormap: self.practitioner_fx.intensity_colormap,
+                    hide_sor_outliers: self.practitioner_fx.hide_sor_outliers,
+                    ortho_edl_scale: self.camera.ortho_edl_scale(),
                     slice: self.slice,
                 };
 

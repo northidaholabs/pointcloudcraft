@@ -37,8 +37,13 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "Processed History (Recent AI Runs)",
     "guide",
     "view:top",
+    "view:top-ortho",
+    "view:ortho",
     "view:iso",
     "view:front",
+    "classes:ground-road",
+    "classes:hide-noise",
+    "filter:sor",
     "fit",
     "export dxf",
 ];
@@ -106,6 +111,14 @@ impl PccApp {
             egui::Key::F => {
                 self.camera
                     .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+            }
+            egui::Key::O => {
+                let on = self.camera.toggle_orthographic();
+                self.status_msg = if on {
+                    "Orthographic projection ON (zero perspective tilt)".into()
+                } else {
+                    "Perspective projection ON".into()
+                };
             }
             egui::Key::M => {
                 self.measure_mode = !self.measure_mode;
@@ -274,6 +287,19 @@ impl PccApp {
             self.show_guide = !self.show_guide;
         } else if c == "view:top" {
             self.camera.set_top_view();
+        } else if c == "view:top-ortho" {
+            self.camera.set_top_ortho_view();
+        } else if c == "view:ortho" {
+            self.camera.toggle_orthographic();
+        } else if c == "classes:ground-road" {
+            self.class_mask =
+                crate::panels::quick_controls::toggle_ground_road_mask(self.class_mask);
+        } else if c == "classes:hide-noise" {
+            let hidden = crate::panels::quick_controls::are_noise_classes_hidden(self.class_mask);
+            self.class_mask =
+                crate::panels::quick_controls::set_noise_classes_hidden(self.class_mask, !hidden);
+        } else if c == "filter:sor" {
+            self.toggle_sor_filter();
         } else if c == "view:front" {
             self.camera.set_front_view();
         } else if c == "view:iso" {
