@@ -577,10 +577,7 @@ impl PccApp {
             Some(_) => return err(-32602, "Invalid closed: expected boolean"),
         };
         if closed && verts_arr.len() < 3 {
-            return err(
-                -32602,
-                "Invalid params: closed polygon requires at least 3 vertices",
-            );
+            return err(-32602, pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR);
         }
         let mut vertices = Vec::with_capacity(verts_arr.len());
         for v in verts_arr {
@@ -605,11 +602,14 @@ impl PccApp {
         };
         if closed && vertices.len() < 3 {
             let msg = if stripped {
-                "Invalid params: closed polygon requires at least 3 vertices after removing repeated closing vertex"
+                format!(
+                    "{} after removing repeated closing vertex",
+                    pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR
+                )
             } else {
-                "Invalid params: closed polygon requires at least 3 vertices"
+                pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR.to_string()
             };
-            return err(-32602, msg);
+            return err(-32602, &msg);
         }
         let area_2d = closed.then(|| pcc_core::polygon_area_2d(&vertices));
         let mut check = DxfDocument::default();
@@ -916,5 +916,26 @@ mod tests {
         assert_eq!(app.drafted_polylines.len(), 1);
         assert_eq!(app.drafted_polylines[0].vertices.len(), 3);
         assert!(app.drafted_polylines[0].closed);
+
+        // Closing vertex with different Z still matches in XY and is stripped.
+        let ok_z = app
+            .handle_rpc_draft(
+                json!(12),
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [
+                        [0.0, 0.0, 0.0],
+                        [10.0, 0.0, 0.0],
+                        [10.0, 5.0, 0.0],
+                        [0.0, 0.0, 0.3]
+                    ],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok_z["result"]["added"], true);
+        assert_eq!(ok_z["result"]["closed"], true);
+        assert_eq!(ok_z["result"]["vertex_count"], 3);
+        assert!((ok_z["result"]["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
     }
 }

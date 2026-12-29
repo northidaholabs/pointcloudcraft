@@ -663,6 +663,8 @@ impl PccApp {
                                 self.measure_mode = false;
                                 self.drop_point_mode = false;
                                 self.inline_edit.clear_active_tools();
+                            } else {
+                                self.draft_closed = false;
                             }
                         }
                         let slice_active = self.show_slicer || self.slice.enabled;

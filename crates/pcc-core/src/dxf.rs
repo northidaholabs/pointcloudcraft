@@ -8,6 +8,9 @@ use std::path::Path;
 /// DXF AutoCAD version written by PointCloudCraft (R12 / AC1009).
 pub const DXF_ACADVER: &str = "AC1009";
 pub const DXF_FORMAT_LABEL: &str = "R12 (AC1009)";
+/// Canonical validation error message when a closed polygon has fewer than 3 vertices.
+pub const CLOSED_POLYGON_MIN_VERTS_ERR: &str =
+    "Invalid params: closed polygon requires at least 3 vertices";
 
 /// A layered 3D polyline in full f64 world coordinates for DXF export.
 #[derive(Debug, Clone, Serialize, Deserialize)]

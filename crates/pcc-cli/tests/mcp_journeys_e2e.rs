@@ -759,21 +759,32 @@ fn mcp_draft_polyline_closed_short_surfaces_error() {
                     "id": req["id"],
                     "error": {
                         "code": -32602,
-                        "message": "Closed polygon requires at least 3 vertices"
+                        "message": pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR
                     }
                 })
             } else {
                 drafted_count += 1;
+                let pts: Vec<[f64; 3]> = verts
+                    .iter()
+                    .filter_map(|v| {
+                        let a = v.as_array()?;
+                        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+                    })
+                    .collect();
+                let mut result = json!({
+                    "added": true,
+                    "layer": params["layer"],
+                    "closed": closed,
+                    "vertex_count": verts.len(),
+                    "drafted_count": drafted_count
+                });
+                if closed {
+                    result["area_2d"] = json!(pcc_core::polygon_area_2d(&pts));
+                }
                 json!({
                     "jsonrpc": "2.0",
                     "id": req["id"],
-                    "result": {
-                        "added": true,
-                        "layer": params["layer"],
-                        "closed": closed,
-                        "vertex_count": verts.len(),
-                        "drafted_count": drafted_count
-                    }
+                    "result": result
                 })
             };
             captured.push(params);
@@ -856,7 +867,7 @@ fn mcp_draft_polyline_closed_short_surfaces_error() {
     assert!(resps[0]["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or("")
-        .contains("Closed polygon requires at least 3 vertices"));
+        .contains(pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR));
     assert!(resps[1]["result"]["isError"].is_null());
     let payload: Value =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -865,4 +876,5 @@ fn mcp_draft_polyline_closed_short_surfaces_error() {
     assert_eq!(payload["layer"], "BUILDING_PAD");
     assert_eq!(payload["vertex_count"], 3);
     assert_eq!(payload["drafted_count"], 1);
+    assert!((payload["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
 }

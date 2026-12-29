@@ -16,18 +16,16 @@ pub(crate) fn draft_min_vertices(closed: bool) -> usize {
     }
 }
 
-/// Remove trailing vertices that duplicate the opening vertex within `1e-9` (or exactly).
-/// Returns `true` if at least one repeated closing vertex was stripped.
+/// Remove trailing vertices that duplicate the opening vertex in XY within `1e-9`
+/// (ignoring Z differences). Returns `true` if at least one repeated closing vertex was stripped.
 pub(crate) fn strip_closing_vertex(verts: &mut Vec<[f64; 3]>) -> bool {
     let mut stripped = false;
     while verts.len() >= 2 {
         let (Some(first), Some(last)) = (verts.first().copied(), verts.last().copied()) else {
             break;
         };
-        let dist = (last[0] - first[0])
-            .hypot(last[1] - first[1])
-            .hypot(last[2] - first[2]);
-        if last == first || dist <= CLOSING_VERTEX_EPS {
+        let xy_dist = (last[0] - first[0]).hypot(last[1] - first[1]);
+        if xy_dist <= CLOSING_VERTEX_EPS {
             verts.pop();
             stripped = true;
         } else {
@@ -95,9 +93,13 @@ impl PccApp {
                 .to_string()
         })?;
         let name = trimmed.to_ascii_uppercase();
-        let default_match = DRAFT_LAYERS
+        let target_defaults = if assign_to_drop_point {
+            DROP_POINT_LAYERS
+        } else {
+            DRAFT_LAYERS
+        };
+        let default_match = target_defaults
             .iter()
-            .chain(DROP_POINT_LAYERS.iter())
             .copied()
             .find(|d| d.eq_ignore_ascii_case(&name));
         let selected = if let Some(def) = default_match {
@@ -532,5 +534,28 @@ mod tests {
 
         app.handle_unmodified_key(egui::Key::C, egui::Modifiers::NONE);
         assert!(!app.draft_closed);
+    }
+
+    #[test]
+    fn add_custom_layer_checks_only_target_default_list() {
+        let mut app = test_app(false);
+        let added = app.add_custom_layer("pole", false).unwrap();
+        assert_eq!(added, "POLE");
+        assert!(app.custom_layers.contains(&"POLE".to_string()));
+        assert!(
+            merged_layer_options(DRAFT_LAYERS, &app.custom_layers).contains(&"POLE".to_string())
+        );
+    }
+
+    #[test]
+    fn strip_closing_vertex_compares_xy_only_ignoring_z() {
+        let mut verts = vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 5.0, 0.0],
+            [0.0, 0.0, 0.3],
+        ];
+        assert!(strip_closing_vertex(&mut verts));
+        assert_eq!(verts.len(), 3);
     }
 }

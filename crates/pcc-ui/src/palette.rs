@@ -171,6 +171,7 @@ impl PccApp {
                         self.draft_layer
                     );
                 } else {
+                    self.draft_closed = false;
                     self.status_msg = "Draft mode OFF".into();
                 }
             }
@@ -330,6 +331,8 @@ impl PccApp {
                 self.measure_mode = false;
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
+            } else {
+                self.draft_closed = false;
             }
         } else if c == "draft:close" {
             self.draft_mode = true;
@@ -599,5 +602,26 @@ mod tests {
         app.execute_command("draft:close");
         assert!(app.draft_mode);
         assert!(app.draft_closed);
+    }
+
+    #[test]
+    fn exiting_draft_mode_resets_draft_closed() {
+        let mut app = test_app(false);
+        app.draft_mode = true;
+        app.draft_closed = false;
+
+        app.handle_unmodified_key(egui::Key::C, egui::Modifiers::NONE);
+        assert!(app.draft_closed);
+        app.handle_unmodified_key(egui::Key::D, egui::Modifiers::NONE);
+        assert!(!app.draft_mode);
+        assert!(!app.draft_closed);
+        app.handle_unmodified_key(egui::Key::D, egui::Modifiers::NONE);
+        assert!(app.draft_mode);
+        assert!(!app.draft_closed);
+
+        app.draft_closed = true;
+        app.execute_command("draft");
+        assert!(!app.draft_mode);
+        assert!(!app.draft_closed);
     }
 }
