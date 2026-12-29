@@ -372,7 +372,61 @@ pub fn move_qa_flag(qa: &mut QaQueue, flag_idx: usize, new_pos_local: [f32; 3]) 
     Ok(())
 }
 
-/// Reassign a QA flag to a new R12-validated DXF layer name (e.g. POLE <-> SIGN <-> SIGNAL).
+fn extract_parenthesized_detail(reason: &str) -> Option<&str> {
+    let trimmed = reason.trim();
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let open = trimmed.rfind('(')?;
+    let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn format_reclassified_qa_reason(
+    old_layer: &str,
+    new_layer: &str,
+    old_reason: &str,
+    confidence: f32,
+) -> String {
+    let trimmed = old_reason.trim();
+    let (origin_layer, preserved_detail) =
+        if let Some(rest) = trimmed.strip_prefix("Reclassified from ") {
+            let origin = rest
+                .split_once(" -> ")
+                .map(|(orig, _)| orig.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(old_layer);
+            (origin, extract_parenthesized_detail(trimmed))
+        } else if trimmed.starts_with("Reclassified to ") || trimmed.starts_with("Low-conf ") {
+            (old_layer, extract_parenthesized_detail(trimmed))
+        } else {
+            (old_layer, None)
+        };
+
+    let detail = preserved_detail.map(str::to_string).or_else(|| {
+        confidence
+            .is_finite()
+            .then(|| format!("{:.0}%", confidence * 100.0))
+    });
+
+    if origin_layer.is_empty() || origin_layer == new_layer {
+        match detail {
+            Some(d) => format!("Reclassified to {} ({})", new_layer, d),
+            None => format!("Reclassified to {}", new_layer),
+        }
+    } else {
+        match detail {
+            Some(d) => format!(
+                "Reclassified from {} -> {} ({})",
+                origin_layer, new_layer, d
+            ),
+            None => format!("Reclassified from {} -> {}", origin_layer, new_layer),
+        }
+    }
+}
+
+/// Reassign a QA flag to a new R12-validated DXF layer name (e.g. POLE <-> SIGN <-> SIGNAL)
+/// and update its card `reason` so stale original-layer text is not left behind.
 pub fn reclassify_qa_flag(qa: &mut QaQueue, flag_idx: usize, new_layer: &str) -> Result<()> {
     validate_layer_name(new_layer)?;
     let count = qa.flags.len();
@@ -382,7 +436,12 @@ pub fn reclassify_qa_flag(qa: &mut QaQueue, flag_idx: usize, new_layer: &str) ->
             flag_idx, count
         ))
     })?;
-    flag.layer = new_layer.to_string();
+    if flag.layer == new_layer {
+        return Ok(());
+    }
+    let old_layer = std::mem::replace(&mut flag.layer, new_layer.to_string());
+    flag.reason =
+        format_reclassified_qa_reason(&old_layer, new_layer, &flag.reason, flag.confidence);
     Ok(())
 }
 
@@ -750,5 +809,88 @@ mod tests {
         assert_eq!(overflow_qa.flags[0].pos_local, [0.0, 0.0, 0.0]);
         assert_eq!(overflow_qa.flags[0].polyline_local[0], [0.0, 0.0, 0.0]);
         assert_eq!(overflow_qa.flags[0].polyline_local[1], [f32::MAX, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn reclassify_qa_flag_updates_reason_and_handles_chained_or_noop_edits() {
+        use crate::qa::{QaFlag, QaStatus};
+
+        let make_queue = |layer: &str, reason: &str, confidence: f32| QaQueue {
+            flags: vec![QaFlag {
+                id: "QA-002".into(),
+                layer: layer.into(),
+                reason: reason.into(),
+                confidence,
+                pos_local: [1.0, 2.0, 3.0],
+                polyline_local: vec![[1.0, 2.0, 0.0], [1.0, 2.0, 6.0]],
+                status: QaStatus::Pending,
+            }],
+            active_index: 0,
+        };
+
+        // 1. Standard corridor QA flag: POLE -> SIGN replaces stale "Low-conf pole".
+        let mut qa = make_queue("POLE", "Low-conf pole (89%)", 0.89);
+        reclassify_qa_flag(&mut qa, 0, "SIGN").unwrap();
+        assert_eq!(qa.flags[0].layer, "SIGN");
+        assert_eq!(qa.flags[0].reason, "Reclassified from POLE -> SIGN (89%)");
+        assert!(!qa.flags[0].reason.contains("Low-conf pole"));
+
+        // 2. Chained reclassification preserves original layer and avoids "POLE -> POLE".
+        reclassify_qa_flag(&mut qa, 0, "SIGNAL").unwrap();
+        assert_eq!(qa.flags[0].layer, "SIGNAL");
+        assert_eq!(qa.flags[0].reason, "Reclassified from POLE -> SIGNAL (89%)");
+
+        reclassify_qa_flag(&mut qa, 0, "POLE").unwrap();
+        assert_eq!(qa.flags[0].layer, "POLE");
+        assert_eq!(qa.flags[0].reason, "Reclassified to POLE (89%)");
+
+        reclassify_qa_flag(&mut qa, 0, "SIGN").unwrap();
+        assert_eq!(qa.flags[0].layer, "SIGN");
+        assert_eq!(qa.flags[0].reason, "Reclassified from POLE -> SIGN (89%)");
+
+        // 3. Polyline corridor QA flag preserves vertex count and confidence.
+        let mut poly_qa = make_queue("CURB", "Low-conf curb (12 verts, 68%)", 0.68);
+        reclassify_qa_flag(&mut poly_qa, 0, "PAVEMENT_EDGE").unwrap();
+        assert_eq!(poly_qa.flags[0].layer, "PAVEMENT_EDGE");
+        assert_eq!(
+            poly_qa.flags[0].reason,
+            "Reclassified from CURB -> PAVEMENT_EDGE (12 verts, 68%)"
+        );
+
+        // 4. Demo free-text QA flag replaces stale description without pulling unrelated parens.
+        let mut demo_qa = make_queue("POLE", "Pole base partially shadowed by curb", 0.74);
+        reclassify_qa_flag(&mut demo_qa, 0, "SIGN").unwrap();
+        assert_eq!(
+            demo_qa.flags[0].reason,
+            "Reclassified from POLE -> SIGN (74%)"
+        );
+
+        let mut paren_qa = make_queue(
+            "SUGGEST_MARKING",
+            "Occluded dashed centerline (gap 3.2m)",
+            0.68,
+        );
+        reclassify_qa_flag(&mut paren_qa, 0, "MARKING").unwrap();
+        assert_eq!(
+            paren_qa.flags[0].reason,
+            "Reclassified from SUGGEST_MARKING -> MARKING (68%)"
+        );
+
+        // 5. No-op same-layer reclassification leaves reason untouched.
+        let mut noop_qa = make_queue("POLE", "Low-conf pole (89%)", 0.89);
+        reclassify_qa_flag(&mut noop_qa, 0, "POLE").unwrap();
+        assert_eq!(noop_qa.flags[0].layer, "POLE");
+        assert_eq!(noop_qa.flags[0].reason, "Low-conf pole (89%)");
+
+        // 6. Invalid layer or out-of-range index leaves layer and reason untouched.
+        assert!(reclassify_qa_flag(&mut noop_qa, 0, "BAD LAYER").is_err());
+        assert!(reclassify_qa_flag(&mut noop_qa, 99, "SIGN").is_err());
+        assert_eq!(noop_qa.flags[0].layer, "POLE");
+        assert_eq!(noop_qa.flags[0].reason, "Low-conf pole (89%)");
+
+        // 7. Non-finite confidence with non-parenthesized reason formats cleanly without "NaN%".
+        let mut nan_qa = make_queue("POLE", "Manual note", f32::NAN);
+        reclassify_qa_flag(&mut nan_qa, 0, "SIGN").unwrap();
+        assert_eq!(nan_qa.flags[0].reason, "Reclassified from POLE -> SIGN");
     }
 }
