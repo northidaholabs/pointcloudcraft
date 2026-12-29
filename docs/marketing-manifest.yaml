@@ -159,3 +159,13 @@ features:
     required_terms:
       - "RMSE|NSSDA"
       - "GCP|check-shot"
+
+  - id: "crs_units_override"
+    pr: "#69"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+      - "cad/laz-to-civil3d-without-sbet/index.html"
+    required_terms:
+      - "US Survey Feet|us-ft"
+      - "CRS|units override"
