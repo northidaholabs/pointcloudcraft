@@ -1502,3 +1502,162 @@ fn mcp_load_gcp_wires_exact_rpc_method_params_and_shared_errors() {
         .unwrap()
         .contains(pcc_core::GCP_ERR_INPUT_EXT));
 }
+
+#[test]
+fn cli_gcp_check_class_mask_and_ground_only_filter_high_veg() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_gcp_mask_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ox = 500_000.0_f64;
+    let oy = 4_500_000.0_f64;
+    let oz = 600.0_f64;
+    let las_path = dir.join("veg_site.las");
+
+    let mut builder = las::Builder::from((1, 2));
+    builder.point_format = las::point::Format::new(0).expect("LAS point format 0");
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: ox,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: oy,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: oz,
+        },
+    };
+    let header = builder.into_header().expect("LAS header");
+    let mut writer = las::Writer::from_path(&las_path, header).expect("LAS writer");
+
+    // 1 Ground point (Class 2) at z = oz, and 3 High Vegetation points (Class 5) at z = oz + 5.0
+    // so the unfiltered median is oz + 5.0 while the masked median is oz.
+    let mut add_pt = |dx: f64, dy: f64, dz: f64, cls: u8| {
+        let p = las::Point {
+            x: ox + dx,
+            y: oy + dy,
+            z: oz + dz,
+            classification: las::point::Classification::new(cls).expect("valid ASPRS class"),
+            ..Default::default()
+        };
+        writer.write_point(p).expect("write LAS point");
+    };
+    add_pt(2.0, 2.0, 0.0, 2);
+    add_pt(2.01, 2.0, 5.0, 5);
+    add_pt(1.99, 2.0, 5.0, 5);
+    add_pt(2.0, 2.01, 5.0, 5);
+    writer.close().expect("close LAS writer");
+
+    let gcp_csv = dir.join("check.csv");
+    std::fs::write(
+        &gcp_csv,
+        format!(
+            "id,easting,northing,z,desc\nC1,{:.3},{:.3},{:.3},GroundShot\n",
+            ox + 2.0,
+            oy + 2.0,
+            oz
+        ),
+    )
+    .unwrap();
+    let expected_sha = pcc_core::sha256_file(&gcp_csv).unwrap();
+
+    // Unfiltered default (u32::MAX) hits the 3 High Vegetation points -> cloud_z ~= oz + 5.0.
+    let all_out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--radius",
+            "0.5",
+        ])
+        .output()
+        .expect("run unfiltered gcp-check");
+    assert!(
+        all_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_rep: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    let all_z = all_rep["residuals"][0]["cloud_z"].as_f64().unwrap();
+    assert!(
+        (all_z - (oz + 5.0)).abs() < 1e-2,
+        "expected high-veg cloud_z, got {all_z}"
+    );
+    assert_eq!(all_rep["summary"]["class_mask"], u32::MAX);
+    assert_eq!(all_rep["summary"]["source_sha256"], expected_sha);
+    assert_eq!(all_rep["summary"]["coord_order"], "auto");
+
+    // --ground-only restricts to ASPRS Ground (2) + Road Surface (11) -> cloud_z ~= oz.
+    let gnd_out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--radius",
+            "0.5",
+            "--ground-only",
+        ])
+        .output()
+        .expect("run --ground-only gcp-check");
+    assert!(
+        gnd_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gnd_out.stderr)
+    );
+    let gnd_rep: Value = serde_json::from_slice(&gnd_out.stdout).unwrap();
+    let gnd_z = gnd_rep["residuals"][0]["cloud_z"].as_f64().unwrap();
+    assert!(
+        (gnd_z - oz).abs() < 1e-2,
+        "expected ground cloud_z, got {gnd_z}"
+    );
+    assert_eq!(gnd_rep["summary"]["class_mask"], (1u32 << 2) | (1u32 << 11));
+
+    // Explicit --class-mask 4 (Class 2 only) also excludes Class 5 high vegetation.
+    let mask_out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--radius",
+            "0.5",
+            "--class-mask",
+            "4",
+        ])
+        .output()
+        .expect("run --class-mask gcp-check");
+    assert!(
+        mask_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mask_out.stderr)
+    );
+    let mask_rep: Value = serde_json::from_slice(&mask_out.stdout).unwrap();
+    let mask_z = mask_rep["residuals"][0]["cloud_z"].as_f64().unwrap();
+    assert!(
+        (mask_z - oz).abs() < 1e-2,
+        "expected masked cloud_z, got {mask_z}"
+    );
+    assert_eq!(mask_rep["summary"]["class_mask"], 4);
+
+    // Passing both --ground-only and --class-mask fails cleanly.
+    let conflict = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--ground-only",
+            "--class-mask",
+            "4",
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert!(!conflict.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

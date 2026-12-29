@@ -6,12 +6,16 @@ use crate::viewport::gcp_pin_color;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    evaluate_gcps_with_tolerance, parse_gcp_csv, validate_gcp_params, write_gcp_report_csv,
-    write_gcp_report_json, GcpCoordOrder, GcpPoint, GcpReport, DEFAULT_GCP_SEARCH_RADIUS,
-    DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER, MAX_GCP_SEARCH_RADIUS, MIN_GCP_SEARCH_RADIUS,
+    evaluate_gcps_with_tolerance, parse_gcp_csv, sha256_file, validate_gcp_params,
+    write_gcp_report_csv, write_gcp_report_json, GcpCoordOrder, GcpPoint, GcpReport,
+    DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER, MAX_GCP_SEARCH_RADIUS,
+    MIN_GCP_SEARCH_RADIUS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+
+pub(crate) const GCP_LOADING_BLOCK_MSG: &str =
+    "Wait for point cloud load to finish before loading GCP check-shots";
 
 pub(crate) struct GcpPanelState {
     pub(crate) show_window: bool,
@@ -19,6 +23,7 @@ pub(crate) struct GcpPanelState {
     pub(crate) search_radius: f64,
     pub(crate) tolerance: f64,
     pub(crate) source_path: Option<PathBuf>,
+    pub(crate) source_sha256: Option<String>,
     pub(crate) points: Vec<GcpPoint>,
     pub(crate) report: Option<GcpReport>,
     pub(crate) selected_idx: Option<usize>,
@@ -37,6 +42,7 @@ impl Default for GcpPanelState {
             search_radius: DEFAULT_GCP_SEARCH_RADIUS,
             tolerance: DEFAULT_GCP_TOLERANCE,
             source_path: None,
+            source_sha256: None,
             points: Vec::new(),
             report: None,
             selected_idx: None,
@@ -56,6 +62,7 @@ impl GcpPanelState {
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
         self.source_path = None;
+        self.source_sha256 = None;
         self.points.clear();
         self.report = None;
         self.selected_idx = None;
@@ -72,8 +79,12 @@ impl PccApp {
         search_radius: f64,
         tolerance: f64,
     ) -> std::result::Result<GcpReport, String> {
+        if self.loading.is_some() {
+            return Err(GCP_LOADING_BLOCK_MSG.into());
+        }
         validate_gcp_params(search_radius, tolerance).map_err(|e| e.to_string())?;
         let points = parse_gcp_csv(path, order).map_err(|e| e.to_string())?;
+        let source_sha256 = sha256_file(path).map_err(|e| e.to_string())?;
         let mut report = evaluate_gcps_with_tolerance(
             &self.cloud,
             &points,
@@ -81,10 +92,14 @@ impl PccApp {
             self.class_mask,
             tolerance,
         );
-        report.source_csv = Some(path.display().to_string());
-        report.order = order;
+        report.set_source(
+            Some(path.display().to_string()),
+            Some(source_sha256.clone()),
+            order,
+        );
 
         self.gcp.source_path = Some(path.to_path_buf());
+        self.gcp.source_sha256 = Some(source_sha256);
         self.gcp.order = order;
         self.gcp.search_radius = search_radius;
         self.gcp.tolerance = tolerance;
@@ -104,6 +119,9 @@ impl PccApp {
     }
 
     pub(crate) fn recompute_gcp_residuals(&mut self) {
+        if self.loading.is_some() {
+            return;
+        }
         if self.gcp.points.is_empty() {
             self.gcp.report = None;
             return;
@@ -119,12 +137,14 @@ impl PccApp {
             self.class_mask,
             self.gcp.tolerance,
         );
-        report.source_csv = self
-            .gcp
-            .source_path
-            .as_ref()
-            .map(|p| p.display().to_string());
-        report.order = self.gcp.order;
+        report.set_source(
+            self.gcp
+                .source_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            self.gcp.source_sha256.clone(),
+            self.gcp.order,
+        );
         self.gcp.last_error = None;
         self.gcp.status_msg = format!(
             "Recomputed: {}/{} matched, RMSE_Z {:.4}, NSSDA 95% {:.4}",
@@ -134,6 +154,36 @@ impl PccApp {
             report.summary.nssda_95_z
         );
         self.gcp.report = Some(report);
+    }
+
+    /// Re-evaluate `within_tolerance` from cached `dz` residuals without rescanning the cloud.
+    pub(crate) fn reclassify_gcp_tolerance(&mut self) {
+        if self.gcp.report.is_none() {
+            return;
+        }
+        if let Err(err) = validate_gcp_params(DEFAULT_GCP_SEARCH_RADIUS, self.gcp.tolerance) {
+            self.gcp.last_error = Some(err.to_string());
+            return;
+        }
+        let tol = self.gcp.tolerance;
+        let Some(report) = &mut self.gcp.report else {
+            return;
+        };
+        let mut within_tol = 0usize;
+        for res in &mut report.residuals {
+            res.within_tolerance = res.dz.map(|d| d.abs() <= tol);
+            if res.within_tolerance == Some(true) {
+                within_tol += 1;
+            }
+        }
+        report.tolerance = tol;
+        report.summary.tolerance = tol;
+        report.summary.within_tolerance = within_tol;
+        self.gcp.last_error = None;
+        self.gcp.status_msg = format!(
+            "Tolerance {:.3}: {}/{} within tolerance (RMSE_Z {:.4})",
+            tol, within_tol, report.summary.matched, report.summary.rmse_z
+        );
     }
 
     pub(crate) fn sync_gcp_class_mask(&mut self) {
@@ -170,6 +220,11 @@ impl PccApp {
     }
 
     pub(crate) fn open_gcp_csv_dialog_async(&mut self) {
+        if self.loading.is_some() {
+            self.gcp.last_error = Some(GCP_LOADING_BLOCK_MSG.into());
+            self.status_msg = GCP_LOADING_BLOCK_MSG.into();
+            return;
+        }
         if self.gcp.pick_csv_rx.is_some() {
             return;
         }
@@ -408,6 +463,7 @@ impl PccApp {
         let mut open_csv = false;
         let mut clear_gcp = false;
         let mut recompute = false;
+        let mut reclassify_tol = false;
         let mut export_csv = false;
         let mut export_json = false;
         let mut focus_idx: Option<usize> = None;
@@ -511,14 +567,16 @@ impl PccApp {
                                     .small()
                                     .color(theme::TEXT_SECONDARY),
                             );
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut self.gcp.search_radius)
-                                        .range(MIN_GCP_SEARCH_RADIUS..=MAX_GCP_SEARCH_RADIUS)
-                                        .speed(0.05)
-                                        .fixed_decimals(2),
-                                )
-                                .changed()
+                            let radius_resp = ui.add(
+                                egui::DragValue::new(&mut self.gcp.search_radius)
+                                    .range(MIN_GCP_SEARCH_RADIUS..=MAX_GCP_SEARCH_RADIUS)
+                                    .speed(0.05)
+                                    .fixed_decimals(2),
+                            );
+                            if (radius_resp.drag_stopped() || radius_resp.lost_focus())
+                                && self.gcp.report.as_ref().is_none_or(|r| {
+                                    (r.search_radius - self.gcp.search_radius).abs() > 1e-12
+                                })
                             {
                                 recompute = true;
                             }
@@ -528,16 +586,14 @@ impl PccApp {
                                     .small()
                                     .color(theme::TEXT_SECONDARY),
                             );
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut self.gcp.tolerance)
-                                        .range(0.005..=5.0)
-                                        .speed(0.005)
-                                        .fixed_decimals(3),
-                                )
-                                .changed()
-                            {
-                                recompute = true;
+                            let tol_resp = ui.add(
+                                egui::DragValue::new(&mut self.gcp.tolerance)
+                                    .range(0.005..=5.0)
+                                    .speed(0.005)
+                                    .fixed_decimals(3),
+                            );
+                            if tol_resp.changed() {
+                                reclassify_tol = true;
                             }
                             if !self.gcp.points.is_empty()
                                 && ui.add(theme::pill_button("Recompute", false)).clicked()
@@ -726,6 +782,8 @@ impl PccApp {
         }
         if recompute {
             self.recompute_gcp_residuals();
+        } else if reclassify_tol {
+            self.reclassify_gcp_tolerance();
         }
         if let Some(idx) = focus_idx {
             self.focus_gcp_point(idx);
@@ -797,6 +855,75 @@ mod tests {
         let hidden = app.gcp.report.as_ref().unwrap();
         assert_eq!(hidden.summary.class_mask, 1u32 << 31);
         assert_eq!(hidden.summary.matched, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclassify_gcp_tolerance_updates_flags_without_rescanning_cloud() {
+        let mut app = test_app(false);
+        let first_pt = app.cloud.points.first().copied().unwrap();
+        let o = app.cloud.origin_world;
+        let dir = std::env::temp_dir().join(format!("pcc_gcp_tol_fast_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("pts.csv");
+        // Offset GCP Z by 0.25 from the point so |dz| is nonzero and flips across tolerance changes.
+        std::fs::write(
+            &csv_path,
+            format!(
+                "id,easting,northing,z,desc\nP1,{:.6},{:.6},{:.6},Test\n",
+                o.x + first_pt.pos[0] as f64,
+                o.y + first_pt.pos[1] as f64,
+                o.z + first_pt.pos[2] as f64 - 0.25,
+            ),
+        )
+        .unwrap();
+
+        let report = app
+            .load_gcp_from_path(&csv_path, GcpCoordOrder::Auto, 0.5, 0.05)
+            .unwrap();
+        assert_eq!(report.summary.matched, 1);
+        assert_eq!(report.summary.within_tolerance, 0);
+        assert_eq!(report.residuals[0].within_tolerance, Some(false));
+        assert_eq!(
+            report.summary.source_file.as_deref(),
+            Some(csv_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            report.summary.source_sha256.as_ref().map(String::len),
+            Some(64)
+        );
+        assert_eq!(report.summary.coord_order.as_deref(), Some("auto"));
+
+        let orig_cloud_z = report.residuals[0].cloud_z;
+        let orig_dz = report.residuals[0].dz;
+        let orig_samples = report.residuals[0].sample_count;
+        let orig_sha = report.summary.source_sha256.clone();
+
+        // Clear the cloud to prove reclassify_gcp_tolerance never rescans cloud points.
+        app.cloud.points = std::sync::Arc::new(Vec::new());
+        app.gcp.tolerance = 1.0;
+        app.reclassify_gcp_tolerance();
+
+        let updated = app.gcp.report.as_ref().unwrap();
+        assert_eq!(updated.summary.within_tolerance, 1);
+        assert_eq!(updated.residuals[0].within_tolerance, Some(true));
+        assert_eq!(updated.residuals[0].cloud_z, orig_cloud_z);
+        assert_eq!(updated.residuals[0].dz, orig_dz);
+        assert_eq!(updated.residuals[0].sample_count, orig_samples);
+        assert!((updated.tolerance - 1.0).abs() < 1e-9);
+        assert!((updated.summary.tolerance - 1.0).abs() < 1e-9);
+        assert_eq!(updated.summary.source_sha256, orig_sha);
+
+        // Tightening tolerance flips it back to false without touching cloud_z / sample_count.
+        app.gcp.tolerance = 0.01;
+        app.reclassify_gcp_tolerance();
+        let tightened = app.gcp.report.as_ref().unwrap();
+        assert_eq!(tightened.summary.within_tolerance, 0);
+        assert_eq!(tightened.residuals[0].within_tolerance, Some(false));
+        assert_eq!(tightened.residuals[0].cloud_z, orig_cloud_z);
+        assert_eq!(tightened.residuals[0].sample_count, orig_samples);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

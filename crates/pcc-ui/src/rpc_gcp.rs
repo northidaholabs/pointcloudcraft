@@ -1,5 +1,6 @@
 //! Desktop Control Protocol handler for `pcc.load_gcp`.
 
+use crate::panels::gcp_panel::GCP_LOADING_BLOCK_MSG;
 use crate::PccApp;
 use pcc_core::{
     validate_gcp_params, GcpCoordOrder, DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE,
@@ -25,6 +26,10 @@ impl PccApp {
                 "error": { "code": code, "message": msg }
             }))
         };
+
+        if self.loading.is_some() {
+            return err(-32000, GCP_LOADING_BLOCK_MSG);
+        }
 
         let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
             return err(-32602, "Invalid params: expected string 'path'");
@@ -166,8 +171,52 @@ mod tests {
         assert_eq!(resp["result"]["summary"]["count"], 1);
         assert_eq!(resp["result"]["summary"]["class_mask"], u32::MAX);
         assert!((resp["result"]["summary"]["search_radius"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(
+            resp["result"]["summary"]["source_file"],
+            csv_path.display().to_string()
+        );
+        assert_eq!(
+            resp["result"]["summary"]["source_sha256"]
+                .as_str()
+                .map(str::len),
+            Some(64)
+        );
+        assert_eq!(resp["result"]["summary"]["coord_order"], "auto");
         assert!(app.gcp.show_window);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_load_gcp_rejects_while_cloud_loading() {
+        let mut app = test_app(false);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.loading = Some(crate::loaders::InFlightLoad {
+            started: Instant::now(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+            expected_points: 0,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+
+        let resp = app
+            .handle_control_rpc(json!(7), "pcc.load_gcp", &json!({ "path": "/tmp/ok.csv" }))
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(GCP_LOADING_BLOCK_MSG));
+
+        app.open_gcp_csv_dialog_async();
+        assert!(app.gcp.pick_csv_rx.is_none());
+        assert_eq!(app.gcp.last_error.as_deref(), Some(GCP_LOADING_BLOCK_MSG));
+
+        let direct =
+            app.load_gcp_from_path(Path::new("/tmp/ok.csv"), GcpCoordOrder::Auto, 0.5, 0.05);
+        assert_eq!(direct.unwrap_err(), GCP_LOADING_BLOCK_MSG);
     }
 
     #[test]

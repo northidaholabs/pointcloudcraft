@@ -5,12 +5,11 @@
 //! `PointCloud::origin_world`. Outputs are drafting/triage aids for licensed PLS review —
 //! never a sealed survey or certified audit.
 
+pub use crate::gcp_export::{write_gcp_report_csv, write_gcp_report_json};
 use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MIN_GCP_SEARCH_RADIUS: f64 = 0.05;
 pub const MAX_GCP_SEARCH_RADIUS: f64 = 25.0;
@@ -34,8 +33,6 @@ pub const GCP_ERR_INVALID_RADIUS: &str =
     "Invalid GCP search_radius: expected a finite number between 0.05 and 25.0";
 pub const GCP_ERR_INVALID_TOLERANCE: &str =
     "Invalid GCP tolerance: expected a finite positive number";
-
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Column order hint for parsing check-shot CSV files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -94,6 +91,10 @@ pub struct GcpResidual {
     pub within_tolerance: Option<bool>,
 }
 
+fn default_class_mask() -> u32 {
+    u32::MAX
+}
+
 /// Aggregate vertical accuracy statistics (never contains NaN or Infinity).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GcpSummary {
@@ -106,10 +107,16 @@ pub struct GcpSummary {
     pub max_abs_dz: f64,
     pub tolerance: f64,
     pub within_tolerance: usize,
-    #[serde(default)]
+    #[serde(default = "default_class_mask")]
     pub class_mask: u32,
     #[serde(default)]
     pub search_radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_order: Option<String>,
 }
 
 impl GcpSummary {
@@ -131,6 +138,9 @@ impl GcpSummary {
             within_tolerance: 0,
             class_mask: u32::MAX,
             search_radius: DEFAULT_GCP_SEARCH_RADIUS,
+            source_file: None,
+            source_sha256: None,
+            coord_order: None,
         }
     }
 }
@@ -145,6 +155,22 @@ pub struct GcpReport {
     pub summary: GcpSummary,
     pub residuals: Vec<GcpResidual>,
     pub disclaimer: String,
+}
+
+impl GcpReport {
+    /// Populate source provenance fields consistently across both the report and its summary.
+    pub fn set_source(
+        &mut self,
+        source_file: Option<String>,
+        source_sha256: Option<String>,
+        order: GcpCoordOrder,
+    ) {
+        self.source_csv = source_file.clone();
+        self.order = order;
+        self.summary.source_file = source_file;
+        self.summary.source_sha256 = source_sha256;
+        self.summary.coord_order = Some(order.as_str().to_string());
+    }
 }
 
 /// Validate `search_radius` is within `MIN_GCP_SEARCH_RADIUS..=MAX_GCP_SEARCH_RADIUS` and
@@ -690,6 +716,9 @@ pub fn evaluate_gcps_with_tolerance(
             within_tolerance: within_tol,
             class_mask,
             search_radius: safe_radius,
+            source_file: None,
+            source_sha256: None,
+            coord_order: None,
         }
     };
 
@@ -702,90 +731,6 @@ pub fn evaluate_gcps_with_tolerance(
         residuals,
         disclaimer: GCP_DISCLAIMER.into(),
     }
-}
-
-fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("gcp_report");
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        if tmp_path.exists() {
-            drop(std::fs::remove_file(&tmp_path));
-        }
-        return Err(PccError::Io(err));
-    }
-    Ok(())
-}
-
-/// Write a `GcpReport` to CSV atomically (temp-file + rename). Appends `.csv` if missing.
-pub fn write_gcp_report_csv(report: &GcpReport, out_path: &Path) -> Result<PathBuf> {
-    let resolved = validate_gcp_output_path(out_path, "csv", GCP_ERR_CSV_EXT)?;
-    if report.residuals.is_empty() {
-        return Err(PccError::InvalidData(GCP_ERR_EMPTY_REPORT.into()));
-    }
-    let mut buf =
-        String::from("id,easting,northing,gcp_z,cloud_z,dz,sample_count,within_tolerance,desc\n");
-    for r in &report.residuals {
-        let cz = r.cloud_z.map(|v| format!("{:.6}", v)).unwrap_or_default();
-        let dz = r.dz.map(|v| format!("{:.6}", v)).unwrap_or_default();
-        let wt = r
-            .within_tolerance
-            .map(|b| if b { "true" } else { "false" })
-            .unwrap_or_default();
-        buf.push_str(&format!(
-            "{},{:.6},{:.6},{:.6},{},{},{},{},{}\n",
-            csv_escape(&r.id),
-            r.easting,
-            r.northing,
-            r.gcp_z,
-            cz,
-            dz,
-            r.sample_count,
-            wt,
-            csv_escape(&r.desc)
-        ));
-    }
-    atomic_write_bytes(&resolved, buf.as_bytes())?;
-    Ok(resolved)
-}
-
-/// Write a `GcpReport` to pretty JSON atomically (temp-file + rename). Appends `.json` if missing.
-pub fn write_gcp_report_json(report: &GcpReport, out_path: &Path) -> Result<PathBuf> {
-    let resolved = validate_gcp_output_path(out_path, "json", GCP_ERR_JSON_EXT)?;
-    if report.residuals.is_empty() {
-        return Err(PccError::InvalidData(GCP_ERR_EMPTY_REPORT.into()));
-    }
-    let bytes = serde_json::to_vec_pretty(report)?;
-    atomic_write_bytes(&resolved, &bytes)?;
-    Ok(resolved)
 }
 
 #[cfg(test)]

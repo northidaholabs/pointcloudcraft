@@ -13,6 +13,7 @@ pub mod e57_io;
 pub mod edit;
 pub mod export;
 pub mod gcp;
+mod gcp_export;
 pub mod inventory;
 pub mod license;
 pub mod measure;
@@ -145,7 +146,7 @@ pub use nilm::{
     verify_feature_spec_hash, verify_sha256_bytes, NILM_FORMAT_V1, NILM_HEADER_LEN, NILM_MAGIC,
     NILM_NONCE_LEN, NILM_TAG_LEN,
 };
-pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+pub use qa::{sha256_file, ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 pub use section::{normalize_azimuth_deg, SectionAlignment};
 pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
