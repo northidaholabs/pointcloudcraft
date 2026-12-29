@@ -1,4 +1,5 @@
-use crate::viewport::build_scene_lines;
+use crate::panels::fence_tool::FenceUndoEntry;
+use crate::viewport::{build_scene_lines, build_scene_lines_with_fence};
 use crate::PccApp;
 use pcc_core::{
     feature_id_for_point, feature_id_for_polyline, find_nearest_same_layer_polyline, DxfDocument,
@@ -52,6 +53,7 @@ pub(crate) struct UndoSnapshot {
     pub(crate) qa_flags: Vec<QaFlag>,
     pub(crate) feature_reviews: BTreeMap<String, FeatureReviewStatus>,
     pub(crate) active_feature_id: Option<String>,
+    pub(crate) fence_undo: Option<FenceUndoEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +111,7 @@ pub(crate) struct WorkspaceState {
 
 impl PccApp {
     pub(crate) fn refresh_lines(&mut self) {
-        self.pending_lines_upload = Some(build_scene_lines(
+        let base = build_scene_lines(
             &self.cloud,
             &self.qa_queue,
             &self.slice,
@@ -125,6 +127,17 @@ impl PccApp {
             &self.measure_points,
             self.active_feature_id.as_deref(),
             self.section.alignment.as_ref(),
+        );
+        let z = self.fence.preview_z_local(
+            self.cloud.bounds.min_local[2],
+            self.cloud.bounds.max_local[2],
+            self.cloud.origin_world.z,
+        );
+        self.pending_lines_upload = Some(build_scene_lines_with_fence(
+            base,
+            &self.fence.polygon_xy,
+            z,
+            self.cloud.origin_world,
         ));
     }
 
@@ -425,8 +438,7 @@ impl PccApp {
     }
 
     pub(crate) fn push_undo_snapshot(&mut self) {
-        let snap = self.capture_undo_snapshot();
-        self.undo_stack.push(snap);
+        self.undo_stack.push(self.capture_undo_snapshot(None));
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
@@ -570,26 +582,12 @@ impl PccApp {
         true
     }
 
-    fn capture_undo_snapshot(&self) -> UndoSnapshot {
-        let ov = self.overlay_dxf.as_ref();
-        UndoSnapshot {
-            overlay_polylines: ov.map(|d| d.polylines.clone()),
-            overlay_points: ov.map(|d| d.points.clone()),
-            overlay_header_comment: ov.and_then(|d| d.header_comment.clone()),
-            drafted_polylines: self.drafted_polylines.clone(),
-            added_points: self.added_points.clone(),
-            qa_flags: self.qa_queue.flags.clone(),
-            feature_reviews: self.feature_reviews.clone(),
-            active_feature_id: self.active_feature_id.clone(),
-        }
-    }
-
     pub(crate) fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        let cur = self.capture_undo_snapshot();
-        self.redo_stack.push(cur);
+        let redo_fence = prev.fence_undo.map(|entry| self.swap_fence_undo(entry));
+        self.redo_stack.push(self.capture_undo_snapshot(redo_fence));
         self.restore_overlay(
             prev.overlay_polylines,
             prev.overlay_points,
@@ -611,8 +609,8 @@ impl PccApp {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        let cur = self.capture_undo_snapshot();
-        self.undo_stack.push(cur);
+        let undo_fence = next.fence_undo.map(|entry| self.swap_fence_undo(entry));
+        self.undo_stack.push(self.capture_undo_snapshot(undo_fence));
         self.restore_overlay(
             next.overlay_polylines,
             next.overlay_points,
@@ -736,6 +734,7 @@ impl PccApp {
         self.draft_active.clear();
         self.inline_edit.clear_active_tools();
         self.draft_closed = false;
+        self.fence.reset();
         self.apply_unit_settings(ws.unit_override, ws.export_unit, validated_crs_label);
         self.refresh_lines();
         Ok(ws)

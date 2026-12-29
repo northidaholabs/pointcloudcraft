@@ -654,6 +654,7 @@ impl PccApp {
                                 self.draft_mode = false;
                                 self.drop_point_mode = false;
                                 self.inline_edit.clear_active_tools();
+                                self.fence.active = false;
                             }
                         }
                         if ui
@@ -666,9 +667,19 @@ impl PccApp {
                                 self.measure_mode = false;
                                 self.drop_point_mode = false;
                                 self.inline_edit.clear_active_tools();
+                                self.fence.active = false;
                             } else {
                                 self.draft_closed = false;
                             }
+                        }
+                        if ui
+                            .add(theme::pill_button("Fence", self.fence.active))
+                            .on_hover_text(
+                                "2D polygon fence to reclassify or hide inside/outside points as Class 7 Noise (X)",
+                            )
+                            .clicked()
+                        {
+                            self.toggle_fence_mode();
                         }
                         let slice_active = self.show_slicer || self.slice.enabled;
                         if ui

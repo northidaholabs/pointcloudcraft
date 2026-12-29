@@ -272,6 +272,7 @@ impl PccApp {
             if m_mode {
                 self.draft_mode = false;
                 self.drop_point_mode = false;
+                self.fence.active = false;
             }
         }
         if let Some(snap) = req_dxf_snap {
@@ -318,6 +319,7 @@ impl PccApp {
             self.measure_mode = true;
             self.draft_mode = false;
             self.drop_point_mode = false;
+            self.fence.active = false;
             self.refresh_lines();
             return ok(json!({
                 "points": self.measure_points,
@@ -529,6 +531,7 @@ impl PccApp {
             self.measure_mode = true;
             self.draft_mode = false;
             self.drop_point_mode = false;
+            self.fence.active = false;
             self.refresh_lines();
         }
         if focus {

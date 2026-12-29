@@ -139,6 +139,7 @@ impl PccApp {
                 self.draft_active.clear();
                 self.drafted_polylines.clear();
                 self.added_points.clear();
+                self.fence.reset();
                 self.feature_reviews.clear();
                 self.active_feature_id = None;
                 self.inline_edit.clear_active_tools();
@@ -232,6 +233,7 @@ impl PccApp {
                     self.draft_active.clear();
                     self.drafted_polylines.clear();
                     self.added_points.clear();
+                    self.fence.reset();
                     self.feature_reviews.clear();
                     self.active_feature_id = None;
                     self.inline_edit.clear_active_tools();

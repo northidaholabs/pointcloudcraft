@@ -26,6 +26,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "measure",
     "draft",
     "draft:close",
+    "fence",
     "undo",
     "redo",
     "grid",
@@ -156,6 +157,7 @@ impl PccApp {
                     self.inline_edit.clear_active_tools();
                     self.section.pick_active = false;
                     self.section.pick_first_xyz = None;
+                    self.fence.active = false;
                     self.status_msg =
                         "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
                             .into();
@@ -171,6 +173,7 @@ impl PccApp {
                     self.inline_edit.clear_active_tools();
                     self.section.pick_active = false;
                     self.section.pick_first_xyz = None;
+                    self.fence.active = false;
                     self.status_msg = format!(
                         "Draft mode ON ({}) · Left-click points, C Close Polygon, Enter to finish",
                         self.draft_layer
@@ -197,6 +200,7 @@ impl PccApp {
                     self.inline_edit.clear_active_tools();
                     self.section.pick_active = false;
                     self.section.pick_first_xyz = None;
+                    self.fence.active = false;
                     self.status_msg = format!(
                         "Drop Point mode ON ({}) · Left-click cloud to add human-verified point",
                         self.drop_point_layer
@@ -205,8 +209,20 @@ impl PccApp {
                     self.status_msg = "Drop Point mode OFF".into();
                 }
             }
+            egui::Key::X => self.toggle_fence_mode(),
             egui::Key::Enter if self.draft_mode => {
                 self.finish_active_draft();
+            }
+            egui::Key::Enter if self.fence.active && self.fence.polygon_xy.len() >= 3 => {
+                let poly = self.fence.polygon_xy.clone();
+                let action = pcc_core::FenceAction::Reclassify(self.fence.target_class);
+                match self.execute_fence_action(&poly, action) {
+                    Ok(_) => {
+                        self.fence.clear_polygon();
+                        self.refresh_lines();
+                    }
+                    Err(msg) => self.status_msg = format!("Fence error: {}", msg),
+                }
             }
             egui::Key::Escape => {
                 if self.section.pick_active {
@@ -215,6 +231,14 @@ impl PccApp {
                     self.status_msg = "Cancelled 2-Pt baseline pick".into();
                 } else if self.inline_edit.clear_active_tools() {
                     self.status_msg = "Cancelled inline edit tool".into();
+                } else if self.fence.active && !self.fence.polygon_xy.is_empty() {
+                    self.fence.clear_polygon();
+                    self.refresh_lines();
+                    self.status_msg = "Cleared fence polygon".into();
+                } else if self.fence.active {
+                    self.fence.active = false;
+                    self.refresh_lines();
+                    self.status_msg = "Fence mode OFF".into();
                 } else if self.draft_mode && !self.draft_active.is_empty() {
                     self.draft_active.clear();
                     self.refresh_lines();
@@ -310,6 +334,7 @@ impl PccApp {
             self.edl_enabled = true;
             self.practitioner_fx = Default::default();
             self.class_counts = compute_class_counts(&demo.points);
+            self.fence.reset();
             self.cloud = demo;
             self.refresh_lines();
             self.status_msg = "Loaded built-in demo road corridor".into();
@@ -336,6 +361,7 @@ impl PccApp {
                 self.draft_mode = false;
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
+                self.fence.active = false;
             }
         } else if c == "draft" {
             self.draft_mode = !self.draft_mode;
@@ -343,6 +369,7 @@ impl PccApp {
                 self.measure_mode = false;
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
+                self.fence.active = false;
             } else {
                 self.draft_closed = false;
             }
@@ -351,9 +378,12 @@ impl PccApp {
             self.measure_mode = false;
             self.drop_point_mode = false;
             self.inline_edit.clear_active_tools();
+            self.fence.active = false;
             self.draft_closed = true;
             self.refresh_lines();
             self.status_msg = "Closed polygon mode ON (requires >= 3 vertices)".into();
+        } else if c == "fence" {
+            self.toggle_fence_mode();
         } else if c == "undo" {
             self.undo();
         } else if c == "redo" {

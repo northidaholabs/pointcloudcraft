@@ -132,7 +132,8 @@ impl PccApp {
                         || self.draft_mode
                         || self.drop_point_mode
                         || self.inline_edit.pick_move_target.is_some()
-                        || self.section.pick_active)
+                        || self.section.pick_active
+                        || self.fence.active)
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
@@ -283,6 +284,13 @@ impl PccApp {
                                         layer, m.world_xyz[0], m.world_xyz[1], m.world_xyz[2]
                                     );
                                     self.refresh_lines();
+                                } else if self.fence.active {
+                                    self.fence.push_vertex(m.world_xyz);
+                                    self.status_msg = format!(
+                                        "Fence: {} vertices (Enter to reclassify, Esc to clear)",
+                                        self.fence.polygon_xy.len()
+                                    );
+                                    self.refresh_lines();
                                 }
                             }
                         } else {
@@ -369,6 +377,7 @@ impl PccApp {
                 self.draw_prior_results_banner(ctx, rect);
                 self.draw_measure_hud(ctx, rect);
                 self.draw_draft_hud(ctx, rect);
+                self.draw_fence_hud(ctx, rect);
                 if self.loading.is_none()
                     && !self.cloud.points.is_empty()
                     && visible_points_for_mask(&self.class_counts, self.class_mask) == 0
