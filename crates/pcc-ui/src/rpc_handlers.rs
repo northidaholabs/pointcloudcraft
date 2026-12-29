@@ -998,6 +998,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         let mut hidden = BTreeSet::new();
         hidden.insert("CURB".to_string());
@@ -1014,6 +1015,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         assert!(filtered_lines.len() < all_lines.len());
     }
