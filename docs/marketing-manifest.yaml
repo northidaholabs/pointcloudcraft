@@ -141,3 +141,12 @@ features:
     required_terms:
       - "PNEZD|PENZD"
       - "GeoJSON"
+
+  - id: "arbitrary_bearing_profile"
+    pr: "#66"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "arbitrary.bearing|baseline"
+      - "cross-section|profile"
