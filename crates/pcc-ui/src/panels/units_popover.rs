@@ -89,6 +89,37 @@ impl UnitsState {
     }
 }
 
+/// Compact, non-redundant top-bar CRS/units badge string.
+///
+/// Keeps `UnitsState::effective_crs()` unchanged for receipts, popover, and RPC while preventing
+/// the verbose `(units overridden: ...)` suffix from widening the top-bar chip at 1280×720.
+pub(crate) fn format_units_chip_badge(
+    point_count: usize,
+    base_crs: &CrsInfo,
+    effective_crs: &CrsInfo,
+    unit_override: Option<LinearUnit>,
+    export_unit: Option<LinearUnit>,
+    crs_label_override: Option<&str>,
+) -> String {
+    let raw_label = crs_label_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| base_crs.label.trim());
+    let has_override = unit_override.is_some()
+        || export_unit.is_some()
+        || crs_label_override.is_some_and(|s| !s.trim().is_empty());
+    let compact_label = if has_override && raw_label.eq_ignore_ascii_case("Local / Unknown CRS") {
+        "Local CRS"
+    } else {
+        raw_label
+    };
+    let mut badge = format_top_bar_cloud_badge(point_count, compact_label, &effective_crs.units);
+    if let Some(exp) = export_unit {
+        badge.push_str(&format!(" → {}", exp.short_unit()));
+    }
+    badge
+}
+
 impl PccApp {
     pub(crate) fn reset_units_for_new_cloud(&mut self, base_crs: CrsInfo) {
         self.units.reset_for_cloud(base_crs);
@@ -176,14 +207,26 @@ impl PccApp {
         } else {
             theme::TEXT_SECONDARY
         };
-        let mut badge_text = format_top_bar_cloud_badge(
+        let badge_text = format_units_chip_badge(
             self.cloud.points.len(),
-            &self.cloud.crs.label,
-            &self.cloud.crs.units,
+            &self.units.base_crs,
+            &self.cloud.crs,
+            self.units.unit_override,
+            self.units.export_unit,
+            self.units.crs_label_override.as_deref(),
         );
-        if let Some(exp) = self.units.export_unit {
-            badge_text.push_str(&format!(" → {}", exp.short_unit()));
-        }
+        let override_text = match self.units.unit_override {
+            Some(u) => u.label(),
+            None => "None (auto)",
+        };
+        let export_text = match self.units.export_unit {
+            Some(u) => u.label(),
+            None => "Same as source",
+        };
+        let hover_text = format!(
+            "{}\nHeader units: {}\nOverride units: {}\nExport units: {}\n\nClick to override CRS label / source linear units or choose DXF export units (raw files are never modified)",
+            self.cloud.crs.label, self.units.base_crs.units, override_text, export_text
+        );
         let resp = egui::Frame::NONE
             .fill(if self.units.show_popover {
                 theme::INTERACTIVE_ACTIVE
@@ -210,17 +253,17 @@ impl PccApp {
                         .truncate(),
                     )
                     .on_hover_text(&self.cloud.name);
-                    ui.label(egui::RichText::new(badge_text).small().color(badge_col));
+                    ui.add_sized(
+                        [220.0_f32.min(badge_text.len() as f32 * 6.5 + 8.0), 16.0],
+                        egui::Label::new(egui::RichText::new(&badge_text).small().color(badge_col))
+                            .truncate(),
+                    )
+                    .on_hover_text(&hover_text);
                 });
             })
             .response
             .interact(egui::Sense::click());
-        if resp
-            .on_hover_text(
-                "Click to override CRS label / source linear units or choose DXF export units (raw files are never modified)",
-            )
-            .clicked()
-        {
+        if resp.on_hover_text(hover_text).clicked() {
             self.units.show_popover = !self.units.show_popover;
             if self.units.show_popover {
                 self.units.crs_label_draft =
@@ -1035,5 +1078,103 @@ mod tests {
                 "handler must validate shared param key '{key}'"
             );
         }
+    }
+
+    #[test]
+    fn format_units_chip_badge_is_compact_and_non_redundant() {
+        // Regression for 18_v1_tier2_surface_gcp.png overlap:
+        // Previously rendered "Local / Unknown CRS (units overridden: unknown → m) m → us-ft".
+        let unknown_base = CrsInfo {
+            label: "Local / Unknown CRS".into(),
+            units: "unknown".into(),
+            wkt: None,
+        };
+        let mut st = UnitsState::new(&unknown_base);
+        st.unit_override = Some(LinearUnit::Meters);
+        st.export_unit = Some(LinearUnit::UsSurveyFeet);
+        let eff = st.effective_crs();
+        assert!(
+            eff.label.contains("(units overridden:"),
+            "effective_crs() must remain unchanged for receipts/popover/RPC"
+        );
+
+        let badge = format_units_chip_badge(
+            120_000,
+            &unknown_base,
+            &eff,
+            st.unit_override,
+            st.export_unit,
+            st.crs_label_override.as_deref(),
+        );
+        assert!(
+            !badge.contains("(units overridden:"),
+            "badge must not include verbose override suffix: {badge}"
+        );
+        assert!(
+            !badge.contains("m m"),
+            "badge must not duplicate unit token: {badge}"
+        );
+        assert!(
+            badge.contains("m → us-ft"),
+            "badge should show effective source → export units once: {badge}"
+        );
+        assert_eq!(badge, "120.0k pts · Local CRS m → us-ft");
+        assert!(
+            badge.chars().count() <= 48,
+            "badge too wide ({} chars): {badge}",
+            badge.chars().count()
+        );
+
+        // Label override takes precedence and deduplicates matching trailing unit suffix.
+        let custom_badge = format_units_chip_badge(
+            120_000,
+            &unknown_base,
+            &eff,
+            st.unit_override,
+            None,
+            Some("Site Grid (m)"),
+        );
+        assert_eq!(custom_badge, "120.0k pts · Site Grid (m)");
+        assert!(!custom_badge.contains("(units overridden:"));
+
+        // Label override with export unit shows export arrow without duplicating source unit.
+        let custom_export = format_units_chip_badge(
+            120_000,
+            &unknown_base,
+            &eff,
+            st.unit_override,
+            Some(LinearUnit::UsSurveyFeet),
+            Some("Site Grid (m)"),
+        );
+        assert_eq!(custom_export, "120.0k pts · Site Grid (m) → us-ft");
+
+        // Non-overridden baseline preserves original label and units.
+        let baseline_unknown =
+            format_units_chip_badge(50_000, &unknown_base, &unknown_base, None, None, None);
+        assert_eq!(baseline_unknown, "50.0k pts · Local / Unknown CRS");
+
+        let metric_base = CrsInfo {
+            label: "EPSG:32611".into(),
+            units: "m".into(),
+            wkt: None,
+        };
+        let baseline_metric =
+            format_units_chip_badge(50_000, &metric_base, &metric_base, None, None, None);
+        assert_eq!(baseline_metric, "50.0k pts · EPSG:32611 m");
+
+        let metric_suffix_base = CrsInfo {
+            label: "EPSG:32611 (m)".into(),
+            units: "m".into(),
+            wkt: None,
+        };
+        let baseline_metric_suffix = format_units_chip_badge(
+            50_000,
+            &metric_suffix_base,
+            &metric_suffix_base,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(baseline_metric_suffix, "50.0k pts · EPSG:32611 (m)");
     }
 }
