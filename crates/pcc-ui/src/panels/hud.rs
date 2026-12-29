@@ -245,7 +245,7 @@ impl PccApp {
         if step_pill(
             ui,
             "4",
-            "Export 3D DXF",
+            "Export",
             qa_done && !self.exported_once,
             self.exported_once,
         )
