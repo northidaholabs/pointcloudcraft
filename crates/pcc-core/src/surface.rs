@@ -678,6 +678,7 @@ mod tests {
         }
         let ov = DVec3::from_array(origin);
         PointCloud {
+            id: crate::next_cloud_id(),
             source_path: None,
             input_sha256: None,
             name: "test_plane".into(),
