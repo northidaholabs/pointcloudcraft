@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 impl PccApp {
     /// Returns `Some(response)` immediately for synchronous commands, or `None` when
-    /// an async screenshot capture will reply on the next frame.
+    /// an async command (`pcc.screenshot`, `pcc.export_survey`) replies later via `reply_tx`.
     pub(crate) fn handle_control_rpc(
         &mut self,
         id: Value,
@@ -722,6 +722,10 @@ impl PccApp {
                         }));
                     }
                 }
+                continue;
+            }
+            if env.method == "pcc.export_survey" {
+                self.handle_rpc_export_survey_async(env.id, &env.params, env.reply_tx, ctx);
                 continue;
             }
             if env.method == "pcc.ui" {

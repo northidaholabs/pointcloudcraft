@@ -927,12 +927,9 @@ fn cli_export_laz_csv_geojson_and_mcp_export_survey_e2e() {
     assert_eq!(summary["exported"], true);
     assert_eq!(summary["format"], "laz");
     assert_eq!(summary["count"].as_u64(), Some(expected_pts as u64));
-    assert!(laz_out.with_extension("receipt.json").is_file());
-    assert!(pcc_core::Receipt::verify_file_for_dxf(
-        &laz_out.with_extension("receipt.json"),
-        &laz_out
-    )
-    .is_ok());
+    let laz_receipt = pcc_core::receipt_path_for_export(&laz_out);
+    assert!(laz_receipt.is_file());
+    assert!(pcc_core::Receipt::verify_file_for_dxf(&laz_receipt, &laz_out).is_ok());
 
     // 2. CLI `pcc export` -> PNEZD CSV with polyline vertices
     let csv_out = dir.join("out_pnezd.csv");

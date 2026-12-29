@@ -1,9 +1,8 @@
-use crate::dxf::validate_layer_name;
 use crate::{CrsInfo, DxfDocument, PccError, PointCloud, QaQueue, Receipt, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Coordinate column order for survey point CSV exports.
@@ -102,11 +101,79 @@ impl SurveyExportFormat {
             Self::GeoJson => "GeoJSON FeatureCollection",
         }
     }
+
+    /// Return whether `path` has a file extension compatible with this export format
+    /// (case-insensitive). GeoJSON accepts both `.geojson` and `.json`.
+    pub fn matches_extension(self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        match self {
+            Self::Dxf => ext.eq_ignore_ascii_case("dxf"),
+            Self::Laz => ext.eq_ignore_ascii_case("laz"),
+            Self::Las => ext.eq_ignore_ascii_case("las"),
+            Self::CsvPnezd | Self::CsvPenzd => ext.eq_ignore_ascii_case("csv"),
+            Self::GeoJson => {
+                ext.eq_ignore_ascii_case("geojson") || ext.eq_ignore_ascii_case("json")
+            }
+        }
+    }
+
+    /// Human-readable expected extension(s) for error messages.
+    pub fn expected_extensions(self) -> &'static str {
+        match self {
+            Self::Dxf => ".dxf",
+            Self::Laz => ".laz",
+            Self::Las => ".las",
+            Self::CsvPnezd | Self::CsvPenzd => ".csv",
+            Self::GeoJson => ".geojson or .json",
+        }
+    }
 }
 
 /// Companion `receipt.json` provenance path for an exported deliverable.
+///
+/// Appends `.receipt.json` to the full filename (e.g. `survey.laz.receipt.json`,
+/// `survey.csv.receipt.json`) so multiple formats sharing a stem never collide.
 pub fn receipt_path_for_export(out_path: &Path) -> PathBuf {
-    out_path.with_extension("receipt.json")
+    let mut name = out_path.as_os_str().to_os_string();
+    name.push(".receipt.json");
+    PathBuf::from(name)
+}
+
+fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), nanos));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        if std::fs::remove_file(&tmp_path).is_err() {
+            // Best-effort cleanup of incomplete temp file.
+        }
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
+        if std::fs::remove_file(&tmp_path).is_err() {
+            // Best-effort cleanup of temp file after failed rename.
+        }
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// Write a SHA-256 `receipt.json` provenance record alongside an exported deliverable.
@@ -353,45 +420,49 @@ fn write_csv_row<W: Write>(
 
 /// Export survey points (and optionally 3D polyline vertices) to a `PNEZD` or `PENZD` CSV
 /// in full `f64` world coordinates (`Northing = Y`, `Easting = X`).
+///
+/// Builds and validates the full CSV payload in memory and writes via temp file + rename
+/// so errors never leave a truncated header-only file behind. Third-party DXF layer names
+/// with spaces or special characters are preserved via RFC-4180 CSV escaping.
 pub fn export_survey_csv(
     doc: &DxfDocument,
     out_path: &Path,
     order: CsvCoordOrder,
     include_polyline_vertices: bool,
 ) -> Result<usize> {
-    let file = File::create(out_path)?;
-    let mut w = BufWriter::new(file);
-    writeln!(w, "{}", order.header())?;
+    let mut buf = Vec::new();
+    writeln!(buf, "{}", order.header())?;
 
     let mut count = 0usize;
     for pt in &doc.points {
-        validate_layer_name(&pt.layer)?;
         count += 1;
-        write_csv_row(&mut w, count, pt.pos, &pt.layer, order)?;
+        write_csv_row(&mut buf, count, pt.pos, &pt.layer, order)?;
     }
 
     if include_polyline_vertices {
         for (pl_idx, pl) in doc.polylines.iter().enumerate() {
-            validate_layer_name(&pl.layer)?;
             for (v_idx, &v) in pl.vertices.iter().enumerate() {
                 count += 1;
                 let desc = format!("{}_P{}_V{}", pl.layer, pl_idx + 1, v_idx + 1);
-                write_csv_row(&mut w, count, v, &desc, order)?;
+                write_csv_row(&mut buf, count, v, &desc, order)?;
             }
         }
     }
 
-    w.flush()?;
+    write_bytes_atomic(out_path, &buf)?;
     Ok(count)
 }
 
-/// Export a `DxfDocument` as an RFC-7946 GeoJSON `FeatureCollection` with 3D `Point`,
-/// `LineString`, and closed `Polygon` geometries plus `layer` and `crs_label` properties.
+/// Export a `DxfDocument` as a 3D GeoJSON `FeatureCollection` in source/projected survey
+/// coordinates (not reprojected to WGS84 lon/lat) with `Point`, `LineString`, and closed
+/// `Polygon` geometries plus `layer` and `crs_label` properties.
+///
+/// Third-party DXF layer names (including spaces) are serialized directly as JSON strings.
+/// Writes atomically via a sibling temp file + rename.
 pub fn export_geojson(doc: &DxfDocument, crs: &CrsInfo, out_path: &Path) -> Result<usize> {
     let mut features = Vec::with_capacity(doc.points.len() + doc.polylines.len());
 
     for pt in &doc.points {
-        validate_layer_name(&pt.layer)?;
         validate_finite_xyz(pt.pos, "GeoJSON point")?;
         features.push(json!({
             "type": "Feature",
@@ -408,7 +479,6 @@ pub fn export_geojson(doc: &DxfDocument, crs: &CrsInfo, out_path: &Path) -> Resu
     }
 
     for pl in &doc.polylines {
-        validate_layer_name(&pl.layer)?;
         if pl.vertices.len() < 2 {
             continue;
         }
@@ -477,7 +547,7 @@ pub fn export_geojson(doc: &DxfDocument, crs: &CrsInfo, out_path: &Path) -> Resu
         "features": features,
     });
     let encoded = serde_json::to_string_pretty(&collection)?;
-    std::fs::write(out_path, encoded)?;
+    write_bytes_atomic(out_path, encoded.as_bytes())?;
     Ok(count)
 }
 
@@ -760,5 +830,79 @@ mod tests {
         assert_eq!(reloaded.points.len(), 4);
         assert!(!reloaded.has_rgb);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn csv_export_with_spaced_overlay_layer_succeeds() {
+        let mut doc = DxfDocument::default();
+        // Simulate third-party DXF layers containing spaces (not valid R12 layer names).
+        doc.points.push(crate::DxfPoint3d {
+            layer: "V-ROAD CURB".into(),
+            pos: [100.0, 200.0, 10.5],
+        });
+        doc.polylines.push(crate::DxfPolyline3d {
+            layer: "V-ROAD CURB".into(),
+            vertices: vec![[100.0, 200.0, 10.5], [105.0, 202.0, 10.7]],
+            closed: false,
+        });
+
+        let csv_out = unique_tmp("spaced_layer.csv");
+        let n_csv = export_survey_csv(&doc, &csv_out, CsvCoordOrder::Pnezd, true).unwrap();
+        assert_eq!(n_csv, 3);
+        let csv_text = std::fs::read_to_string(&csv_out).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines[1], "1,200.000000,100.000000,10.500000,V-ROAD CURB");
+        assert_eq!(
+            lines[2],
+            "2,200.000000,100.000000,10.500000,V-ROAD CURB_P1_V1"
+        );
+        let _ = std::fs::remove_file(&csv_out);
+
+        // GeoJSON must also accept spaced third-party layer names.
+        let gj_out = unique_tmp("spaced_layer.geojson");
+        let crs = CrsInfo {
+            label: "EPSG:2243".into(),
+            units: "us-ft".into(),
+            wkt: None,
+        };
+        let n_gj = export_geojson(&doc, &crs, &gj_out).unwrap();
+        assert_eq!(n_gj, 2);
+        let val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&gj_out).unwrap()).unwrap();
+        assert_eq!(val["features"][0]["properties"]["layer"], "V-ROAD CURB");
+        assert_eq!(val["features"][1]["properties"]["layer"], "V-ROAD CURB");
+        let _ = std::fs::remove_file(&gj_out);
+
+        // Non-finite coordinate error must NOT leave a truncated header-only CSV file behind.
+        let mut bad_doc = DxfDocument::default();
+        bad_doc.points.push(crate::DxfPoint3d {
+            layer: "BAD".into(),
+            pos: [f64::NAN, 1.0, 2.0],
+        });
+        let bad_csv = unique_tmp("atomic_fail.csv");
+        assert!(export_survey_csv(&bad_doc, &bad_csv, CsvCoordOrder::Pnezd, false).is_err());
+        assert!(!bad_csv.exists());
+    }
+
+    #[test]
+    fn receipts_for_same_stem_different_formats_do_not_collide() {
+        let dir = Path::new("/tmp/deliverables");
+        let laz = receipt_path_for_export(&dir.join("survey.laz"));
+        let las = receipt_path_for_export(&dir.join("survey.las"));
+        let csv = receipt_path_for_export(&dir.join("survey.csv"));
+        let gj = receipt_path_for_export(&dir.join("survey.geojson"));
+        let dxf = receipt_path_for_export(&dir.join("survey.dxf"));
+        let bare = receipt_path_for_export(&dir.join("survey"));
+
+        assert_eq!(laz, dir.join("survey.laz.receipt.json"));
+        assert_eq!(las, dir.join("survey.las.receipt.json"));
+        assert_eq!(csv, dir.join("survey.csv.receipt.json"));
+        assert_eq!(gj, dir.join("survey.geojson.receipt.json"));
+        assert_eq!(dxf, dir.join("survey.dxf.receipt.json"));
+        assert_eq!(bare, dir.join("survey.receipt.json"));
+
+        let distinct: std::collections::BTreeSet<_> =
+            [laz, las, csv, gj, dxf, bare].into_iter().collect();
+        assert_eq!(distinct.len(), 6);
     }
 }

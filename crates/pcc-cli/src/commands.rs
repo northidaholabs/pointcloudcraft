@@ -423,7 +423,7 @@ pub(crate) fn export_survey_mcp_schema() -> Value {
             "path": { "type": "string", "description": "Destination output file path" },
             "apply_slice": { "type": "boolean", "description": "Apply active 3D slice box filter to LAS/LAZ export" },
             "apply_class_mask": { "type": "boolean", "description": "Apply active ASPRS class visibility mask to LAS/LAZ export" },
-            "include_polyline_vertices": { "type": "boolean", "description": "Include 3D polyline vertices as rows in CSV exports" }
+            "include_polyline_vertices": { "type": "boolean", "description": "Include 3D polyline vertices as rows in CSV exports (default: true)" }
         }
     })
 }
