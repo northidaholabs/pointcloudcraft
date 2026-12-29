@@ -840,6 +840,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let closed_active = build_scene_lines(
             &cloud,
@@ -855,6 +856,7 @@ mod tests {
             &tri,
             true,
             &[],
+            None,
             None,
         );
         assert!(closed_active.len() > open_active.len());
@@ -884,6 +886,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let lines_closed_d = build_scene_lines(
             &cloud,
@@ -899,6 +902,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(lines_closed_d.len() > lines_open_d.len());
@@ -926,6 +930,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let lines_ov_closed = build_scene_lines(
             &cloud,
@@ -941,6 +946,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(lines_ov_closed.len() > lines_ov_open.len());
