@@ -7,22 +7,6 @@ use pcc_core::{
 use serde_json::{json, Value};
 
 impl PccApp {
-    pub(crate) fn handle_rpc_surface_or_unknown(
-        &mut self,
-        id: Value,
-        method: &str,
-        params: &Value,
-    ) -> Option<Value> {
-        match method {
-            "pcc.build_surface" => self.handle_rpc_build_surface(id, params),
-            _ => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": "Method not found" }
-            })),
-        }
-    }
-
     pub(crate) fn handle_rpc_build_surface(&mut self, id: Value, params: &Value) -> Option<Value> {
         let ok = |result: Value| {
             Some(json!({
@@ -109,11 +93,18 @@ impl PccApp {
             major_every,
         };
 
-        let surface = match self.build_surface_with_params(&surface_params, use_slice, show_overlay)
-        {
+        let surface = match self.compute_surface(&surface_params, use_slice) {
             Ok(s) => s,
             Err(e) => return err(-32602, &e.to_string()),
         };
+
+        // Pre-validate contours deliverable before writing LandXML so we never emit a
+        // partial LandXML when DXF export is guaranteed to fail due to empty contours.
+        if out_dxf.is_some() {
+            if let Err(e) = surface.to_contours_dxf() {
+                return err(-32000, &e.to_string());
+            }
+        }
 
         let mut written_xml = None;
         if let Some(path) = out_landxml {
@@ -125,7 +116,19 @@ impl PccApp {
         let mut written_dxf = None;
         if let Some(path) = out_dxf {
             if let Err(e) = write_contours_dxf(&surface, &path) {
-                return err(-32000, &e.to_string());
+                let mut err_obj = json!({
+                    "code": -32000,
+                    "message": e.to_string(),
+                });
+                if let Some(xml_path) = written_xml {
+                    err_obj["message"] = json!(format!("{} (landxml_written: {})", e, xml_path));
+                    err_obj["data"] = json!({ "landxml_written": xml_path });
+                }
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": err_obj,
+                }));
             }
             written_dxf = Some(path.display().to_string());
         }
@@ -135,6 +138,7 @@ impl PccApp {
         self.surface.contour_interval = contour_interval;
         self.surface.major_every = major_every;
         self.surface.ground_only = ground_only;
+        self.commit_built_surface(surface, show_overlay);
 
         ok(json!({
             "origin_world": summary.origin_world,
@@ -285,5 +289,82 @@ mod tests {
             z_min_masked,
             z_min_all
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_build_surface_unwritable_dxf_leaves_surface_state_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut app = test_app(false);
+        assert!(app.surface.surface.is_none());
+        let orig_cell_size = app.surface.cell_size;
+        let orig_overlay = app.surface.show_overlay;
+
+        let dir = std::env::temp_dir().join(format!("pcc_rpc_atomic_{}", std::process::id()));
+        let ro_dir = dir.join("readonly");
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let xml_path = dir.join("dtm.xml");
+        let dxf_path = ro_dir.join("contours.dxf");
+
+        let mut perms = std::fs::metadata(&ro_dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&ro_dir, perms).unwrap();
+
+        let resp = app
+            .handle_control_rpc(
+                json!(20),
+                "pcc.build_surface",
+                &json!({
+                    "cell_size": 2.5,
+                    "contour_interval": 0.5,
+                    "ground_only": false,
+                    "out_landxml": xml_path.display().to_string(),
+                    "out_dxf": dxf_path.display().to_string(),
+                }),
+            )
+            .unwrap();
+
+        // Restore write permission so cleanup succeeds regardless of assertion outcomes.
+        let mut restore = std::fs::metadata(&ro_dir).unwrap().permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&ro_dir, restore).unwrap();
+        let xml_exists = xml_path.is_file();
+        drop(std::fs::remove_dir_all(&dir));
+
+        assert!(
+            resp.get("error").is_some(),
+            "expected DXF write error: {}",
+            resp
+        );
+        assert!(
+            app.surface.surface.is_none(),
+            "self.surface must remain unchanged on export failure"
+        );
+        assert_eq!(app.surface.show_overlay, orig_overlay);
+        assert!((app.surface.cell_size - orig_cell_size).abs() < 1e-12);
+        if xml_exists {
+            let err_msg = resp["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                err_msg.contains("landxml_written"),
+                "expected landxml_written in error message: {}",
+                err_msg
+            );
+            assert_eq!(
+                resp["error"]["data"]["landxml_written"],
+                xml_path.display().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_unknown_method_returns_method_not_found() {
+        let mut app = test_app(false);
+        let resp = app
+            .handle_control_rpc(json!(99), "pcc.does_not_exist", &json!({}))
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32601);
+        assert_eq!(resp["error"]["message"], "Method not found");
     }
 }

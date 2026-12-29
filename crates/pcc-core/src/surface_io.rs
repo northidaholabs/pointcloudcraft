@@ -181,6 +181,40 @@ fn landxml_units_element(units: &str) -> (&'static str, Option<String>) {
     }
 }
 
+/// Convert Unix epoch seconds to UTC `(YYYY-MM-DD, HH:MM:SS)` without external crates.
+/// Uses Howard Hinnant's civil-from-days algorithm for the proleptic Gregorian calendar.
+fn format_utc_datetime(secs: u64) -> (String, String) {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = tod / 3_600;
+    let min = (tod % 3_600) / 60;
+    let sec = tod % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    (
+        format!("{:04}-{:02}-{:02}", year, m, d),
+        format!("{:02}:{:02}:{:02}", hour, min, sec),
+    )
+}
+
+fn utc_timestamp_now() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_datetime(secs)
+}
+
 /// Write a LandXML 1.2 TIN surface file atomically via temp file + rename.
 ///
 /// **Coordinate order:** Per the LandXML 1.2 `<P id>` specification, each vertex is serialized
@@ -207,9 +241,11 @@ pub fn write_landxml_1_2(surface: &BareEarthSurface, crs: &CrsInfo, out_path: &P
 
     let mut xml = String::with_capacity(node_count * 48 + surface.faces.len() * 24 + 512);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str(
-        "<LandXML xmlns=\"http://www.landxml.org/schema/LandXML-1.2\" version=\"1.2\" language=\"English\" readOnly=\"false\">\n",
-    );
+    let (date_str, time_str) = utc_timestamp_now();
+    xml.push_str(&format!(
+        "<LandXML xmlns=\"http://www.landxml.org/schema/LandXML-1.2\" version=\"1.2\" date=\"{}\" time=\"{}\" language=\"English\" readOnly=\"false\">\n",
+        date_str, time_str
+    ));
     let (units_el, units_comment) = landxml_units_element(&crs.units);
     if let Some(comment) = units_comment {
         xml.push_str(&comment);
@@ -285,4 +321,25 @@ pub fn write_contours_dxf(surface: &BareEarthSurface, out_path: &Path) -> Result
         drop(std::fs::remove_file(&tmp_path));
     }
     write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_utc_datetime_handles_epoch_leap_day_and_2026() {
+        assert_eq!(
+            format_utc_datetime(0),
+            ("1970-01-01".into(), "00:00:00".into())
+        );
+        assert_eq!(
+            format_utc_datetime(1_709_251_199),
+            ("2024-02-29".into(), "23:59:59".into())
+        );
+        assert_eq!(
+            format_utc_datetime(1_767_225_600),
+            ("2026-01-01".into(), "00:00:00".into())
+        );
+    }
 }

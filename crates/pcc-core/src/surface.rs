@@ -173,6 +173,10 @@ fn validate_surface_params(params: &SurfaceParams) -> Result<()> {
 
 /// Build a pure-Rust bare-earth `favor-low-points` sparse grid -> unbiased TIN surface ->
 /// triangle-exact stitched contour polylines in full `f64` world coordinates.
+///
+/// **Memory scaling:** Active-cell tracking is sparse (does not allocate `nx * ny` grid storage
+/// across empty bbox area), while filtered input points are buffered in memory during
+/// per-cell quantile selection: peak memory is `O(filtered_points + active_cells)`.
 pub fn build_bare_earth_surface(
     cloud: &PointCloud,
     params: &SurfaceParams,
@@ -264,7 +268,8 @@ pub fn build_bare_earth_surface(
         return Err(PccError::InvalidData(SURFACE_ERR_GRID_TOO_LARGE.into()));
     }
 
-    // Sparse buckets keyed by (ix, iy) so memory scales with populated cells, not bbox area.
+    // Sparse buckets keyed by (ix, iy) avoid allocating empty bbox cells (nx * ny).
+    // Note: all filtered points are held in memory until per-cell quantile selection completes.
     let mut buckets: HashMap<(usize, usize), Vec<[f64; 3]>> = HashMap::new();
     let ox = cloud.origin_world.x;
     let oy = cloud.origin_world.y;
@@ -325,15 +330,17 @@ pub fn build_bare_earth_surface(
     drop(buckets);
 
     let mut faces: Vec<[usize; 3]> = Vec::new();
-    let push_ccw = |a: usize, b: usize, c: usize, faces: &mut Vec<[usize; 3]>| {
+    let tri_cross = |a: usize, b: usize, c: usize| -> f64 {
         let pa = nodes[a];
         let pb = nodes[b];
         let pc = nodes[c];
-        let cross = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
-        if cross > 1e-12 {
+        (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+    };
+    let push_strict_ccw = |a: usize, b: usize, c: usize, faces: &mut Vec<[usize; 3]>| {
+        // Strictly reject degenerate or clockwise/folded triangles instead of flipping winding
+        // onto a neighboring face.
+        if tri_cross(a, b, c) > 1e-12 {
             faces.push([a, b, c]);
-        } else if cross < -1e-12 {
-            faces.push([a, c, b]);
         }
     };
 
@@ -345,13 +352,18 @@ pub fn build_bare_earth_surface(
             let n3 = cell_node.get(&(qx, qy + 1)).copied();
             match (n0, n1, n2, n3) {
                 (Some(a), Some(b), Some(c), Some(d)) => {
-                    push_ccw(a, b, c, faces);
-                    push_ccw(a, c, d, faces);
+                    if tri_cross(a, b, c) > 1e-12 && tri_cross(a, c, d) > 1e-12 {
+                        faces.push([a, b, c]);
+                        faces.push([a, c, d]);
+                    } else if tri_cross(a, b, d) > 1e-12 && tri_cross(b, c, d) > 1e-12 {
+                        faces.push([a, b, d]);
+                        faces.push([b, c, d]);
+                    }
                 }
-                (Some(a), Some(b), Some(c), None) => push_ccw(a, b, c, faces),
-                (Some(a), Some(b), None, Some(d)) => push_ccw(a, b, d, faces),
-                (Some(a), None, Some(c), Some(d)) => push_ccw(a, c, d, faces),
-                (None, Some(b), Some(c), Some(d)) => push_ccw(b, c, d, faces),
+                (Some(a), Some(b), Some(c), None) => push_strict_ccw(a, b, c, faces),
+                (Some(a), Some(b), None, Some(d)) => push_strict_ccw(a, b, d, faces),
+                (Some(a), None, Some(c), Some(d)) => push_strict_ccw(a, c, d, faces),
+                (None, Some(b), Some(c), Some(d)) => push_strict_ccw(b, c, d, faces),
                 _ => {}
             }
         };
@@ -466,28 +478,54 @@ fn extract_contours(
     let start_k = start_f as i64;
     let end_k = end_f as i64;
     let major_mod = major_every as i64;
+    let level_count = (end_k - start_k) as usize + 1;
+
+    // Bucket face crossings per level in a single pass over `faces` (O(faces + segments)
+    // instead of scanning every face for every contour level).
+    let mut level_segs: Vec<Vec<([f64; 2], [f64; 2])>> = vec![Vec::new(); level_count];
+    for &[i0, i1, i2] in faces {
+        let p0 = nodes[i0];
+        let p1 = nodes[i1];
+        let p2 = nodes[i2];
+        let fmin = p0[2].min(p1[2]).min(p2[2]);
+        let fmax = p0[2].max(p1[2]).max(p2[2]);
+        if !fmin.is_finite() || !fmax.is_finite() || (fmax - fmin) <= 1e-12 {
+            continue;
+        }
+        let lo_k = (fmin / interval).floor().clamp(start_f, end_f) as i64;
+        let hi_k = (fmax / interval).ceil().clamp(start_f, end_f) as i64;
+        let lo_idx = (lo_k - start_k) as usize;
+        let hi_idx = (hi_k - start_k) as usize;
+        for (offset, bucket) in level_segs[lo_idx..=hi_idx].iter_mut().enumerate() {
+            let k = start_k + (lo_idx + offset) as i64;
+            let level = k as f64 * interval;
+            if level <= z_min || level >= z_max {
+                continue;
+            }
+            if let Some((q1, q2)) = triangle_segment(p0, p1, p2, level) {
+                if quantize_xy(q1) != quantize_xy(q2) {
+                    bucket.push((q1, q2));
+                }
+            }
+        }
+    }
 
     let mut contours = Vec::new();
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut seen_edges: std::collections::HashSet<((i64, i64), (i64, i64))> =
         std::collections::HashSet::new();
 
-    for k in start_k..=end_k {
-        let level = k as f64 * interval;
-        if level <= z_min || level >= z_max {
+    for (idx, raw_segs) in level_segs.into_iter().enumerate() {
+        if raw_segs.is_empty() {
             continue;
         }
+        let k = start_k + idx as i64;
+        let level = k as f64 * interval;
         segs.clear();
         seen_edges.clear();
-        for &[i0, i1, i2] in faces {
-            let Some((q1, q2)) = triangle_segment(nodes[i0], nodes[i1], nodes[i2], level) else {
-                continue;
-            };
+        for (q1, q2) in raw_segs {
             let ka = quantize_xy(q1);
             let kb = quantize_xy(q2);
-            if ka == kb {
-                continue;
-            }
             let edge_key = if ka <= kb { (ka, kb) } else { (kb, ka) };
             if seen_edges.insert(edge_key) {
                 segs.push((q1, q2));
@@ -799,6 +837,37 @@ mod tests {
 
         assert!(xml.contains("<LandXML"));
         assert!(xml.contains("version=\"1.2\""));
+        let header_end = xml.find('>').unwrap();
+        let landxml_start = xml.find("<LandXML").unwrap();
+        let landxml_end = xml[landxml_start..].find('>').unwrap() + landxml_start;
+        let header_tag = &xml[landxml_start..=landxml_end];
+        assert!(header_end < landxml_start);
+
+        let attr_value = |tag: &str, name: &str| -> String {
+            let key = format!("{}=\"", name);
+            let start = tag
+                .find(&key)
+                .unwrap_or_else(|| panic!("missing {} in {}", name, tag))
+                + key.len();
+            let end = tag[start..].find('"').unwrap() + start;
+            tag[start..end].to_string()
+        };
+        let date_val = attr_value(header_tag, "date");
+        let time_val = attr_value(header_tag, "time");
+        assert_eq!(date_val.len(), 10, "invalid date: {}", date_val);
+        assert_eq!(&date_val[4..5], "-");
+        assert_eq!(&date_val[7..8], "-");
+        assert!(date_val
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit()));
+        assert_eq!(time_val.len(), 8, "invalid time: {}", time_val);
+        assert_eq!(&time_val[2..3], ":");
+        assert_eq!(&time_val[5..6], ":");
+        assert!(time_val
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 2 || i == 5 || b.is_ascii_digit()));
         assert!(xml.contains("<Surface name=\"PCC_DTM\">"));
         assert!(xml.contains("<Definition surfType=\"TIN\">"));
         assert!(xml.contains("EPSG:2243 &amp; &lt;Test&gt;"));
@@ -1228,5 +1297,128 @@ mod tests {
             }
         }
         drop(std::fs::remove_file(&out_xml));
+    }
+
+    #[test]
+    fn large_grid_fine_contour_extraction_is_fast() {
+        // 101 x 101 nodes => 20,000 faces across 1,000 contour levels.
+        let mut pts = Vec::with_capacity(101 * 101);
+        for iy in 0..101 {
+            for ix in 0..101 {
+                let x = ix as f32;
+                let y = iy as f32;
+                let z = (x * 0.05) + (y * 0.05);
+                pts.push(CloudPointGpu::new([x, y, z], 0.5, [120, 120, 120, 255], 2));
+            }
+        }
+        let cloud = make_cloud([0.0, 0.0, 0.0], pts);
+        let params = SurfaceParams {
+            cell_size: 1.0,
+            low_percentile: 0.5,
+            ground_classes: Vec::new(),
+            class_mask: u32::MAX,
+            contour_interval: 0.01,
+            major_every: 10,
+        };
+        let t0 = std::time::Instant::now();
+        let surface = build_bare_earth_surface(&cloud, &params, None).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(surface.faces.len(), 20_000);
+        assert_eq!(surface.contours.len(), 999);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "expected fast O(faces + segments) contour extraction, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn sliver_and_folded_quads_reject_cw_triangles_without_flipping() {
+        // Case 1: Sliver vertices a=(0.999, 0), b=(1, 0.999), c=(1, 1), paired with d=(0, 1).
+        let pts_sliver = vec![
+            CloudPointGpu::new([0.999, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.0, 0.999, 1.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.0, 1.0, 2.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([0.0, 1.0, 0.5], 0.5, [100, 100, 100, 255], 2),
+        ];
+        let cloud_sliver = make_cloud([0.0; 3], pts_sliver);
+        let surf_sliver =
+            build_bare_earth_surface(&cloud_sliver, &SurfaceParams::default(), None).unwrap();
+        for &[i0, i1, i2] in &surf_sliver.faces {
+            let (pa, pb, pc) = (
+                surf_sliver.nodes[i0],
+                surf_sliver.nodes[i1],
+                surf_sliver.nodes[i2],
+            );
+            let cross = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+            assert!(cross > 1e-12, "non-CCW face detected: cross={}", cross);
+        }
+
+        // Case 2: Concave quad where diagonal a-c makes (a,b,c) CW, so emission must switch
+        // to alternate diagonal b-d rather than flipping (a,b,c) onto (a,c,d).
+        // Cell indices with cell_size=1.0 (min_x=0, min_y=0):
+        //   a=(0.95, 0.0) -> (0,0), b=(1.0, 0.99) -> (1,0),
+        //   c=(1.95, 1.0) -> (1,1), d=(0.0, 1.9)  -> (0,1).
+        // cross(a, b, c) = 0.05*1.0 - 0.99*1.0 = -0.94 < 0 (CW/folded).
+        let pts_concave = vec![
+            CloudPointGpu::new([0.95, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.0, 0.99, 1.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.95, 1.0, 2.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([0.0, 1.9, 0.5], 0.5, [100, 100, 100, 255], 2),
+        ];
+        let cloud_concave = make_cloud([0.0; 3], pts_concave);
+        let surf_concave =
+            build_bare_earth_surface(&cloud_concave, &SurfaceParams::default(), None).unwrap();
+        assert_eq!(surf_concave.faces.len(), 2);
+        let mut total_area = 0.0;
+        for &[i0, i1, i2] in &surf_concave.faces {
+            let (pa, pb, pc) = (
+                surf_concave.nodes[i0],
+                surf_concave.nodes[i1],
+                surf_concave.nodes[i2],
+            );
+            let cross = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+            assert!(cross > 1e-12, "non-CCW face detected: cross={}", cross);
+            total_area += 0.5 * cross;
+        }
+        // Shoelace area of polygon a-b-c-d (from f32-stored positions) is strictly less than
+        // overlapping flipped triangles.
+        let poly: [[f64; 2]; 4] = [
+            [0.95_f32 as f64, 0.0_f32 as f64],
+            [1.0_f32 as f64, 0.99_f32 as f64],
+            [1.95_f32 as f64, 1.0_f32 as f64],
+            [0.0_f32 as f64, 1.9_f32 as f64],
+        ];
+        let expected_area: f64 = (0..4)
+            .map(|i| {
+                let j = (i + 1) % 4;
+                poly[i][0] * poly[j][1] - poly[j][0] * poly[i][1]
+            })
+            .sum::<f64>()
+            * 0.5;
+        assert!(
+            (total_area - expected_area).abs() < 1e-9,
+            "triangulated area {} != quad area {} (overlapping faces)",
+            total_area,
+            expected_area
+        );
+
+        // Case 3: Standalone 3-node CW sliver triangle alongside a valid quad must be skipped.
+        let pts_3cw = vec![
+            // Valid quad on cells (0,0), (1,0), (1,1), (0,1).
+            CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.0, 0.0, 0.5], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.0, 1.0, 1.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([0.0, 1.0, 0.5], 0.5, [100, 100, 100, 255], 2),
+            // Separate 3-node L-shape in cells (3,0), (4,0), (4,1) whose (a,b,c) winding is CW.
+            CloudPointGpu::new([3.95, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([4.0, 0.99, 1.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([4.95, 1.0, 2.0], 0.5, [100, 100, 100, 255], 2),
+        ];
+        let cloud_3cw = make_cloud([0.0; 3], pts_3cw);
+        let surf_3cw =
+            build_bare_earth_surface(&cloud_3cw, &SurfaceParams::default(), None).unwrap();
+        assert_eq!(surf_3cw.faces.len(), 2, "CW 3-node sliver must be skipped");
     }
 }

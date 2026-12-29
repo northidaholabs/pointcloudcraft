@@ -65,20 +65,22 @@ impl PccApp {
         )
     }
 
-    pub(crate) fn build_surface_with_params(
-        &mut self,
+    pub(crate) fn compute_surface(
+        &self,
         params: &SurfaceParams,
         use_slice: bool,
-        show_overlay: bool,
     ) -> pcc_core::Result<BareEarthSurface> {
         let mut effective = params.clone();
         effective.class_mask &= self.class_mask;
         let slice_bounds =
             (use_slice && self.slice.enabled).then_some((self.slice.min, self.slice.max));
-        let built = build_bare_earth_surface(&self.cloud, &effective, slice_bounds)?;
-        self.surface.surface = Some(built.clone());
-        self.surface.show_overlay = show_overlay;
+        build_bare_earth_surface(&self.cloud, &effective, slice_bounds)
+    }
+
+    pub(crate) fn commit_built_surface(&mut self, built: BareEarthSurface, show_overlay: bool) {
         let summary = built.summary();
+        self.surface.surface = Some(built);
+        self.surface.show_overlay = show_overlay;
         self.surface.status = format!(
             "TIN: {} nodes, {} faces · {} contours ({} major, {} minor) · Z {:.2}..{:.2}",
             summary.node_count,
@@ -94,6 +96,16 @@ impl PccApp {
             summary.face_count, summary.contour_count
         );
         self.refresh_lines();
+    }
+
+    pub(crate) fn build_surface_with_params(
+        &mut self,
+        params: &SurfaceParams,
+        use_slice: bool,
+        show_overlay: bool,
+    ) -> pcc_core::Result<BareEarthSurface> {
+        let built = self.compute_surface(params, use_slice)?;
+        self.commit_built_surface(built.clone(), show_overlay);
         Ok(built)
     }
 
