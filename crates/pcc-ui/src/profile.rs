@@ -103,6 +103,25 @@ pub(crate) fn format_profile_header_label(
     }
 }
 
+/// Build a 2-point baseline alignment centered at the segment midpoint unless `station_override` is given.
+pub(crate) fn two_point_section_alignment(
+    p1: [f32; 2],
+    p2: [f32; 2],
+    depth: f32,
+    station_override: Option<f32>,
+    half_width: Option<f32>,
+) -> pcc_core::Result<SectionAlignment> {
+    let al = SectionAlignment::from_two_points(p1, p2, depth)?;
+    let mid_station = (p2[0] - p1[0]).hypot(p2[1] - p1[1]) * 0.5;
+    SectionAlignment::new(
+        al.origin_xy,
+        al.azimuth_deg,
+        station_override.unwrap_or(mid_station),
+        al.depth,
+        half_width,
+    )
+}
+
 /// Fallback cross-track half-width covering a local bounding box for oriented section rendering.
 pub(crate) fn fallback_half_width_for_bounds(
     align: &SectionAlignment,
@@ -368,6 +387,7 @@ pub(crate) fn sample_profile_points(
         win.use_x_as_cross_track,
     );
 
+    let mid_y = (cloud.bounds.min_local[1] + cloud.bounds.max_local[1]) * 0.5;
     let mut in_window: Vec<ProfilePoint> = Vec::new();
     for p in cloud.points.iter() {
         let cls_bit = 1u32 << p.classification().min(31);
@@ -376,7 +396,8 @@ pub(crate) fn sample_profile_points(
         }
         let [px, py, pz] = p.pos;
         if px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz >= z0 && pz <= z1 {
-            let cross = if use_x_as_cross_track { px } else { py };
+            // Match azimuth 90° (East/+X) survey right-of-line convention: right = -Y (South).
+            let cross = if use_x_as_cross_track { px } else { mid_y - py };
             in_window.push(ProfilePoint {
                 cross,
                 z: pz,
@@ -402,10 +423,13 @@ pub(crate) fn sample_profile_points(
         if use_x_as_cross_track {
             (x0, x1)
         } else {
-            (y0, y1)
+            (mid_y - y1, mid_y - y0)
         }
     } else {
-        (cloud.bounds.min_local[1], cloud.bounds.max_local[1])
+        (
+            mid_y - cloud.bounds.max_local[1],
+            mid_y - cloud.bounds.min_local[1],
+        )
     };
     ProfileSample {
         points,
@@ -484,6 +508,24 @@ impl PccApp {
             self.slice.enabled = self.show_slicer;
             self.refresh_lines();
         }
+    }
+
+    pub(crate) fn apply_two_point_pick(
+        &mut self,
+        p1: [f32; 2],
+        p2: [f32; 2],
+    ) -> pcc_core::Result<SectionAlignment> {
+        let align = two_point_section_alignment(p1, p2, self.profile_depth, None, None)?;
+        let az = align.azimuth_deg;
+        self.section.alignment = Some(align);
+        self.section.pick_active = false;
+        self.section.pick_first_xyz = None;
+        self.show_profile = true;
+        self.profile_visited = true;
+        self.slice.enabled = self.show_slicer;
+        self.refresh_lines();
+        self.status_msg = format!("Section baseline set · Azimuth {:.1}°", az);
+        Ok(align)
     }
 
     pub(crate) fn reset_profile_alignment(&mut self) {
@@ -604,12 +646,27 @@ impl PccApp {
         let err = |code: i32, msg: &str| {
             Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } }))
         };
+        let is_world = match params.get("coord_space") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "world" => true,
+                "local" => false,
+                _ => return err(-32602, "Invalid 'coord_space': expected 'world' or 'local'"),
+            },
+            Some(_) => return err(-32602, "Invalid 'coord_space': expected string"),
+        };
+        let (ox, oy) = (self.cloud.origin_world.x, self.cloud.origin_world.y);
         let parse_xy = |k: &str| -> std::result::Result<Option<[f32; 2]>, String> {
             match params.get(k) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
                     (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
-                        Ok(Some([x as f32, y as f32]))
+                        let (lx, ly) = if is_world { (x - ox, y - oy) } else { (x, y) };
+                        let (lx32, ly32) = (lx as f32, ly as f32);
+                        if !lx32.is_finite() || !ly32.is_finite() {
+                            return Err(format!("Invalid '{k}': coordinate overflow"));
+                        }
+                        Ok(Some([lx32, ly32]))
                     }
                     _ => Err(format!("Invalid '{k}': expected finite [x, y]")),
                 },
@@ -674,17 +731,15 @@ impl PccApp {
         if p1.is_some() != p2.is_some() {
             return err(-32602, "Invalid params: provide both 'p1' and 'p2'");
         }
+        if (p1.is_some() || p2.is_some()) && (az.is_some() || origin_xy.is_some()) {
+            return err(
+                -32602,
+                "Conflicting params: cannot combine 'p1'/'p2' with 'azimuth_deg' or 'origin_xy'",
+            );
+        }
         let align_res = if let (Some(a), Some(b)) = (p1, p2) {
             let depth = dep.unwrap_or(self.profile_depth);
-            SectionAlignment::from_two_points(a, b, depth).and_then(|al| {
-                SectionAlignment::new(
-                    al.origin_xy,
-                    al.azimuth_deg,
-                    sta.unwrap_or(al.station),
-                    al.depth,
-                    hw,
-                )
-            })
+            two_point_section_alignment(a, b, depth, sta, hw)
         } else {
             let mid_y = (self.cloud.bounds.min_local[1] + self.cloud.bounds.max_local[1]) * 0.5;
             let base = self.section.alignment.unwrap_or(SectionAlignment {
@@ -726,6 +781,7 @@ impl PccApp {
         self.agent_toast = Some((self.status_msg.clone(), Instant::now()));
         ok(json!({
             "active": true,
+            "coord_space": if is_world { "world" } else { "local" },
             "alignment": align,
             "forward_unit": align.forward_unit(),
             "right_unit": align.right_unit(),
@@ -1042,5 +1098,68 @@ mod tests {
 
         app.reset_profile_alignment();
         assert!(app.section.alignment.is_none());
+    }
+
+    #[test]
+    fn azimuth_90_matches_axis_mode_cross_values_on_fresh_app() {
+        let mut app = test_app(false);
+        let axis_sample = sample_profile_points(
+            &app.cloud,
+            &app.slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            4_500,
+        );
+        app.set_profile_azimuth(90.0);
+        let az90_sample = sample_profile_points_with_alignment(
+            &app.cloud,
+            &app.slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            app.section.alignment.as_ref(),
+            4_500,
+        );
+        assert_eq!(axis_sample.points.len(), az90_sample.points.len());
+        assert!((axis_sample.cross_min - az90_sample.cross_min).abs() < 1e-4);
+        assert!((axis_sample.cross_max - az90_sample.cross_max).abs() < 1e-4);
+        for (a, b) in axis_sample.points.iter().zip(az90_sample.points.iter()) {
+            assert!(
+                (a.cross - b.cross).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4,
+                "axis=({}, {}) vs az90=({}, {})",
+                a.cross,
+                a.z,
+                b.cross,
+                b.z
+            );
+        }
+
+        // Also verify asymmetric Y bounds (mid_y != 0) produce identical cross-track values.
+        app.section.alignment = None;
+        app.cloud.bounds.min_local[1] = 10.0;
+        app.cloud.bounds.max_local[1] = 30.0;
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([0.0, 12.0, 1.0], 1.0, [255, 0, 0, 255], 2),
+            CloudPointGpu::new([0.0, 27.0, 3.0], 1.0, [0, 255, 0, 255], 2),
+        ]);
+        let asym_axis = sample_profile_points(&app.cloud, &app.slice, 0.0, 2.0, false, 100);
+        app.set_profile_azimuth(90.0);
+        let asym_az90 = sample_profile_points_with_alignment(
+            &app.cloud,
+            &app.slice,
+            0.0,
+            2.0,
+            false,
+            app.section.alignment.as_ref(),
+            100,
+        );
+        assert_eq!(asym_axis.points.len(), 2);
+        assert_eq!(asym_az90.points.len(), 2);
+        assert!((asym_axis.cross_min - asym_az90.cross_min).abs() < 1e-4);
+        assert!((asym_axis.cross_max - asym_az90.cross_max).abs() < 1e-4);
+        for (a, b) in asym_axis.points.iter().zip(asym_az90.points.iter()) {
+            assert!((a.cross - b.cross).abs() < 1e-4);
+        }
     }
 }

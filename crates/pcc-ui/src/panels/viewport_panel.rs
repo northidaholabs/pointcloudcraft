@@ -7,7 +7,7 @@ use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
     feature_id_for_point, pick_nearest_dxf_to_ray_ex, pick_nearest_point_to_ray_ex, DxfPoint3d,
-    FeatureReviewStatus, PointMeasurement, QaStatus, SectionAlignment,
+    FeatureReviewStatus, PointMeasurement, QaStatus,
 };
 use pcc_render::RenderParams;
 use std::time::Instant;
@@ -250,31 +250,9 @@ impl PccApp {
                                     Some(first) => {
                                         let p1 = [first[0], first[1]];
                                         let p2 = [pt.pos[0], pt.pos[1]];
-                                        match SectionAlignment::from_two_points(
-                                            p1,
-                                            p2,
-                                            self.profile_depth,
-                                        ) {
-                                            Ok(mut align) => {
-                                                let len = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
-                                                align.station = len * 0.5;
-                                                let az = align.azimuth_deg;
-                                                self.section.alignment = Some(align);
-                                                self.section.pick_active = false;
-                                                self.section.pick_first_xyz = None;
-                                                self.show_profile = true;
-                                                self.profile_visited = true;
-                                                self.slice.enabled = self.show_slicer;
-                                                self.refresh_lines();
-                                                self.status_msg = format!(
-                                                    "Section baseline set · Azimuth {:.1}°",
-                                                    az
-                                                );
-                                            }
-                                            Err(e) => {
-                                                self.status_msg =
-                                                    format!("Pick distinct second point: {}", e);
-                                            }
+                                        if let Err(e) = self.apply_two_point_pick(p1, p2) {
+                                            self.status_msg =
+                                                format!("Pick distinct second point: {}", e);
                                         }
                                     }
                                 }

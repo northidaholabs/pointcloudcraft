@@ -2001,12 +2001,13 @@ mod tests {
         assert_eq!(q0["result"]["active"], false);
         assert!(q0["result"]["alignment"].is_null());
 
-        // Set explicit alignment at 135 degrees.
+        // Set explicit alignment at 135 degrees in local coordinates.
         let set_ok = app
             .handle_control_rpc(
                 json!(802),
                 "pcc.profile_section",
                 &json!({
+                    "coord_space": "local",
                     "origin_xy": [2.0, -4.0],
                     "azimuth_deg": 495.0,
                     "station": 6.0,
@@ -2016,18 +2017,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(set_ok["result"]["active"], true);
+        assert_eq!(set_ok["result"]["coord_space"], "local");
         assert_eq!(set_ok["result"]["alignment"]["azimuth_deg"], 135.0);
         assert_eq!(set_ok["result"]["alignment"]["station"], 6.0);
         assert_eq!(set_ok["result"]["alignment"]["depth"], 3.5);
         assert_eq!(set_ok["result"]["alignment"]["half_width"], 12.0);
         assert!(app.pending_lines_upload.is_some());
 
-        // 2-point baseline sets alignment and validates coincident / missing p2.
+        // 2-point baseline sets alignment centered at midpoint and validates coincident / missing p2.
         let two_pt = app
             .handle_control_rpc(
                 json!(803),
                 "pcc.profile_section",
-                &json!({ "p1": [0.0, 0.0], "p2": [10.0, 10.0], "depth": 4.0 }),
+                &json!({
+                    "coord_space": "local",
+                    "p1": [0.0, 0.0],
+                    "p2": [10.0, 10.0],
+                    "depth": 4.0
+                }),
             )
             .unwrap();
         assert_eq!(two_pt["result"]["active"], true);
@@ -2035,12 +2042,30 @@ mod tests {
             .as_f64()
             .unwrap();
         assert!((az - 45.0).abs() < 1e-3);
+        let sta = two_pt["result"]["alignment"]["station"].as_f64().unwrap();
+        assert!((sta - (10.0_f64.hypot(10.0) * 0.5)).abs() < 1e-3);
+
+        // Explicit station overrides midpoint default for p1/p2.
+        let two_pt_sta = app
+            .handle_control_rpc(
+                json!(8031),
+                "pcc.profile_section",
+                &json!({
+                    "coord_space": "local",
+                    "p1": [0.0, 0.0],
+                    "p2": [10.0, 10.0],
+                    "station": 2.5,
+                    "depth": 4.0
+                }),
+            )
+            .unwrap();
+        assert_eq!(two_pt_sta["result"]["alignment"]["station"], 2.5);
 
         let bad_coinc = app
             .handle_control_rpc(
                 json!(804),
                 "pcc.profile_section",
-                &json!({ "p1": [1.0, 2.0], "p2": [1.0, 2.0] }),
+                &json!({ "coord_space": "local", "p1": [1.0, 2.0], "p2": [1.0, 2.0] }),
             )
             .unwrap();
         assert_eq!(bad_coinc["error"]["code"], -32602);
@@ -2063,6 +2088,15 @@ mod tests {
             .unwrap();
         assert_eq!(bad_conflict["error"]["code"], -32602);
 
+        let bad_space = app
+            .handle_control_rpc(
+                json!(8061),
+                "pcc.profile_section",
+                &json!({ "coord_space": "ecef", "origin_xy": [0.0, 0.0] }),
+            )
+            .unwrap();
+        assert_eq!(bad_space["error"]["code"], -32602);
+
         // Reset restores axis-aligned Station X mode.
         let rst = app
             .handle_control_rpc(json!(807), "pcc.profile_section", &json!({ "reset": true }))
@@ -2070,5 +2104,120 @@ mod tests {
         assert_eq!(rst["result"]["active"], false);
         assert_eq!(rst["result"]["reset"], true);
         assert!(app.section.alignment.is_none());
+    }
+
+    #[test]
+    fn rpc_profile_section_defaults_to_f64_world_coordinates_and_matches_gui_midpoint() {
+        let mut app = test_app(false);
+        app.cloud.origin_world = glam::DVec3::new(500_000.0, 4_500_000.0, 100.0);
+        app.cloud.bounds.min_local = [-20.0, -20.0, 0.0];
+        app.cloud.bounds.max_local = [20.0, 20.0, 10.0];
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([5.0, 5.0, 2.5], 1.0, [255, 0, 0, 255], 2),
+            CloudPointGpu::new([5.0, 6.0, 3.0], 1.0, [0, 255, 0, 255], 2),
+        ]);
+
+        // Send State Plane-style f64 world coordinates with default coord_space ("world").
+        let resp = app
+            .handle_control_rpc(
+                json!(901),
+                "pcc.profile_section",
+                &json!({
+                    "origin_xy": [500_005.0, 4_500_005.0],
+                    "azimuth_deg": 45.0,
+                    "station": 0.0,
+                    "depth": 2.0,
+                    "half_width": 10.0
+                }),
+            )
+            .unwrap();
+        assert_eq!(resp["result"]["active"], true);
+        assert_eq!(resp["result"]["coord_space"], "world");
+        let align = app.section.alignment.unwrap();
+        assert!((align.origin_xy[0] - 5.0).abs() < 1e-4);
+        assert!((align.origin_xy[1] - 5.0).abs() < 1e-4);
+        let sample = crate::profile::sample_profile_points_with_alignment(
+            &app.cloud,
+            &app.slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            Some(&align),
+            100,
+        );
+        assert_eq!(sample.points.len(), 2);
+
+        // World 2-point baseline must subtract origin_world in f64 and match GUI 2-point midpoint center_xy().
+        let p1_local = [1.25_f32, -3.5_f32];
+        let p2_local = [9.25_f32, 4.5_f32];
+        let gui_align = app.apply_two_point_pick(p1_local, p2_local).unwrap();
+        let gui_center = gui_align.center_xy();
+
+        app.reset_profile_alignment();
+        let rpc_two_pt = app
+            .handle_control_rpc(
+                json!(902),
+                "pcc.profile_section",
+                &json!({
+                    "p1": [500_000.0 + p1_local[0] as f64, 4_500_000.0 + p1_local[1] as f64],
+                    "p2": [500_000.0 + p2_local[0] as f64, 4_500_000.0 + p2_local[1] as f64],
+                    "depth": app.profile_depth
+                }),
+            )
+            .unwrap();
+        assert_eq!(rpc_two_pt["result"]["active"], true);
+        let rpc_center = app.section.alignment.unwrap().center_xy();
+        assert!(
+            (gui_center[0] - rpc_center[0]).abs() < 1e-4
+                && (gui_center[1] - rpc_center[1]).abs() < 1e-4,
+            "gui_center={gui_center:?} vs rpc_center={rpc_center:?}"
+        );
+    }
+
+    #[test]
+    fn rpc_profile_section_rejects_p1_p2_combined_with_azimuth_or_origin() {
+        let mut app = test_app(false);
+        let with_az = app
+            .handle_control_rpc(
+                json!(910),
+                "pcc.profile_section",
+                &json!({
+                    "coord_space": "local",
+                    "p1": [0.0, 0.0],
+                    "p2": [10.0, 0.0],
+                    "azimuth_deg": 45.0
+                }),
+            )
+            .unwrap();
+        assert_eq!(with_az["error"]["code"], -32602);
+
+        let with_origin = app
+            .handle_control_rpc(
+                json!(911),
+                "pcc.profile_section",
+                &json!({
+                    "coord_space": "local",
+                    "p1": [0.0, 0.0],
+                    "p2": [10.0, 0.0],
+                    "origin_xy": [1.0, 2.0]
+                }),
+            )
+            .unwrap();
+        assert_eq!(with_origin["error"]["code"], -32602);
+
+        let with_both = app
+            .handle_control_rpc(
+                json!(912),
+                "pcc.profile_section",
+                &json!({
+                    "coord_space": "local",
+                    "p1": [0.0, 0.0],
+                    "p2": [10.0, 0.0],
+                    "azimuth_deg": 90.0,
+                    "origin_xy": [1.0, 2.0]
+                }),
+            )
+            .unwrap();
+        assert_eq!(with_both["error"]["code"], -32602);
     }
 }

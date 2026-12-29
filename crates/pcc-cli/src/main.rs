@@ -413,17 +413,18 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_profile_section",
-                        "description": "Set an arbitrary-bearing 2D cross-section alignment (origin_xy, azimuth_deg, station, depth, half_width, or 2-point p1/p2 baseline), reset:true to return to Station X, or {} to query.",
+                        "description": "Set an arbitrary-bearing 2D cross-section alignment (origin_xy, azimuth_deg, station, depth, half_width, or 2-point p1/p2 baseline defaulting station to midpoint; do not combine p1/p2 with azimuth_deg or origin_xy), reset:true to return to Station X, or {} to query. origin_xy, p1, and p2 are f64 world coordinates by default (coord_space:'world', subtracting cloud origin_world in f64); pass coord_space:'local' for local cloud coordinates.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "origin_xy": { "type": "array", "items": { "type": "number" } },
+                                "coord_space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for origin_xy, p1, p2 (default 'world' in f64; subtracts origin_world)" },
+                                "origin_xy": { "type": "array", "items": { "type": "number" }, "description": "Baseline origin [x, y] (f64 world by default, or local)" },
                                 "azimuth_deg": { "type": "number" },
                                 "station": { "type": "number" },
                                 "depth": { "type": "number" },
                                 "half_width": { "type": "number" },
-                                "p1": { "type": "array", "items": { "type": "number" } },
-                                "p2": { "type": "array", "items": { "type": "number" } },
+                                "p1": { "type": "array", "items": { "type": "number" }, "description": "Baseline start [x, y] (f64 world by default, or local)" },
+                                "p2": { "type": "array", "items": { "type": "number" }, "description": "Baseline end [x, y] (f64 world by default, or local)" },
                                 "reset": { "type": "boolean" }
                             }
                         }

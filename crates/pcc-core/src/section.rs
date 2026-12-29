@@ -231,7 +231,7 @@ impl SectionAlignment {
         let fwd = self.forward_unit();
         let right = self.right_unit();
         let half_d = (self.depth * 0.5).max(0.05);
-        let half_w = self.half_width.unwrap_or(fallback_half_width).max(0.5);
+        let half_w = self.half_width.unwrap_or(fallback_half_width).max(1e-3);
         let center = self.center_xy();
         let make = |along_off: f32, right_off: f32, z: f32| -> [f32; 3] {
             [
@@ -387,6 +387,12 @@ mod tests {
         let unclipped = SectionAlignment::new([0.0, 0.0], 45.0, 0.0, 2.0, None).unwrap();
         let uc = unclipped.oriented_slice_corners(0.0, 5.0, 12.5);
         assert!((dist3(uc[3], uc[0]) - 25.0).abs() < 1e-4);
+
+        // Narrow explicit half_width=0.2 must match wireframe width 2.0 * 0.2 = 0.4 (no 0.5 clamp).
+        let narrow = SectionAlignment::new([2.0, 3.0], 30.0, 1.0, 2.0, Some(0.2)).unwrap();
+        let nc = narrow.oriented_slice_corners(-1.0, 4.0, 50.0);
+        assert!((dist3(nc[3], nc[0]) - 0.4).abs() < 1e-4);
+        assert!((dist3(nc[2], nc[1]) - 0.4).abs() < 1e-4);
     }
 
     #[test]
