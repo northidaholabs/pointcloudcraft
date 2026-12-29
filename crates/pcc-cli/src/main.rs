@@ -278,6 +278,17 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "pcc_append_clouds",
+                        "description": "Append one or more .las/.laz/.ply/.tzf point cloud tiles into the live composite cloud in shared f64 origin_world coordinates.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["paths"],
+                            "properties": {
+                                "paths": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    {
                         "name": "pcc_live_view",
                         "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], intensity_colormap: grayscale|paint|ironbow, edl: bool, point_size: 1-8, auto_point_size: bool, orthographic: bool, ground_road_preset: bool, hide_noise: bool, sor_filter: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera: top|top_ortho|iso|front|fit, focus_qa, sync_3d, step_profile).",
                         "inputSchema": {
@@ -630,6 +641,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_append_clouds" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.append_clouds", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
                 "pcc_live_view" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()),
@@ -846,7 +862,10 @@ mod tests {
             t["name"] == "pcc_load_overlay"
                 && t["inputSchema"]["properties"]["asprs_grid_path"].is_object()
         }));
-        assert_eq!(tools.len(), 24);
+        assert!(tools.iter().any(|t| {
+            t["name"] == "pcc_append_clouds" && t["inputSchema"]["properties"]["paths"].is_object()
+        }));
+        assert_eq!(tools.len(), 25);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

@@ -10,6 +10,7 @@ mod profile;
 mod profile_dxf;
 mod rpc_actions;
 mod rpc_handlers;
+mod rpc_tiles;
 mod rpc_ui;
 mod theme;
 mod viewport;
@@ -163,6 +164,7 @@ struct PccApp {
     pick_file_rx: Option<Receiver<Option<PathBuf>>>,
     save_file_rx: Option<Receiver<Option<PathBuf>>>,
     loading: Option<InFlightLoad>,
+    tiles: loaders::MultiTileState,
     export_rx: Option<Receiver<Result<String, String>>>,
     last_frame: Instant,
     last_camera_interaction: Option<Instant>,
@@ -348,6 +350,7 @@ impl PccApp {
             pick_file_rx: None,
             save_file_rx: None,
             loading: None,
+            tiles: loaders::MultiTileState::default(),
             export_rx: None,
             last_frame: Instant::now(),
             last_camera_interaction: None,
@@ -385,10 +388,8 @@ impl eframe::App for PccApp {
         // Drag-and-drop .las/.laz directly onto the window
         let (dropped, hovering_files) =
             ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
-        if let Some(file) = dropped.first() {
-            if let Some(path) = &file.path {
-                self.load_cloud_path(path.clone());
-            }
+        if !dropped.is_empty() {
+            self.handle_dropped_cloud_files(&dropped);
         }
 
         // Handle live RPC screenshot capture (`pcc.screenshot`) without closing the window.
@@ -705,6 +706,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         pick_file_rx: None,
         save_file_rx: None,
         loading: None,
+        tiles: loaders::MultiTileState::default(),
         export_rx: None,
         last_frame: Instant::now(),
         last_camera_interaction: None,

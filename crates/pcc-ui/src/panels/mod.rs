@@ -11,4 +11,5 @@ mod profile_pane;
 pub(crate) mod quick_controls;
 mod review;
 mod scanner;
+mod tiles_popover;
 mod viewport_panel;

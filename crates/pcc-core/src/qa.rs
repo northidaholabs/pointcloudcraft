@@ -1,4 +1,4 @@
-use crate::{CrsInfo, PccError, PointCloud, Result, DXF_FORMAT_LABEL};
+use crate::{CrsInfo, PccError, PointCloud, ReceiptTileInput, Result, DXF_FORMAT_LABEL};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -202,6 +202,8 @@ pub struct Receipt {
     pub licensed_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_tiles: Vec<ReceiptTileInput>,
 }
 
 /// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
@@ -267,6 +269,30 @@ impl Receipt {
         )
     }
 
+    pub fn build_and_write_with_tiles(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+        input_tiles: &[ReceiptTileInput],
+    ) -> Result<Self> {
+        let model = if cloud.is_demo {
+            "demo-synthetic"
+        } else {
+            "manual-local"
+        };
+        Self::build_and_write_inner(
+            cloud,
+            output_dxf,
+            qa,
+            receipt_path,
+            model,
+            None,
+            None,
+            input_tiles,
+        )
+    }
+
     pub fn build_and_write_with_model_and_license(
         cloud: &PointCloud,
         output_dxf: &Path,
@@ -275,6 +301,29 @@ impl Receipt {
         model_version: &str,
         licensed_to: Option<&str>,
         license_id: Option<&str>,
+    ) -> Result<Self> {
+        Self::build_and_write_inner(
+            cloud,
+            output_dxf,
+            qa,
+            receipt_path,
+            model_version,
+            licensed_to,
+            license_id,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_and_write_inner(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+        model_version: &str,
+        licensed_to: Option<&str>,
+        license_id: Option<&str>,
+        input_tiles: &[ReceiptTileInput],
     ) -> Result<Self> {
         let input_sha256 = cloud.input_sha256.clone();
         let output_sha256 = sha256_file(output_dxf)?;
@@ -315,9 +364,10 @@ impl Receipt {
             qa_decisions,
             licensed_to: licensed_to.map(str::to_string),
             license_id: license_id.map(str::to_string),
+            input_tiles: input_tiles.to_vec(),
         };
         let json = serde_json::to_string_pretty(&receipt)?;
-        std::fs::write(receipt_path, json)?;
+        crate::write_bytes_atomic(receipt_path, json.as_bytes())?;
         Ok(receipt)
     }
 
@@ -421,7 +471,44 @@ mod tests {
 
         let got = sha256_file(&large).unwrap();
         assert_eq!(got, expected);
-        let _ = std::fs::remove_file(large);
+        let _ = std::fs::remove_file(&large);
+    }
+
+    #[test]
+    fn receipt_records_input_tiles_and_is_backward_compatible() {
+        let dxf = std::env::temp_dir().join("pcc_qa_tiles_test.dxf");
+        let rec = std::env::temp_dir().join("pcc_qa_tiles_test.receipt.json");
+        std::fs::write(&dxf, "0\nEOF\n").unwrap();
+        let cloud = PointCloud::demo_corridor();
+        let qa = QaQueue::default();
+
+        // Single-cloud receipt omits `input_tiles`.
+        Receipt::build_and_write(&cloud, &dxf, &qa, &rec).unwrap();
+        let raw_single = std::fs::read_to_string(&rec).unwrap();
+        assert!(!raw_single.contains("input_tiles"));
+        let parsed_old: Receipt = serde_json::from_str(&raw_single).unwrap();
+        assert!(parsed_old.input_tiles.is_empty());
+
+        // Multi-tile receipt records per-tile SHA-256 and point counts.
+        let tiles = vec![
+            ReceiptTileInput {
+                name: "tile_a.laz".into(),
+                input_sha256: Some("aaa111".into()),
+                point_count: 100,
+            },
+            ReceiptTileInput {
+                name: "tile_b.laz".into(),
+                input_sha256: Some("bbb222".into()),
+                point_count: 250,
+            },
+        ];
+        let written = Receipt::build_and_write_with_tiles(&cloud, &dxf, &qa, &rec, &tiles).unwrap();
+        assert_eq!(written.input_tiles, tiles);
+        let verified = Receipt::verify_file_for_dxf(&rec, &dxf).unwrap();
+        assert_eq!(verified.input_tiles, tiles);
+
+        let _ = std::fs::remove_file(&dxf);
+        let _ = std::fs::remove_file(&rec);
     }
 
     #[test]

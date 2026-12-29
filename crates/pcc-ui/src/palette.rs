@@ -223,6 +223,7 @@ impl PccApp {
         if c == "open" {
             self.open_file_dialog_async();
         } else if c == "demo" {
+            self.tiles.reset();
             let demo = PointCloud::demo_corridor();
             self.camera
                 .fit_bounds(demo.bounds.min_local, demo.bounds.max_local);
