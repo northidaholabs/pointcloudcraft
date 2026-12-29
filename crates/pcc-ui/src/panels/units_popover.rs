@@ -5,6 +5,8 @@ use eframe::egui;
 use pcc_core::{
     convert_scale_factor, parse_linear_unit, validate_crs_label, CrsInfo, LinearUnit,
     ERR_INVALID_CRS_LABEL, ERR_INVALID_EXPORT_UNITS, ERR_INVALID_SOURCE_UNITS,
+    ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT, SET_UNITS_PARAM_CRS_LABEL, SET_UNITS_PARAM_EXPORT,
+    SET_UNITS_PARAM_SOURCE,
 };
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -55,9 +57,24 @@ impl UnitsState {
     pub(crate) fn effective_crs(&self) -> CrsInfo {
         let mut crs = self.base_crs.clone();
         if let Some(u) = self.unit_override {
+            let base_unit = LinearUnit::from_crs_units_opt(&self.base_crs.units);
+            let unit_differs = base_unit != Some(u);
             crs.units = u.short_unit().to_string();
-        }
-        if let Some(lbl) = &self.crs_label_override {
+            if unit_differs {
+                // Never pair a base WKT (e.g. metric) with overridden coordinate units (e.g. us-ft).
+                crs.wkt = None;
+            }
+            if let Some(lbl) = &self.crs_label_override {
+                crs.label = lbl.clone();
+            } else if unit_differs {
+                crs.label = format!(
+                    "{} (units overridden: {} → {})",
+                    self.base_crs.label,
+                    self.base_crs.units,
+                    u.short_unit()
+                );
+            }
+        } else if let Some(lbl) = &self.crs_label_override {
             crs.label = lbl.clone();
         }
         crs
@@ -424,7 +441,7 @@ impl PccApp {
 
         // Phase 1: Validate ALL parameters atomically before mutating state.
         // All fields are optional with symmetric keep-current semantics when omitted.
-        let new_source_override: Option<LinearUnit> = match params.get("source_units") {
+        let new_source_override: Option<LinearUnit> = match params.get(SET_UNITS_PARAM_SOURCE) {
             None => self.units.unit_override,
             Some(Value::Null) => None,
             Some(Value::String(s)) => {
@@ -441,7 +458,7 @@ impl PccApp {
             Some(_) => return err(-32602, ERR_INVALID_SOURCE_UNITS),
         };
 
-        let new_export_unit: Option<LinearUnit> = match params.get("export_units") {
+        let new_export_unit: Option<LinearUnit> = match params.get(SET_UNITS_PARAM_EXPORT) {
             None => self.units.export_unit,
             Some(Value::Null) => None,
             Some(Value::String(s)) => {
@@ -458,7 +475,7 @@ impl PccApp {
             Some(_) => return err(-32602, ERR_INVALID_EXPORT_UNITS),
         };
 
-        let new_crs_label: Option<String> = match params.get("crs_label") {
+        let new_crs_label: Option<String> = match params.get(SET_UNITS_PARAM_CRS_LABEL) {
             None => self.units.crs_label_override.clone(),
             Some(Value::Null) => None,
             Some(Value::String(s)) => match validate_crs_label(s) {
@@ -468,6 +485,12 @@ impl PccApp {
             },
             Some(_) => return err(-32602, ERR_INVALID_CRS_LABEL),
         };
+
+        let effective_src = new_source_override
+            .or_else(|| LinearUnit::from_crs_units_opt(&self.units.base_crs.units));
+        if new_export_unit.is_some() && effective_src.is_none() {
+            return err(-32602, ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT);
+        }
 
         // Phase 2: Commit validated unit settings without mutating cloud points or source files.
         self.apply_unit_settings(new_source_override, new_export_unit, new_crs_label);
@@ -665,14 +688,19 @@ mod tests {
         assert_eq!(app.units.export_unit, Some(LinearUnit::InternationalFeet));
         assert_eq!(app.units.crs_label_override.as_deref(), Some("EPSG:2243"));
 
-        // Clearing crs_label alone reverts label to header while preserving unit overrides.
+        // Clearing crs_label alone drops the label override while preserving unit overrides
+        // (and still annotates the active m -> us-ft unit override in the effective label).
         let r4 = app
             .handle_control_rpc(json!(5), "pcc.set_units", &json!({ "crs_label": null }))
             .unwrap();
         assert!(r4.get("error").is_none(), "unexpected error: {r4}");
         assert_eq!(app.units.unit_override, Some(LinearUnit::UsSurveyFeet));
         assert_eq!(app.units.export_unit, Some(LinearUnit::InternationalFeet));
-        assert_eq!(app.cloud.crs.label, orig_header_label);
+        assert_eq!(app.units.crs_label_override, None);
+        assert_eq!(
+            app.cloud.crs.label,
+            format!("{orig_header_label} (units overridden: m → us-ft)")
+        );
     }
 
     #[test]
@@ -849,5 +877,163 @@ mod tests {
         assert!(!empty_out.exists());
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn unit_override_clears_misleading_wkt_on_export_without_conversion() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcc_units_wkt_override_test_{}",
+            std::process::id()
+        ));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        let orig_wkt = "PROJCS[\"WGS 84 / UTM zone 11N\",UNIT[\"metre\",1]]";
+        app.cloud.crs = CrsInfo {
+            label: "EPSG:32611".into(),
+            units: "m".into(),
+            wkt: Some(orig_wkt.into()),
+        };
+        app.units.reset_for_cloud(app.cloud.crs.clone());
+        app.drafted_polylines.push(pcc_core::DxfPolyline3d {
+            layer: "CURB".into(),
+            vertices: vec![[100.0, 200.0, 10.0], [110.0, 200.0, 10.0]],
+            closed: false,
+        });
+
+        // Override metric cloud to US Survey Feet with NO export conversion.
+        app.apply_unit_settings(Some(LinearUnit::UsSurveyFeet), None, None);
+        assert_eq!(app.cloud.crs.units, "us-ft");
+        assert!(app.cloud.crs.wkt.is_none());
+        assert!(
+            app.cloud.crs.label.contains("units overridden"),
+            "expected override note in label, got {}",
+            app.cloud.crs.label
+        );
+        assert_eq!(app.units.base_crs.wkt.as_deref(), Some(orig_wkt));
+
+        let out_dxf = dir.join("metric_override_no_conv.dxf");
+        app.start_background_export(out_dxf.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.export_rx.is_some() && std::time::Instant::now() < deadline {
+            app.poll_background_export();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(out_dxf.is_file(), "status: {}", app.status_msg);
+        let receipt_path = out_dxf.with_extension("receipt.json");
+        let receipt = pcc_core::Receipt::verify_file_for_dxf(&receipt_path, &out_dxf).unwrap();
+        assert_eq!(receipt.crs.units, "us-ft");
+        assert!(
+            receipt.crs.wkt.is_none(),
+            "stale metric WKT must be cleared when source_units overridden to us_ft"
+        );
+        assert!(receipt.crs.label.contains("m → us-ft"));
+
+        // Clearing override restores original header label, units, and WKT.
+        app.apply_unit_settings(None, None, None);
+        assert_eq!(app.cloud.crs.units, "m");
+        assert_eq!(app.cloud.crs.label, "EPSG:32611");
+        assert_eq!(app.cloud.crs.wkt.as_deref(), Some(orig_wkt));
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rpc_set_units_rejects_export_conversion_when_source_units_unknown() {
+        let mut app = test_app(false);
+        app.cloud.crs = CrsInfo {
+            label: "Local Unregistered".into(),
+            units: "unknown".into(),
+            wkt: None,
+        };
+        app.units.reset_for_cloud(app.cloud.crs.clone());
+
+        // Requesting export_units while effective source units are unknown must fail atomically.
+        let r_err = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.set_units",
+                &json!({ "export_units": "meters" }),
+            )
+            .unwrap();
+        assert_eq!(r_err["error"]["code"], -32602);
+        assert_eq!(
+            r_err["error"]["message"],
+            ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT
+        );
+        assert_eq!(app.units.export_unit, None);
+
+        // Label-only update with no export_units succeeds even on unknown units.
+        let r_lbl = app
+            .handle_control_rpc(
+                json!(2),
+                "pcc.set_units",
+                &json!({ "crs_label": "Site Local Grid" }),
+            )
+            .unwrap();
+        assert!(r_lbl.get("error").is_none(), "unexpected error: {r_lbl}");
+        assert_eq!(app.cloud.crs.label, "Site Local Grid");
+
+        // Providing source_units + export_units together succeeds.
+        let r_ok = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.set_units",
+                &json!({ "source_units": "us_ft", "export_units": "meters" }),
+            )
+            .unwrap();
+        assert!(r_ok.get("error").is_none(), "unexpected error: {r_ok}");
+        assert!(
+            (r_ok["result"]["export_scale_factor"].as_f64().unwrap() - US_FT_TO_M).abs() < 1e-12
+        );
+
+        // Reverting source_units to 'auto' (unknown) while export_units stays active fails atomically.
+        let r_revert = app
+            .handle_control_rpc(
+                json!(4),
+                "pcc.set_units",
+                &json!({ "source_units": "auto" }),
+            )
+            .unwrap();
+        assert_eq!(r_revert["error"]["code"], -32602);
+        assert_eq!(
+            r_revert["error"]["message"],
+            ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT
+        );
+        assert_eq!(app.units.unit_override, Some(LinearUnit::UsSurveyFeet));
+        assert_eq!(app.units.export_unit, Some(LinearUnit::Meters));
+
+        // Empty units string behaves identically to "unknown".
+        app.cloud.crs.units = String::new();
+        app.units.reset_for_cloud(app.cloud.crs.clone());
+        let r_empty = app
+            .handle_control_rpc(
+                json!(5),
+                "pcc.set_units",
+                &json!({ "export_units": "intl_ft" }),
+            )
+            .unwrap();
+        assert_eq!(r_empty["error"]["code"], -32602);
+        assert_eq!(
+            r_empty["error"]["message"],
+            ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT
+        );
+    }
+
+    #[test]
+    fn rpc_set_units_reads_exact_shared_param_keys() {
+        let mut app = test_app(false);
+        for &key in &pcc_core::SET_UNITS_PARAM_KEYS {
+            let mut obj = serde_json::Map::new();
+            obj.insert(key.to_string(), json!(12345));
+            let resp = app
+                .handle_control_rpc(json!(1), "pcc.set_units", &Value::Object(obj))
+                .unwrap();
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "handler must validate shared param key '{key}'"
+            );
+        }
     }
 }

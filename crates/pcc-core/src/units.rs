@@ -32,6 +32,23 @@ pub const ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT: &str =
 pub const ERR_EMPTY_DXF_EXPORT: &str =
     "Cannot export empty DXF deliverable (no polylines or points)";
 
+/// Canonical JSON-RPC / MCP parameter keys shared between `pcc_set_units` schema and `pcc.set_units` handler.
+pub const SET_UNITS_PARAM_SOURCE: &str = "source_units";
+pub const SET_UNITS_PARAM_EXPORT: &str = "export_units";
+pub const SET_UNITS_PARAM_CRS_LABEL: &str = "crs_label";
+pub const SET_UNITS_PARAM_KEYS: [&str; 3] = [
+    SET_UNITS_PARAM_SOURCE,
+    SET_UNITS_PARAM_EXPORT,
+    SET_UNITS_PARAM_CRS_LABEL,
+];
+
+/// Known non-DXF file extensions rejected to prevent misleading export filenames.
+const REJECTED_EXPORT_EXTENSIONS: &[&str] = &[
+    "csv", "laz", "las", "tzf", "ply", "e57", "pts", "ptx", "xyz", "json", "geojson", "gpkg",
+    "shp", "xml", "yaml", "yml", "toml", "txt", "md", "png", "jpg", "jpeg", "pdf", "svg", "bin",
+    "dwg", "obj", "glb", "gltf", "stl", "zip", "tar", "gz", "exe", "sh", "py", "rs",
+];
+
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical linear coordinate units supported for CRS override and unit-converted DXF export.
@@ -188,13 +205,20 @@ pub fn try_scale_dxf_document(doc: &DxfDocument, factor: f64) -> Result<DxfDocum
 }
 
 // --- Shared export path validation & atomic file writes ---
-// Kept alongside unit-converted DXF export so `dxf.rs`, `qa.rs`, and `units_popover.rs`
-// share one symlink-safe atomic write implementation without extra module churn.
+// Intentionally kept in `units.rs` alongside unit-converted DXF export so `dxf.rs`, `qa.rs`,
+// and `units_popover.rs` share one symlink-safe atomic writer without introducing module churn.
+
+fn append_dxf_extension(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".dxf");
+    PathBuf::from(os)
+}
 
 /// Validate an output DXF path from CLI, RPC, or GUI save dialogs:
 /// - rejects empty paths and control characters
-/// - appends `.dxf` when no extension is present
-/// - rejects mismatched extensions (only `.dxf`, case-insensitive)
+/// - keeps `.dxf` (case-insensitive)
+/// - rejects misleading known non-DXF extensions (e.g. `.csv`, `.laz`, `.json`)
+/// - appends `.dxf` when no extension or an unknown suffix (e.g. `job.rev2`) is present
 /// - rejects existing symlinks or directories via `symlink_metadata`
 pub fn validate_export_dxf_path(path: &Path) -> Result<PathBuf> {
     let raw = path.to_string_lossy();
@@ -226,13 +250,18 @@ pub fn validate_export_dxf_path(path: &Path) -> Result<PathBuf> {
         Ok(())
     };
     check_meta(path)?;
-    let resolved = match path.extension().and_then(|e| e.to_str()) {
-        None => path.with_extension("dxf"),
+    let resolved = match path.extension() {
+        None => append_dxf_extension(path),
         Some(ext) if ext.eq_ignore_ascii_case("dxf") => path.to_path_buf(),
         Some(ext) => {
-            return Err(PccError::InvalidData(format!(
-                "Export DXF path must end with .dxf (got .{ext})"
-            )));
+            if let Some(ext_str) = ext.to_str() {
+                if REJECTED_EXPORT_EXTENSIONS.contains(&ext_str.to_ascii_lowercase().as_str()) {
+                    return Err(PccError::InvalidData(format!(
+                        "Export DXF path must end with .dxf (got .{ext_str})"
+                    )));
+                }
+            }
+            append_dxf_extension(path)
         }
     };
     if resolved != path {
@@ -435,12 +464,27 @@ mod tests {
             validate_export_dxf_path(&no_ext).unwrap(),
             dir.join("survey_out.dxf")
         );
+        let dotted = dir.join("job.rev2");
+        assert_eq!(
+            validate_export_dxf_path(&dotted).unwrap(),
+            dir.join("job.rev2.dxf")
+        );
+        let multi_dot = dir.join("job.2026.12");
+        assert_eq!(
+            validate_export_dxf_path(&multi_dot).unwrap(),
+            dir.join("job.2026.12.dxf")
+        );
         let upper = dir.join("survey_out.DXF");
         assert_eq!(validate_export_dxf_path(&upper).unwrap(), upper);
 
         assert!(validate_export_dxf_path(Path::new("")).is_err());
         assert!(validate_export_dxf_path(&dir.join("bad\nname.dxf")).is_err());
-        assert!(validate_export_dxf_path(&dir.join("wrong.csv")).is_err());
+        for bad_ext in ["wrong.csv", "wrong.CSV", "scan.laz", "meta.json", "cad.dwg"] {
+            assert!(
+                validate_export_dxf_path(&dir.join(bad_ext)).is_err(),
+                "expected rejection for misleading extension {bad_ext}"
+            );
+        }
         assert!(validate_export_dxf_path(&dir).is_err());
 
         #[cfg(unix)]

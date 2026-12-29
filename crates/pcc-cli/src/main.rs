@@ -426,7 +426,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
                         "inputSchema": bug_report::mcp_input_schema()
                     },
-                    commands::set_units_tool_schema()
+                    {
+                        "name": "pcc_set_units",
+                        "description": "Override interpreted CRS label / source linear units (meters, us_ft, intl_ft, or 'auto'/null) and optional DXF export units ('same'/null to match source) without mutating raw source files. All fields are optional; omitted fields preserve their current values.",
+                        "inputSchema": commands::set_units_input_schema()
+                    }
                 ]
             }
         }),

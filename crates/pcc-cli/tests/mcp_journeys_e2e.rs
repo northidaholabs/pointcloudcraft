@@ -1808,3 +1808,28 @@ fn mcp_set_units_e2e_forwards_rpc_and_surfaces_errors() {
         "unexpected error text: {err_text}"
     );
 }
+
+#[test]
+fn mcp_set_units_schema_keys_match_handler_contract() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string(),
+    ];
+    let resps = run_mcp_session(&reqs, &[]);
+    assert_eq!(resps.len(), 1);
+    let tools = resps[0]["result"]["tools"].as_array().expect("tools array");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "pcc_set_units")
+        .expect("pcc_set_units in tools/list");
+    let schema_keys: BTreeSet<&str> = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("inputSchema.properties object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_keys: BTreeSet<&str> = pcc_core::SET_UNITS_PARAM_KEYS.into_iter().collect();
+    assert_eq!(
+        schema_keys, expected_keys,
+        "pcc_set_units schema keys must match handle_rpc_set_units keys"
+    );
+}
