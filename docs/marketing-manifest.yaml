@@ -150,3 +150,12 @@ features:
     required_terms:
       - "arbitrary.bearing|baseline"
       - "cross-section|profile"
+
+  - id: "gcp_checkshots_residuals"
+    pr: "#68"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "RMSE|NSSDA"
+      - "GCP|check-shot"
