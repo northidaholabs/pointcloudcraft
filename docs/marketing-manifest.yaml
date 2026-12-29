@@ -105,3 +105,12 @@ features:
     required_terms:
       - "multi-tile|tiles"
       - "input_tiles|provenance"
+
+  - id: "e57_point_cloud_import"
+    pr: "#65"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "\\.e57|E57"
+      - "multi-scan|ASTM"
