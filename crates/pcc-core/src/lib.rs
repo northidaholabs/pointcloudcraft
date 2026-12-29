@@ -9,6 +9,7 @@ pub mod control;
 pub mod copc;
 pub mod copilot;
 pub mod dxf;
+pub mod e57_io;
 pub mod edit;
 pub mod inventory;
 pub mod license;
@@ -67,6 +68,7 @@ pub use dxf::{
     feature_id_for_point, feature_id_for_polyline, DxfDocument, DxfPoint3d, DxfPolyline3d,
     FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, DXF_ACADVER, DXF_FORMAT_LABEL,
 };
+pub use e57_io::{load_e57_path, stream_from_e57_path, E57_DEFAULT_CRS_LABEL};
 pub use edit::{
     delete_polyline_vertex, find_nearest_same_layer_polyline, join_polylines, move_point,
     move_polyline_vertex, move_qa_flag, move_qa_polyline_vertex, reassign_polyline_layer,

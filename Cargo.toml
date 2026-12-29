@@ -23,6 +23,7 @@ description = "Free, cross-platform, AI-native spatial-to-CAD desktop workbench 
 bytemuck = { version = "1.21", features = ["derive"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
+e57 = "0.11.15"
 ed25519-dalek = "2"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
 egui = "0.31"

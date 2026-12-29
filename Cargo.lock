@@ -1145,6 +1145,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "e57"
+version = "0.11.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c2a99f740b1debac0d82d9072062660665b1fc066f5971e454f2a4e7db5893"
+dependencies = [
+ "roxmltree",
+]
+
+[[package]]
 name = "ecolor"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2924,6 +2933,7 @@ name = "pcc-cli"
 version = "0.6.0"
 dependencies = [
  "clap",
+ "e57",
  "las",
  "pcc-core",
  "serde",
@@ -2936,6 +2946,7 @@ version = "0.6.0"
 dependencies = [
  "bytemuck",
  "chacha20poly1305",
+ "e57",
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
@@ -3395,6 +3406,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
