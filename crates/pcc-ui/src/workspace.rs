@@ -99,6 +99,12 @@ pub(crate) struct WorkspaceState {
     pub(crate) feature_reviews: BTreeMap<String, FeatureReviewStatus>,
     #[serde(default)]
     pub(crate) custom_layers: Vec<String>,
+    #[serde(default)]
+    pub(crate) unit_override: Option<pcc_core::LinearUnit>,
+    #[serde(default)]
+    pub(crate) export_unit: Option<pcc_core::LinearUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) crs_label_override: Option<String>,
 }
 
 impl PccApp {
@@ -641,28 +647,6 @@ impl PccApp {
         Ok(())
     }
 
-    pub(crate) fn save_workspace_to_path(&self, path: &std::path::Path) -> Result<(), String> {
-        Self::validate_workspace_path(path)?;
-        let ws = WorkspaceState {
-            version: 1,
-            source_path: self.cloud.source_path.clone(),
-            camera_target: self.camera.target.to_array(),
-            camera_distance: self.camera.distance,
-            camera_yaw: self.camera.yaw,
-            camera_pitch: self.camera.pitch,
-            class_mask: self.class_mask,
-            show_grid: self.show_grid,
-            overlay_hidden_layers: self.overlay_hidden_layers.clone(),
-            qa_queue: self.qa_queue.clone(),
-            drafted_polylines: self.drafted_polylines.clone(),
-            added_points: self.added_points.clone(),
-            feature_reviews: self.feature_reviews.clone(),
-            custom_layers: self.custom_layers.clone(),
-        };
-        let body = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
-        std::fs::write(path, body).map_err(|e| format!("Failed to write workspace: {}", e))
-    }
-
     pub(crate) fn apply_workspace_state(
         &mut self,
         ws: WorkspaceState,
@@ -674,6 +658,8 @@ impl PccApp {
         {
             return Err("Invalid workspace: camera fields must be finite numbers".into());
         }
+        let validated_crs_label =
+            Self::validate_workspace_crs_label(ws.crs_label_override.as_deref())?;
         let norm = |p: &Option<PathBuf>| -> Option<PathBuf> {
             p.as_ref()
                 .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
@@ -750,6 +736,7 @@ impl PccApp {
         self.draft_active.clear();
         self.inline_edit.clear_active_tools();
         self.draft_closed = false;
+        self.apply_unit_settings(ws.unit_override, ws.export_unit, validated_crs_label);
         self.refresh_lines();
         Ok(ws)
     }
@@ -808,6 +795,9 @@ mod tests {
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             custom_layers: Vec::new(),
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
         };
         assert!(app.apply_workspace_state(ws_bad_layer).is_err());
 
@@ -830,6 +820,9 @@ mod tests {
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             custom_layers: Vec::new(),
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
         };
         assert!(app.apply_workspace_state(ws_short_verts).is_err());
 
@@ -860,6 +853,9 @@ mod tests {
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             custom_layers: Vec::new(),
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
         };
         assert!(app.apply_workspace_state(ws_bad_qa_layer).is_err());
     }
@@ -1189,6 +1185,9 @@ mod tests {
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             custom_layers: Vec::new(),
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
         };
         app.apply_workspace_state(ws).unwrap();
         // Undo immediately after workspace load must be a no-op (never leaves mixed camera/draft state).
@@ -1256,6 +1255,9 @@ mod tests {
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             custom_layers: vec!["BAD LAYER".into()],
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
         };
         assert!(app2.apply_workspace_state(ws_bad).is_err());
     }

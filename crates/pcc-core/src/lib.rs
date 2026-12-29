@@ -31,6 +31,7 @@ pub mod sensor_profile;
 pub mod sor;
 pub mod topo_head;
 pub mod tzf;
+pub mod units;
 pub mod x9;
 
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
@@ -166,6 +167,14 @@ pub use topo_head::{
 pub use tzf::{
     build_point_cloud_from_world_points, decode_tzf_points_world, load_tzf_bytes, load_tzf_path,
     tzf_crs_info, TZF_CRS_LABEL,
+};
+pub use units::{
+    convert_scale_factor, parse_linear_unit, try_scale_dxf_document, validate_crs_label,
+    validate_export_dxf_path, write_file_atomic, LinearUnit, ERR_EMPTY_DXF_EXPORT,
+    ERR_INVALID_CRS_LABEL, ERR_INVALID_EXPORT_UNITS, ERR_INVALID_LINEAR_UNIT_PREFIX,
+    ERR_INVALID_SOURCE_UNITS, ERR_NON_FINITE_SCALE, ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT,
+    INTL_FT_TO_M, MAX_CRS_LABEL_LEN, SET_UNITS_PARAM_CRS_LABEL, SET_UNITS_PARAM_EXPORT,
+    SET_UNITS_PARAM_KEYS, SET_UNITS_PARAM_SOURCE, US_FT_TO_M,
 };
 pub use x9::{
     download_x9_scan_tzf, fetch_x9_mission, fetch_x9_next_station_plan, fetch_x9_projects,

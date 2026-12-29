@@ -1,4 +1,6 @@
-use crate::{CrsInfo, PccError, PointCloud, ReceiptTileInput, Result, DXF_FORMAT_LABEL};
+use crate::{
+    CloudBounds, CrsInfo, PccError, PointCloud, ReceiptTileInput, Result, DXF_FORMAT_LABEL,
+};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -191,6 +193,8 @@ pub struct Receipt {
     pub input_sha256: Option<String>,
     pub crs: CrsInfo,
     pub origin_world: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<CloudBounds>,
     pub parameters: ExportParameters,
     pub output_dxf: String,
     pub output_sha256: String,
@@ -393,6 +397,7 @@ impl Receipt {
             input_sha256,
             crs: cloud.crs.clone(),
             origin_world: cloud.origin_world.to_array(),
+            bounds: Some(cloud.bounds.clone()),
             parameters: ExportParameters {
                 dxf_format: DXF_FORMAT_LABEL.into(),
                 is_demo: cloud.is_demo,

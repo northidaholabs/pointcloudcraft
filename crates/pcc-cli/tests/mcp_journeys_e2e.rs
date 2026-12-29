@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 28, "expected exactly 28 MCP tools");
+    assert_eq!(tools.len(), 29, "expected exactly 29 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -177,6 +177,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_export_survey",
         "pcc_load_gcp",
         "pcc_report_bug",
+        "pcc_set_units",
     ]
     .into_iter()
     .collect();
@@ -1660,4 +1661,175 @@ fn cli_gcp_check_class_mask_and_ground_only_filter_high_veg() {
     assert!(!conflict.status.success());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_set_units_e2e_forwards_rpc_and_surfaces_errors() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let rt_dir = std::env::temp_dir().join(format!(
+        "pcc_mcp_set_units_rt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&rt_dir).expect("create runtime dir");
+    let token_path = rt_dir.join("pointcloudcraft.token");
+    let token = pcc_core::write_control_token_to_path(&token_path).expect("write token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control port");
+    let port = listener.local_addr().expect("local addr").port();
+
+    // Pure forwarding/echo mock: does NOT reimplement pcc.set_units validation logic.
+    // Real validation against ERR_INVALID_EXPORT_UNITS / ERR_INVALID_SOURCE_UNITS is
+    // verified directly against PccApp::handle_control_rpc in pcc-ui unit tests.
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc req");
+            assert_eq!(req["token"].as_str(), Some(token.as_str()));
+            let method = req["method"].as_str().unwrap_or("").to_string();
+            let params = req["params"].clone();
+            seen.push((method.clone(), params.clone()));
+
+            let resp = if idx == 0 {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "echoed_method": method,
+                        "echoed_params": params
+                    }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {
+                        "code": -32602,
+                        "message": pcc_core::ERR_INVALID_EXPORT_UNITS
+                    }
+                })
+            };
+            writeln!(stream, "{resp}").expect("write rpc resp");
+            stream.flush().expect("flush rpc resp");
+        }
+        seen
+    });
+
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .env("PCC_CONTROL_PORT", port.to_string());
+    let mut child = cmd.spawn().expect("spawn pcc mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("mcp stdin");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "pcc_set_units",
+                    "arguments": {
+                        "source_units": "us_ft",
+                        "export_units": "meters",
+                        "crs_label": "EPSG:2243"
+                    }
+                }
+            })
+        )
+        .expect("write valid call");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "pcc_set_units",
+                    "arguments": { "export_units": "invalid_unit" }
+                }
+            })
+        )
+        .expect("write error-forwarding call");
+        stdin.flush().expect("flush");
+    }
+
+    let out = child.wait_with_output().expect("wait pcc mcp");
+    let seen = server.join().expect("mock server thread");
+    drop(std::fs::remove_dir_all(&rt_dir));
+    assert!(out.status.success());
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, "pcc.set_units");
+    assert_eq!(
+        seen[0].1,
+        json!({
+            "source_units": "us_ft",
+            "export_units": "meters",
+            "crs_label": "EPSG:2243"
+        })
+    );
+    assert_eq!(seen[1].0, "pcc.set_units");
+    assert_eq!(seen[1].1, json!({ "export_units": "invalid_unit" }));
+
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(resps.len(), 2);
+
+    assert!(resps[0]["result"]["isError"].is_null());
+    let ok_payload: Value =
+        serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_payload["echoed_method"], "pcc.set_units");
+    assert_eq!(ok_payload["echoed_params"], seen[0].1);
+
+    assert_eq!(resps[1]["result"]["isError"], true);
+    let err_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains(pcc_core::ERR_INVALID_EXPORT_UNITS),
+        "unexpected error text: {err_text}"
+    );
+}
+
+#[test]
+fn mcp_set_units_schema_keys_match_handler_contract() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string(),
+    ];
+    let resps = run_mcp_session(&reqs, &[]);
+    assert_eq!(resps.len(), 1);
+    let tools = resps[0]["result"]["tools"].as_array().expect("tools array");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "pcc_set_units")
+        .expect("pcc_set_units in tools/list");
+    let schema_keys: BTreeSet<&str> = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("inputSchema.properties object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_keys: BTreeSet<&str> = pcc_core::SET_UNITS_PARAM_KEYS.into_iter().collect();
+    assert_eq!(
+        schema_keys, expected_keys,
+        "pcc_set_units schema keys must match handle_rpc_set_units keys"
+    );
 }

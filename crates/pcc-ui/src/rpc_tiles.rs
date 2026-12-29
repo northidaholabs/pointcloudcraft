@@ -451,6 +451,10 @@ mod tests {
 
         // Verify the real export helper (`start_background_export` -> `build_and_write_with_tiles`)
         // records ALL tile hashes and omits misleading single tile-0 top-level `input_sha256`.
+        app.added_points.push(pcc_core::DxfPoint3d {
+            layer: "POLE".into(),
+            pos: [500_200.0, 4_500_000.0, 650.5],
+        });
         let dxf = dir.join("composite.dxf");
         let rec_path = dir.join("composite.receipt.json");
         app.start_background_export(dxf.clone());

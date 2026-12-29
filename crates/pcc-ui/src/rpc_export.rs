@@ -174,6 +174,8 @@ impl PccApp {
             Vec::new()
         };
         let gcp_summary = self.gcp.report.as_ref().map(|r| r.summary.clone());
+        let source_unit = self.units.effective_source_unit();
+        let target_export_unit = self.units.export_unit;
         let (status_tx, status_rx) = mpsc::channel();
         self.export_rx = Some(status_rx);
         self.status_msg = format!(
@@ -199,6 +201,8 @@ impl PccApp {
                 prep.include_polyline_vertices,
                 &input_tiles,
                 gcp_summary.as_ref(),
+                source_unit,
+                target_export_unit,
             );
             let status_res = res
                 .as_ref()
@@ -253,6 +257,8 @@ impl PccApp {
             prep.include_polyline_vertices,
             &input_tiles,
             self.gcp.report.as_ref().map(|r| &r.summary),
+            self.units.effective_source_unit(),
+            self.units.export_unit,
         );
         if let Ok((count, ref receipt_path, _)) = res {
             self.exported_once = true;
