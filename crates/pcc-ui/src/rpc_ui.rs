@@ -256,12 +256,15 @@ impl PccApp {
         }
         if parsed_reset_mask == Some(true) {
             self.class_mask = u32::MAX;
+            self.sync_gcp_class_mask();
         }
         if let Some(bits) = parsed_solo_bits {
             self.class_mask = bits;
+            self.sync_gcp_class_mask();
         }
         if let Some(bits) = parsed_toggle_bits {
             self.class_mask ^= bits;
+            self.sync_gcp_class_mask();
         }
         if let Some([w, h]) = parsed_window_size {
             self.window_size = [w, h];

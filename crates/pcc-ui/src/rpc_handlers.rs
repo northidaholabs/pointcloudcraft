@@ -94,10 +94,7 @@ impl PccApp {
                 }
                 ok(state)
             }
-            "pcc.audit" => {
-                let audit = audit_scan(&self.cloud);
-                ok(serde_json::to_value(audit).unwrap_or(Value::Null))
-            }
+            "pcc.audit" => ok(serde_json::to_value(audit_scan(&self.cloud)).unwrap_or(Value::Null)),
             "pcc.open" => {
                 if params.get("demo").and_then(|v| v.as_bool()) == Some(true) {
                     self.execute_command("demo");
@@ -401,6 +398,7 @@ impl PccApp {
             "pcc.save_workspace" => self.handle_rpc_save_workspace(id, params),
             "pcc.load_workspace" => self.handle_rpc_load_workspace(id, params),
             "pcc.export_survey" => self.handle_rpc_export_survey(id, params),
+            "pcc.load_gcp" => self.handle_rpc_load_gcp(id, params),
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),
             "pcc.adapt" => self.handle_rpc_adapt(id, params),

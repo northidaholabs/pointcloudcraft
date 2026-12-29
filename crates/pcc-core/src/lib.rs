@@ -12,6 +12,8 @@ pub mod dxf;
 pub mod e57_io;
 pub mod edit;
 pub mod export;
+pub mod gcp;
+mod gcp_export;
 pub mod inventory;
 pub mod license;
 pub mod measure;
@@ -83,6 +85,16 @@ pub use export::{
     write_export_receipt_with_meta, CsvCoordOrder, ExportReceiptMeta, SurveyExportFormat,
     DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
+pub use gcp::{
+    evaluate_gcps, evaluate_gcps_with_tolerance, parse_gcp_csv, parse_gcp_csv_str,
+    validate_gcp_input_path, validate_gcp_output_path, validate_gcp_params, write_gcp_report_csv,
+    write_gcp_report_json, GcpCoordOrder, GcpPoint, GcpReport, GcpResidual, GcpSummary,
+    DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER, GCP_ERR_CONTROL_CHARS,
+    GCP_ERR_CSV_EXT, GCP_ERR_EMPTY_FILE, GCP_ERR_EMPTY_PATH, GCP_ERR_EMPTY_REPORT,
+    GCP_ERR_INPUT_EXT, GCP_ERR_INVALID_ORDER, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
+    GCP_ERR_JSON_EXT, GCP_ERR_SYMLINK, MAX_GCP_SEARCH_RADIUS, MIN_GCP_SEARCH_RADIUS,
+    NSSDA_Z_95_FACTOR,
+};
 pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,
     ProcessedInventory, ProcessedRunRecord,
@@ -134,7 +146,7 @@ pub use nilm::{
     verify_feature_spec_hash, verify_sha256_bytes, NILM_FORMAT_V1, NILM_HEADER_LEN, NILM_MAGIC,
     NILM_NONCE_LEN, NILM_TAG_LEN,
 };
-pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+pub use qa::{sha256_file, ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
 pub use section::{normalize_azimuth_deg, SectionAlignment};
 pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,

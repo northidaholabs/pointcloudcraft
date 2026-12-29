@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 27, "expected exactly 27 MCP tools");
+    assert_eq!(tools.len(), 28, "expected exactly 28 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -175,6 +175,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_x9_status",
         "pcc_x9_sync",
         "pcc_export_survey",
+        "pcc_load_gcp",
         "pcc_report_bug",
     ]
     .into_iter()
@@ -1292,4 +1293,371 @@ fn mcp_profile_section_tool_routes_and_fails_closed_without_live_window() {
         .as_str()
         .unwrap_or("");
     assert!(!msg.trim().is_empty());
+}
+
+#[test]
+fn cli_gcp_check_computes_residuals_exports_reports_and_rejects_bad_paths() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_gcp_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let las_path = dir.join("site.las");
+    let (min_w, _max_w, _pts) = write_synthetic_epsg2243_usft_las(&las_path);
+
+    // At (min_w[0] + 2.0, min_w[1] + 2.0), synthetic surface z is min_w[2] + 4 * 0.02 = min_w[2] + 0.08.
+    // Putting GCP check-shot Z = min_w[2] + 0.03 yields exact dz = +0.05.
+    let gcp_csv = dir.join("checkshots.csv");
+    std::fs::write(
+        &gcp_csv,
+        format!(
+            "id,easting,northing,z,desc\nCS-1,{:.3},{:.3},{:.3},Check A\nCS-2,{:.3},{:.3},{:.3},Check B\n",
+            min_w[0] + 2.0,
+            min_w[1] + 2.0,
+            min_w[2] + 0.03,
+            min_w[0] + 2.0,
+            min_w[1] + 5.0,
+            min_w[2] + 0.03
+        ),
+    )
+    .unwrap();
+
+    let out_csv = dir.join("residuals_out");
+    let out_json = dir.join("residuals_out");
+    let out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--order",
+            "auto",
+            "--radius",
+            "0.2",
+            "--tolerance",
+            "0.05",
+            "--out-csv",
+            &out_csv.to_string_lossy(),
+            "--out-json",
+            &out_json.to_string_lossy(),
+        ])
+        .output()
+        .expect("run pcc gcp-check");
+    assert!(
+        out.status.success(),
+        "pcc gcp-check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("parse gcp-check JSON");
+    assert_eq!(report["summary"]["count"], 2);
+    assert_eq!(report["summary"]["matched"], 2);
+    let mean_dz = report["summary"]["mean_dz"].as_f64().unwrap();
+    let std_dz = report["summary"]["std_dz"].as_f64().unwrap();
+    let rmse_z = report["summary"]["rmse_z"].as_f64().unwrap();
+    let nssda = report["summary"]["nssda_95_z"].as_f64().unwrap();
+    assert!((mean_dz - 0.05).abs() < 1e-3, "mean_dz={mean_dz}");
+    assert!(std_dz.abs() < 1e-3, "std_dz={std_dz}");
+    assert!((rmse_z - 0.05).abs() < 1e-3, "rmse_z={rmse_z}");
+    assert!((nssda - 0.098).abs() < 2e-3, "nssda={nssda}");
+    assert!(dir.join("residuals_out.csv").is_file());
+    assert!(dir.join("residuals_out.json").is_file());
+
+    // Invalid extension must fail cleanly with shared error constant.
+    let bad = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &dir.join("bad.json").to_string_lossy(),
+        ])
+        .output()
+        .expect("run bad gcp-check");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains(pcc_core::GCP_ERR_INPUT_EXT),
+        "expected shared error constant in stderr, got: {}",
+        stderr
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_load_gcp_wires_exact_rpc_method_params_and_shared_errors() {
+    use std::io::{BufRead, BufReader};
+    use std::net::{SocketAddr, TcpListener};
+
+    let rt_dir = std::env::temp_dir().join(format!("pcc_mcp_gcp_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rt_dir);
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let token_path = rt_dir.join("pointcloudcraft.token");
+    std::fs::write(&token_path, "gcp-wire-test-token").unwrap();
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "pcc.load_gcp");
+            assert_eq!(req["token"], "gcp-wire-test-token");
+            let path = req["params"]["path"].as_str().unwrap().to_string();
+            let resp = if path.ends_with(".csv") {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "loaded": true,
+                        "path": path,
+                        "summary": { "count": 1, "matched": 1, "mean_dz": 0.05, "rmse_z": 0.05, "nssda_95_z": 0.098 }
+                    }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32602, "message": pcc_core::GCP_ERR_INPUT_EXT }
+                })
+            };
+            seen.push(req);
+            writeln!(stream, "{}", resp).unwrap();
+            stream.flush().unwrap();
+        }
+        seen
+    });
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_load_gcp",
+                "arguments": {
+                    "path": "/tmp/checkshots.csv",
+                    "order": "penzd",
+                    "search_radius": 0.75,
+                    "tolerance": 0.04
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_load_gcp",
+                "arguments": { "path": "/tmp/checkshots.json" }
+            }
+        })
+        .to_string(),
+    ];
+
+    let port_str = port.to_string();
+    let rt_str = rt_dir.display().to_string();
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &rt_str)
+        .env("PCC_CONTROL_PORT", &port_str);
+    let mut child = cmd.spawn().unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for l in &reqs {
+            writeln!(stdin, "{}", l).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let seen = server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
+
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["params"]["order"], "penzd");
+    assert_eq!(seen[0]["params"]["search_radius"], 0.75);
+    assert_eq!(seen[0]["params"]["tolerance"], 0.04);
+
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 2);
+    assert!(resps[0]["result"]["isError"].is_null());
+    assert!(resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"nssda_95_z\": 0.098"));
+    assert_eq!(resps[1]["result"]["isError"], json!(true));
+    assert!(resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(pcc_core::GCP_ERR_INPUT_EXT));
+}
+
+#[test]
+fn cli_gcp_check_class_mask_and_ground_only_filter_high_veg() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_gcp_mask_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ox = 500_000.0_f64;
+    let oy = 4_500_000.0_f64;
+    let oz = 600.0_f64;
+    let las_path = dir.join("veg_site.las");
+
+    let mut builder = las::Builder::from((1, 2));
+    builder.point_format = las::point::Format::new(0).expect("LAS point format 0");
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: ox,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: oy,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: oz,
+        },
+    };
+    let header = builder.into_header().expect("LAS header");
+    let mut writer = las::Writer::from_path(&las_path, header).expect("LAS writer");
+
+    // 1 Ground point (Class 2) at z = oz, and 3 High Vegetation points (Class 5) at z = oz + 5.0
+    // so the unfiltered median is oz + 5.0 while the masked median is oz.
+    let mut add_pt = |dx: f64, dy: f64, dz: f64, cls: u8| {
+        let p = las::Point {
+            x: ox + dx,
+            y: oy + dy,
+            z: oz + dz,
+            classification: las::point::Classification::new(cls).expect("valid ASPRS class"),
+            ..Default::default()
+        };
+        writer.write_point(p).expect("write LAS point");
+    };
+    add_pt(2.0, 2.0, 0.0, 2);
+    add_pt(2.01, 2.0, 5.0, 5);
+    add_pt(1.99, 2.0, 5.0, 5);
+    add_pt(2.0, 2.01, 5.0, 5);
+    writer.close().expect("close LAS writer");
+
+    let gcp_csv = dir.join("check.csv");
+    std::fs::write(
+        &gcp_csv,
+        format!(
+            "id,easting,northing,z,desc\nC1,{:.3},{:.3},{:.3},GroundShot\n",
+            ox + 2.0,
+            oy + 2.0,
+            oz
+        ),
+    )
+    .unwrap();
+    let expected_sha = pcc_core::sha256_file(&gcp_csv).unwrap();
+
+    // Unfiltered default (u32::MAX) hits the 3 High Vegetation points -> cloud_z ~= oz + 5.0.
+    let all_out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--radius",
+            "0.5",
+        ])
+        .output()
+        .expect("run unfiltered gcp-check");
+    assert!(
+        all_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_rep: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    let all_z = all_rep["residuals"][0]["cloud_z"].as_f64().unwrap();
+    assert!(
+        (all_z - (oz + 5.0)).abs() < 1e-2,
+        "expected high-veg cloud_z, got {all_z}"
+    );
+    assert_eq!(all_rep["summary"]["class_mask"], u32::MAX);
+    assert_eq!(all_rep["summary"]["source_sha256"], expected_sha);
+    assert_eq!(all_rep["summary"]["coord_order"], "auto");
+
+    // --ground-only restricts to ASPRS Ground (2) + Road Surface (11) -> cloud_z ~= oz.
+    let gnd_out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--radius",
+            "0.5",
+            "--ground-only",
+        ])
+        .output()
+        .expect("run --ground-only gcp-check");
+    assert!(
+        gnd_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gnd_out.stderr)
+    );
+    let gnd_rep: Value = serde_json::from_slice(&gnd_out.stdout).unwrap();
+    let gnd_z = gnd_rep["residuals"][0]["cloud_z"].as_f64().unwrap();
+    assert!(
+        (gnd_z - oz).abs() < 1e-2,
+        "expected ground cloud_z, got {gnd_z}"
+    );
+    assert_eq!(gnd_rep["summary"]["class_mask"], (1u32 << 2) | (1u32 << 11));
+
+    // Explicit --class-mask 4 (Class 2 only) also excludes Class 5 high vegetation.
+    let mask_out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--radius",
+            "0.5",
+            "--class-mask",
+            "4",
+        ])
+        .output()
+        .expect("run --class-mask gcp-check");
+    assert!(
+        mask_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mask_out.stderr)
+    );
+    let mask_rep: Value = serde_json::from_slice(&mask_out.stdout).unwrap();
+    let mask_z = mask_rep["residuals"][0]["cloud_z"].as_f64().unwrap();
+    assert!(
+        (mask_z - oz).abs() < 1e-2,
+        "expected masked cloud_z, got {mask_z}"
+    );
+    assert_eq!(mask_rep["summary"]["class_mask"], 4);
+
+    // Passing both --ground-only and --class-mask fails cleanly.
+    let conflict = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--ground-only",
+            "--class-mask",
+            "4",
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert!(!conflict.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

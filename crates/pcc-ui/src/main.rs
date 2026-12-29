@@ -13,6 +13,7 @@ mod profile_dxf;
 mod profile_rpc;
 mod rpc_actions;
 mod rpc_export;
+mod rpc_gcp;
 mod rpc_handlers;
 mod rpc_tiles;
 mod rpc_ui;
@@ -119,6 +120,7 @@ struct PccApp {
     local_adapt: LocalAdaptState,
     native_ai: native_bridge::NativeAiState,
     x9_scanner: x9_bridge::X9ScannerState,
+    gcp: panels::gcp_panel::GcpPanelState,
     narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
     narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
@@ -296,6 +298,7 @@ impl PccApp {
             local_adapt: LocalAdaptState::default(),
             native_ai: native_bridge::NativeAiState::detect(),
             x9_scanner: x9_bridge::X9ScannerState::default(),
+            gcp: panels::gcp_panel::GcpPanelState::default(),
             narrow_ai_rx: None,
             narrow_ai_cancel: None,
             narrow_ai_started: None,
@@ -381,6 +384,7 @@ impl eframe::App for PccApp {
 
         self.poll_file_dialogs();
         self.poll_workspace_and_dxf_dialogs();
+        self.poll_gcp_dialogs();
         self.poll_background_load();
         self.poll_background_export();
         self.poll_background_profile();
@@ -539,6 +543,7 @@ impl eframe::App for PccApp {
         // Connect AI Agent (MCP) Modal & X9 Scanner 3D Cockpit
         self.draw_mcp_connect_window(ctx);
         self.draw_x9_scanner_window(ctx);
+        self.draw_gcp_window(ctx);
 
         // Cmd/Ctrl+K Unified Command Palette & AI Copilot
         self.draw_command_palette(ctx);
@@ -663,6 +668,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         local_adapt: LocalAdaptState::default(),
         native_ai: native_bridge::NativeAiState::default(),
         x9_scanner: x9_bridge::X9ScannerState::default(),
+        gcp: panels::gcp_panel::GcpPanelState::default(),
         narrow_ai_rx: None,
         narrow_ai_cancel: None,
         narrow_ai_started: None,

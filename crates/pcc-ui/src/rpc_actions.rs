@@ -453,6 +453,7 @@ impl PccApp {
         }
         if let Some(mask) = parsed_class_mask {
             self.class_mask = mask;
+            self.sync_gcp_class_mask();
         }
         if let Some(gr) = parsed_ground_road {
             self.class_mask = if gr {

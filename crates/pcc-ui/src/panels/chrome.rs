@@ -164,6 +164,15 @@ impl PccApp {
                                 }
                             }
                             if ui
+                                .add(theme::pill_button("GCP", self.gcp.show_window))
+                                .on_hover_text(
+                                    "GCP Check-Shots & Vertical Residuals (PNEZD / PENZD CSV)",
+                                )
+                                .clicked()
+                            {
+                                self.gcp.show_window = !self.gcp.show_window;
+                            }
+                            if ui
                                 .add(theme::pill_button("Copilot", self.show_copilot))
                                 .on_hover_text(
                                     "Toggle local-first Foundation LLM Copilot (Cmd/Ctrl+I)",
@@ -297,10 +306,12 @@ impl PccApp {
                         ui.horizontal(|ui| {
                             if ui.small_button("Show All").clicked() {
                                 self.class_mask = u32::MAX;
+                                self.sync_gcp_class_mask();
                             }
                             if self.class_counts[2] > 0 && ui.small_button("Ground Only").clicked()
                             {
                                 self.class_mask = 1u32 << 2;
+                                self.sync_gcp_class_mask();
                             }
                             if (self.class_counts[2] > 0 || self.class_counts[11] > 0)
                                 && ui.small_button("Ground+Road").clicked()
@@ -319,6 +330,7 @@ impl PccApp {
                         });
                         ui.separator();
                         let mut any_shown = false;
+                        let mut mask_changed = false;
                         for (code, &count) in self.class_counts.iter().enumerate() {
                             if count == 0 {
                                 continue;
@@ -338,7 +350,11 @@ impl PccApp {
                                 } else {
                                     self.class_mask &= !bit;
                                 }
+                                mask_changed = true;
                             }
+                        }
+                        if mask_changed {
+                            self.sync_gcp_class_mask();
                         }
                         if !any_shown {
                             ui.label(

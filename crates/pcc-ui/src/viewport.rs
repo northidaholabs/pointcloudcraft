@@ -603,6 +603,29 @@ pub(crate) const DRAFT_LAYERS: &[&str] =
 
 pub(crate) const DROP_POINT_LAYERS: &[&str] = &["POLE", "SIGN", "UTILITY"];
 
+/// Color-code 3D check-shot pins by vertical residual magnitude relative to `tolerance`:
+/// emerald (`|dz| <= tol`), amber (`<= 2*tol`), rose (`> 2*tol`), muted (no match).
+pub(crate) fn gcp_pin_color(dz: Option<f64>, tolerance: f64) -> egui::Color32 {
+    let Some(d) = dz else {
+        return crate::theme::TEXT_MUTED;
+    };
+    let ad = d.abs();
+    let tol = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        pcc_core::DEFAULT_GCP_TOLERANCE
+    };
+    if !ad.is_finite() {
+        crate::theme::TEXT_MUTED
+    } else if ad <= tol {
+        crate::theme::ACCENT_EMERALD
+    } else if ad <= tol * 2.0 {
+        crate::theme::ACCENT_AMBER
+    } else {
+        crate::theme::ACCENT_ROSE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,5 +973,25 @@ mod tests {
             None,
         );
         assert!(lines_ov_closed.len() > lines_ov_open.len());
+    }
+
+    #[test]
+    fn gcp_pin_color_maps_residual_thresholds() {
+        assert_eq!(gcp_pin_color(None, 0.05), crate::theme::TEXT_MUTED);
+        assert_eq!(
+            gcp_pin_color(Some(0.05), 0.05),
+            crate::theme::ACCENT_EMERALD
+        );
+        assert_eq!(
+            gcp_pin_color(Some(-0.04), 0.05),
+            crate::theme::ACCENT_EMERALD
+        );
+        assert_eq!(gcp_pin_color(Some(0.08), 0.05), crate::theme::ACCENT_AMBER);
+        assert_eq!(gcp_pin_color(Some(0.10), 0.05), crate::theme::ACCENT_AMBER);
+        assert_eq!(gcp_pin_color(Some(-0.12), 0.05), crate::theme::ACCENT_ROSE);
+        assert_eq!(
+            gcp_pin_color(Some(f64::NAN), 0.05),
+            crate::theme::TEXT_MUTED
+        );
     }
 }

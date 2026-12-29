@@ -342,6 +342,7 @@ impl PccApp {
                             }
                         }
                     }
+                    self.draw_3d_gcp_pins(ui, rect);
                 }
 
                 if hovering_files {
@@ -393,6 +394,7 @@ impl PccApp {
                                             .clicked()
                                         {
                                             self.class_mask = u32::MAX;
+                                            self.sync_gcp_class_mask();
                                         }
                                     });
                                 });

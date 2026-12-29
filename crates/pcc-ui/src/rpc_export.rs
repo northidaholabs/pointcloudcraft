@@ -173,6 +173,7 @@ impl PccApp {
         } else {
             Vec::new()
         };
+        let gcp_summary = self.gcp.report.as_ref().map(|r| r.summary.clone());
         let (status_tx, status_rx) = mpsc::channel();
         self.export_rx = Some(status_rx);
         self.status_msg = format!(
@@ -197,6 +198,7 @@ impl PccApp {
                 prep.slice_bounds,
                 prep.include_polyline_vertices,
                 &input_tiles,
+                gcp_summary.as_ref(),
             );
             let status_res = res
                 .as_ref()
@@ -250,6 +252,7 @@ impl PccApp {
             prep.slice_bounds,
             prep.include_polyline_vertices,
             &input_tiles,
+            self.gcp.report.as_ref().map(|r| &r.summary),
         );
         if let Ok((count, ref receipt_path, _)) = res {
             self.exported_once = true;
@@ -710,5 +713,41 @@ mod tests {
         assert_eq!(rec.class_mask, Some(1u32 << 2));
         let _ = std::fs::remove_file(&laz_out);
         let _ = std::fs::remove_file(&rec_path);
+    }
+
+    #[test]
+    fn rpc_export_survey_preserves_gcp_summary_in_receipt() {
+        let mut app = test_app(false);
+        app.cloud = PointCloud::demo_corridor();
+        let o = app.cloud.origin_world;
+        let dir = tmp_out("gcp_receipt_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("checkshots.csv");
+        std::fs::write(
+            &csv_path,
+            format!(
+                "id,easting,northing,z,desc\nCS1,{},{},{},Center\n",
+                o.x, o.y, o.z
+            ),
+        )
+        .unwrap();
+        let report = app
+            .load_gcp_from_path(&csv_path, pcc_core::GcpCoordOrder::Auto, 2.0, 0.5)
+            .expect("load gcp");
+
+        let dxf_out = dir.join("with_gcp.dxf");
+        let resp = app
+            .handle_control_rpc(
+                json!(301),
+                "pcc.export_survey",
+                &json!({"format": "dxf", "path": dxf_out.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(resp["result"]["exported"], true);
+        let rec_path = PathBuf::from(resp["result"]["receipt_path"].as_str().unwrap());
+        let rec = Receipt::verify_file_for_dxf(&rec_path, &dxf_out).unwrap();
+        assert_eq!(rec.gcp_summary, Some(report.summary));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,7 @@ mod chrome;
 pub(crate) mod draft_controls;
 mod dxf_geometry;
 pub(crate) mod extract;
+pub(crate) mod gcp_panel;
 mod hud;
 pub(crate) mod inline_edit;
 pub(crate) mod inline_edit_rpc;

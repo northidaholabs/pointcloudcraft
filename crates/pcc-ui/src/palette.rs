@@ -33,6 +33,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "slice",
     "qa",
     "extract",
+    "gcp",
     "X9 Scanner",
     "Connect AI Agent (MCP)",
     "Processed History (Recent AI Runs)",
@@ -372,6 +373,8 @@ impl PccApp {
             self.show_narrow_ai = true;
             self.refresh_inventory();
             self.refresh_narrow_ai_health();
+        } else if c == "gcp" {
+            self.gcp.show_window = !self.gcp.show_window;
         } else if c == "x9 scanner" || c == "x9" || c == "scanner" {
             self.x9_scanner.show_window = true;
             if !self.x9_scanner.connected {
