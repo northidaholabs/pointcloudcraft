@@ -56,6 +56,35 @@ pub(crate) fn all_features_layout_heights(
     (list_h, Some(edit_h))
 }
 
+pub(crate) const QA_FLAGS_VERIFY_ROW_RESERVE: f32 = 40.0;
+pub(crate) const QA_FLAGS_ACTION_ROWS_RESERVE: f32 = 82.0;
+pub(crate) const QA_FLAGS_MODIFY_CARD_RESERVE: f32 = 160.0;
+pub(crate) const QA_FLAGS_MIN_LIST_H: f32 = 52.0;
+
+/// Compute `(list_scroll_h, optional_modify_scroll_h)` for the QA Flags tab.
+/// Keeps Verify/Reject and the inline Modify/Drag Vtx row visible even in compact viewports.
+pub(crate) fn qa_flags_layout_heights(
+    available_height: f32,
+    has_modify_bar: bool,
+    modify_open: bool,
+) -> (f32, Option<f32>) {
+    let actions_reserve = if has_modify_bar {
+        QA_FLAGS_ACTION_ROWS_RESERVE
+    } else {
+        QA_FLAGS_VERIFY_ROW_RESERVE
+    };
+    let body_h = (available_height - actions_reserve).max(0.0);
+    if !has_modify_bar || !modify_open {
+        return (body_h, None);
+    }
+    if body_h >= QA_FLAGS_MODIFY_CARD_RESERVE + QA_FLAGS_MIN_LIST_H {
+        return (body_h - QA_FLAGS_MODIFY_CARD_RESERVE, None);
+    }
+    let list_h = (body_h * 0.40).min(QA_FLAGS_MIN_LIST_H);
+    let modify_h = (body_h - list_h - 6.0).max(0.0);
+    (list_h, Some(modify_h))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MovePickTarget {
     QaFlag(usize),
@@ -311,7 +340,11 @@ impl PccApp {
         true
     }
 
-    pub(crate) fn draw_qa_inline_modify_bar(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw_qa_inline_modify_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        modify_scroll_h: Option<f32>,
+    ) {
         let Some(active_flag) = self.qa_queue.active().cloned() else {
             return;
         };
@@ -346,6 +379,26 @@ impl PccApp {
         if !self.inline_edit.modify_open {
             return;
         }
+        if let Some(max_h) = modify_scroll_h {
+            egui::ScrollArea::vertical()
+                .id_salt("pcc_qa_modify_scroll")
+                .max_height(max_h)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    self.draw_qa_inline_modify_card(ui, &active_flag, active_idx);
+                });
+        } else {
+            self.draw_qa_inline_modify_card(ui, &active_flag, active_idx);
+        }
+    }
+
+    fn draw_qa_inline_modify_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        active_flag: &pcc_core::QaFlag,
+        active_idx: usize,
+    ) {
         theme::card_frame(Some(theme::BORDER_CYAN_ACTIVE)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1108,5 +1161,34 @@ mod tests {
         assert!(list_h + edit_h <= 106.0 - ALL_FEATURES_ACTION_BAR_RESERVE + 1e-3);
         assert!(list_h > 0.0);
         assert!(edit_h > 0.0);
+    }
+
+    #[test]
+    fn qa_flags_layout_heights_handles_normal_compact_and_empty_states() {
+        // Normal height with modify open: no scroll wrapper needed on modify card.
+        let (list_h, mod_h) = qa_flags_layout_heights(360.0, true, true);
+        assert_eq!(mod_h, None);
+        assert!(
+            (list_h - (360.0 - QA_FLAGS_ACTION_ROWS_RESERVE - QA_FLAGS_MODIFY_CARD_RESERVE)).abs()
+                < 1e-4
+        );
+
+        // Compact height with modify closed: reserves both Verify/Reject and Modify/Drag Vtx rows.
+        let (list_h, mod_h) = qa_flags_layout_heights(120.0, true, false);
+        assert_eq!(mod_h, None);
+        assert!((list_h - (120.0 - QA_FLAGS_ACTION_ROWS_RESERVE)).abs() < 1e-4);
+
+        // Compact height with modify open: splits space so both list and modify card scroll.
+        let (list_h, mod_h) = qa_flags_layout_heights(160.0, true, true);
+        let body_h = 160.0 - QA_FLAGS_ACTION_ROWS_RESERVE;
+        let expected_list = (body_h * 0.40).min(QA_FLAGS_MIN_LIST_H);
+        let expected_mod = (body_h - expected_list - 6.0).max(0.0);
+        assert!((list_h - expected_list).abs() < 1e-4);
+        assert_eq!(mod_h, Some(expected_mod));
+
+        // No modify bar: only reserves the single Verify/Reject row.
+        let (list_h, mod_h) = qa_flags_layout_heights(100.0, false, true);
+        assert_eq!(mod_h, None);
+        assert!((list_h - (100.0 - QA_FLAGS_VERIFY_ROW_RESERVE)).abs() < 1e-4);
     }
 }

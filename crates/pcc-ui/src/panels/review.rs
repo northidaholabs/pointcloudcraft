@@ -258,17 +258,31 @@ impl PccApp {
                     ui.separator();
 
                     let mut clicked_idx = None;
-                    let mut visible_qa_count = 0usize;
-                    let footer_reserve = if self.inline_edit.modify_open {
-                        184.0
-                    } else {
-                        88.0
-                    };
-                    let scroll_h = (ui.available_height() - footer_reserve).max(72.0);
+                    let visible_qa_count = self
+                        .qa_queue
+                        .flags
+                        .iter()
+                        .filter(|f| {
+                            qa_flag_is_visible(
+                                f,
+                                &self.overlay_hidden_layers,
+                                self.qa_status_filter,
+                            )
+                        })
+                        .count();
+                    let can_act = qa_actions_enabled(visible_qa_count);
+                    let has_modify_bar = can_act && self.qa_queue.active().is_some();
+                    let (scroll_h, modify_scroll_h) =
+                        crate::panels::inline_edit::qa_flags_layout_heights(
+                            ui.available_height(),
+                            has_modify_bar,
+                            self.inline_edit.modify_open,
+                        );
                     let want_scroll = std::mem::take(&mut self.scroll_to_active_review);
                     egui::ScrollArea::vertical()
                         .id_salt("pcc_qa_scroll")
                         .max_height(scroll_h)
+                        .min_scrolled_height(0.0)
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
@@ -288,7 +302,6 @@ impl PccApp {
                                 ) {
                                     continue;
                                 }
-                                visible_qa_count += 1;
                                 let selected = idx == self.qa_queue.active_index;
                                 let (badge, color) = match flag.status {
                                     QaStatus::Pending => ("PENDING", theme::ACCENT_AMBER),
@@ -379,7 +392,6 @@ impl PccApp {
                     }
 
                     ui.separator();
-                    let can_act = qa_actions_enabled(visible_qa_count);
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -413,7 +425,7 @@ impl PccApp {
                         }
                     });
                     if can_act {
-                        self.draw_qa_inline_modify_bar(ui);
+                        self.draw_qa_inline_modify_bar(ui, modify_scroll_h);
                     }
                     self.draw_local_adapt_section(ui);
                 } else {
@@ -895,7 +907,9 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::apply_spatial_studio_theme(&ctx);
         ctx.enable_accesskit();
+        let mut qa_panel_top = 0.0;
         let mut qa_panel_bottom = size[1];
+        let mut qa_panel_left = size[0] - 320.0;
         let mut last_update = None;
         for _ in 0..2 {
             let input = egui::RawInput {
@@ -910,8 +924,11 @@ mod tests {
                 app.draw_status_bar(ctx);
                 app.draw_profile_panel(ctx);
                 app.draw_slicer_panel(ctx);
-                qa_panel_bottom = ctx.available_rect().bottom();
+                let avail = ctx.available_rect();
+                qa_panel_top = avail.top();
+                qa_panel_bottom = avail.bottom();
                 app.draw_review_panel(ctx);
+                qa_panel_left = ctx.available_rect().right();
             });
             last_update = out.platform_output.accesskit_update;
         }
@@ -921,7 +938,7 @@ mod tests {
         for (_id, node) in update.nodes {
             if node.role() == egui::accesskit::Role::Button {
                 if let (Some(label), Some(bounds)) = (node.label(), node.bounds()) {
-                    if bounds.x0 as f32 >= size[0] - 320.0 {
+                    if bounds.x0 as f32 >= qa_panel_left && bounds.y0 as f32 >= qa_panel_top {
                         bounds_map.insert(label.to_string(), bounds);
                     }
                 }
@@ -1037,6 +1054,96 @@ mod tests {
             assert!(
                 rect.y1 as f32 <= compact_bottom,
                 "button {label:?} bottom ({}) clipped below compact right panel bottom ({compact_bottom}) at 1280x720",
+                rect.y1
+            );
+        }
+    }
+
+    #[test]
+    fn qa_flags_modify_and_drag_vtx_stay_inside_right_panel_with_profile_at_1280x720() {
+        let mut app = test_app(false);
+        assert!(app.show_qa);
+        assert!(app.show_profile);
+        assert_eq!(app.review_tab, ReviewTab::QaFlags);
+        assert!(
+            app.qa_queue
+                .active()
+                .map(|f| f.polyline_local.len() >= 2)
+                .unwrap_or(false),
+            "expected active QA flag to have >= 2 polyline vertices so Drag Vtx renders"
+        );
+
+        let (qa_panel_bottom, buttons) = right_panel_button_bounds(&mut app, [1280.0, 720.0]);
+        for label in [
+            VERIFY_ACTION_LABEL,
+            "x Reject (R)",
+            "Modify (E)",
+            "Drag Vtx",
+        ] {
+            let rect = buttons.get(label).unwrap_or_else(|| {
+                panic!(
+                    "expected button {label:?} in right panel at 1280x720; got {:?}",
+                    buttons.keys().collect::<Vec<_>>()
+                )
+            });
+            assert!(
+                rect.y1 as f32 <= qa_panel_bottom,
+                "button {label:?} bottom ({}) clipped below right panel bottom ({qa_panel_bottom}) at 1280x720",
+                rect.y1
+            );
+        }
+
+        app.inline_edit.modify_open = true;
+        let (compact_open_bottom, compact_open_buttons) =
+            right_panel_button_bounds(&mut app, [1280.0, 720.0]);
+        for label in [
+            VERIFY_ACTION_LABEL,
+            "x Reject (R)",
+            "Modify (E)",
+            "Drag Vtx",
+        ] {
+            let rect = compact_open_buttons.get(label).unwrap_or_else(|| {
+                panic!(
+                    "expected button {label:?} with modify_open at 1280x720; got {:?}",
+                    compact_open_buttons.keys().collect::<Vec<_>>()
+                )
+            });
+            assert!(
+                rect.y1 as f32 <= compact_open_bottom,
+                "button {label:?} bottom ({}) clipped below right panel bottom ({compact_open_bottom}) with modify_open at 1280x720",
+                rect.y1
+            );
+        }
+
+        let (wide_bottom, wide_buttons) = right_panel_button_bounds(&mut app, [1600.0, 900.0]);
+        for label in [
+            VERIFY_ACTION_LABEL,
+            "x Reject (R)",
+            "Modify (E)",
+            "Drag Vtx",
+            "POLE",
+            "SIGN",
+            "SIGNAL",
+            "Pick on Cloud",
+            "0.05m",
+            "0.10m",
+            "0.25m",
+            "-X",
+            "+X",
+            "-Y",
+            "+Y",
+            "-Z",
+            "+Z",
+        ] {
+            let rect = wide_buttons.get(label).unwrap_or_else(|| {
+                panic!(
+                    "expected button {label:?} with modify_open at 1600x900; got {:?}",
+                    wide_buttons.keys().collect::<Vec<_>>()
+                )
+            });
+            assert!(
+                rect.y1 as f32 <= wide_bottom,
+                "button {label:?} bottom ({}) clipped below right panel bottom ({wide_bottom}) with modify_open at 1600x900",
                 rect.y1
             );
         }
