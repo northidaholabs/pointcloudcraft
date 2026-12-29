@@ -6,8 +6,13 @@ use serde::{Deserialize, Serialize};
 /// ASPRS classification code used for reversible fence hide/crop operations (Low Point / Noise).
 pub const FENCE_NOISE_CLASS: u8 = 7;
 
+/// Maximum number of vertices accepted in a single fence polygon.
+pub const MAX_FENCE_VERTICES: usize = 10_000;
+
 /// Shared error message constants used across `pcc-core`, `pcc-ui` RPC handlers, and MCP E2E tests.
 pub const ERR_FENCE_TOO_FEW_VERTICES: &str = "Fence polygon requires at least 3 vertices";
+pub const ERR_TOO_MANY_FENCE_VERTICES: &str =
+    "Fence polygon exceeds maximum vertex limit (10000 vertices)";
 pub const ERR_FENCE_NON_FINITE: &str = "Fence polygon coordinates must be finite numbers";
 pub const ERR_FENCE_INVALID_CLASS: &str = "Target ASPRS classification must be in 0..=31";
 pub const ERR_FENCE_INVALID_ACTION: &str =
@@ -20,6 +25,8 @@ pub const ERR_FENCE_MISSING_POLYGON: &str =
 pub const ERR_FENCE_LOADING: &str = "Cannot apply fence edit while a point cloud is loading";
 pub const ERR_FENCE_TOO_MANY_POINTS: &str =
     "Point cloud exceeds maximum fence index capacity (u32::MAX points)";
+pub const ERR_FENCE_UNDO_BUDGET_EXCEEDED: &str =
+    "Fence edit exceeds undo snapshot budget (64 MB max); narrow the fence or slice box";
 
 /// Compact per-point classification delta (8 bytes on all targets, half of `(usize, u8)` on 64-bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,22 +109,26 @@ pub fn point_in_polygon_2d(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
     inside
 }
 
-/// Apply a 2D world-XY polygon fence edit across `points` in parallel using `rayon`.
-///
-/// - Rejects polygons with `< 3` vertices, non-finite coordinates or origin, and classes `> 31`.
-/// - Respects `class_mask` (hidden ASPRS classes remain untouched).
-/// - Respects `slice_bounds` (points outside the active 3D slice box remain untouched).
-/// - Skips no-op edits where a point already carries the target class, so `deltas` is minimal.
-pub fn apply_world_xy_fence(
-    points: &mut [CloudPointGpu],
+#[derive(Clone, Copy)]
+struct FenceBounds {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+fn validate_fence_inputs(
+    points_len: usize,
     origin_world: DVec3,
     polygon_xy: &[[f64; 2]],
-    class_mask: u32,
     slice_bounds: Option<([f32; 3], [f32; 3])>,
     action: FenceAction,
-) -> Result<FenceEditResult> {
+) -> Result<(FenceBounds, u8)> {
     if polygon_xy.len() < 3 {
         return Err(PccError::InvalidData(ERR_FENCE_TOO_FEW_VERTICES.into()));
+    }
+    if polygon_xy.len() > MAX_FENCE_VERTICES {
+        return Err(PccError::InvalidData(ERR_TOO_MANY_FENCE_VERTICES.into()));
     }
     if !origin_world.x.is_finite() || !origin_world.y.is_finite() || !origin_world.z.is_finite() {
         return Err(PccError::InvalidData(ERR_FENCE_NON_FINITE.into()));
@@ -139,7 +150,7 @@ pub fn apply_world_xy_fence(
     if target_class > 31 {
         return Err(PccError::InvalidData(ERR_FENCE_INVALID_CLASS.into()));
     }
-    if points.len() > u32::MAX as usize {
+    if points_len > u32::MAX as usize {
         return Err(PccError::InvalidData(ERR_FENCE_TOO_MANY_POINTS.into()));
     }
     if let Some((bmin, bmax)) = slice_bounds {
@@ -147,43 +158,198 @@ pub fn apply_world_xy_fence(
             return Err(PccError::InvalidData(ERR_FENCE_NON_FINITE.into()));
         }
     }
+    Ok((
+        FenceBounds {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        },
+        target_class,
+    ))
+}
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn point_matches_fence(
+    pt: &CloudPointGpu,
+    ox: f64,
+    oy: f64,
+    bounds: FenceBounds,
+    polygon_xy: &[[f64; 2]],
+    class_mask: u32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+    action: FenceAction,
+    target_class: u8,
+) -> Option<u8> {
+    let old_cls = pt.classification();
+    if (class_mask & (1u32 << (old_cls.min(31) as u32))) == 0 {
+        return None;
+    }
+    if let Some((bmin, bmax)) = slice_bounds {
+        let p = pt.pos;
+        if p[0] < bmin[0]
+            || p[0] > bmax[0]
+            || p[1] < bmin[1]
+            || p[1] > bmax[1]
+            || p[2] < bmin[2]
+            || p[2] > bmax[2]
+        {
+            return None;
+        }
+    }
+    let wx = ox + pt.pos[0] as f64;
+    let wy = oy + pt.pos[1] as f64;
+    let inside = wx >= bounds.min_x
+        && wx <= bounds.max_x
+        && wy >= bounds.min_y
+        && wy <= bounds.max_y
+        && point_in_polygon_2d(wx, wy, polygon_xy);
+    let selected = match action {
+        FenceAction::Reclassify(_) | FenceAction::HideInside => inside,
+        FenceAction::HideOutside => !inside,
+    };
+    (selected && old_cls != target_class).then_some(old_cls)
+}
+
+/// Read-only parallel count of points that would be modified by a fence edit.
+///
+/// Validates all fence inputs (including `MAX_FENCE_VERTICES`) without mutating points or
+/// allocating per-point undo deltas.
+pub fn count_world_xy_fence_affected(
+    points: &[CloudPointGpu],
+    origin_world: DVec3,
+    polygon_xy: &[[f64; 2]],
+    class_mask: u32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+    action: FenceAction,
+) -> Result<usize> {
+    let (bounds, target_class) =
+        validate_fence_inputs(points.len(), origin_world, polygon_xy, slice_bounds, action)?;
+    let ox = origin_world.x;
+    let oy = origin_world.y;
+    let count = points
+        .par_iter()
+        .filter(|pt| {
+            point_matches_fence(
+                pt,
+                ox,
+                oy,
+                bounds,
+                polygon_xy,
+                class_mask,
+                slice_bounds,
+                action,
+                target_class,
+            )
+            .is_some()
+        })
+        .count();
+    Ok(count)
+}
+
+/// Apply a 2D world-XY polygon fence edit in place without allocating per-point `FenceDelta`s.
+/// Intended to be paired with a compact 1 B/pt `capture_fence_class_snapshot` for dense edits.
+pub fn apply_world_xy_fence_in_place(
+    points: &mut [CloudPointGpu],
+    origin_world: DVec3,
+    polygon_xy: &[[f64; 2]],
+    class_mask: u32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+    action: FenceAction,
+) -> Result<usize> {
+    let (bounds, target_class) =
+        validate_fence_inputs(points.len(), origin_world, polygon_xy, slice_bounds, action)?;
+    let ox = origin_world.x;
+    let oy = origin_world.y;
+    let count = points
+        .par_iter_mut()
+        .map(|pt| {
+            if point_matches_fence(
+                pt,
+                ox,
+                oy,
+                bounds,
+                polygon_xy,
+                class_mask,
+                slice_bounds,
+                action,
+                target_class,
+            )
+            .is_some()
+            {
+                pt.set_classification(target_class);
+                1usize
+            } else {
+                0usize
+            }
+        })
+        .sum();
+    Ok(count)
+}
+
+/// Capture a compact 1 B/pt ASPRS classification snapshot for full-cloud fence Undo/Redo.
+pub fn capture_fence_class_snapshot(points: &[CloudPointGpu]) -> Vec<u8> {
+    points.par_iter().map(|pt| pt.classification()).collect()
+}
+
+/// Swap current ASPRS classifications in place with a 1 B/pt snapshot (zero allocation).
+/// Returns the number of points whose classification byte changed.
+pub fn swap_fence_class_snapshot(points: &mut [CloudPointGpu], snapshot: &mut [u8]) -> usize {
+    if snapshot.len() != points.len() || points.is_empty() {
+        return 0;
+    }
+    points
+        .par_iter_mut()
+        .zip(snapshot.par_iter_mut())
+        .map(|(pt, stored_cls)| {
+            let current_cls = pt.classification();
+            let next_cls = *stored_cls;
+            if current_cls != next_cls {
+                pt.set_classification(next_cls);
+                *stored_cls = current_cls;
+                1usize
+            } else {
+                0usize
+            }
+        })
+        .sum()
+}
+
+/// Apply a 2D world-XY polygon fence edit across `points` in parallel using `rayon`.
+///
+/// - Rejects polygons with `< 3` or `> MAX_FENCE_VERTICES` vertices, non-finite coordinates or
+///   origin, and classes `> 31`.
+/// - Respects `class_mask` (hidden ASPRS classes remain untouched).
+/// - Respects `slice_bounds` (points outside the active 3D slice box remain untouched).
+/// - Skips no-op edits where a point already carries the target class, so `deltas` is minimal.
+pub fn apply_world_xy_fence(
+    points: &mut [CloudPointGpu],
+    origin_world: DVec3,
+    polygon_xy: &[[f64; 2]],
+    class_mask: u32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+    action: FenceAction,
+) -> Result<FenceEditResult> {
+    let (bounds, target_class) =
+        validate_fence_inputs(points.len(), origin_world, polygon_xy, slice_bounds, action)?;
     let ox = origin_world.x;
     let oy = origin_world.y;
     let deltas: Vec<FenceDelta> = points
         .par_iter_mut()
         .enumerate()
         .filter_map(|(idx, pt)| {
-            let old_cls = pt.classification();
-            if (class_mask & (1u32 << (old_cls.min(31) as u32))) == 0 {
-                return None;
-            }
-            if let Some((bmin, bmax)) = slice_bounds {
-                let p = pt.pos;
-                if p[0] < bmin[0]
-                    || p[0] > bmax[0]
-                    || p[1] < bmin[1]
-                    || p[1] > bmax[1]
-                    || p[2] < bmin[2]
-                    || p[2] > bmax[2]
-                {
-                    return None;
-                }
-            }
-            let wx = ox + pt.pos[0] as f64;
-            let wy = oy + pt.pos[1] as f64;
-            let inside = wx >= min_x
-                && wx <= max_x
-                && wy >= min_y
-                && wy <= max_y
-                && point_in_polygon_2d(wx, wy, polygon_xy);
-            let selected = match action {
-                FenceAction::Reclassify(_) | FenceAction::HideInside => inside,
-                FenceAction::HideOutside => !inside,
-            };
-            if !selected || old_cls == target_class {
-                return None;
-            }
+            let old_cls = point_matches_fence(
+                pt,
+                ox,
+                oy,
+                bounds,
+                polygon_xy,
+                class_mask,
+                slice_bounds,
+                action,
+                target_class,
+            )?;
             let idx_u32 = u32::try_from(idx).ok()?;
             pt.set_classification(target_class);
             Some(FenceDelta::new(idx_u32, old_cls))
@@ -398,6 +564,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_cls.to_string().contains(ERR_FENCE_INVALID_CLASS));
+
+        let too_many: Vec<[f64; 2]> = (0..=MAX_FENCE_VERTICES)
+            .map(|i| [i as f64, (i % 2) as f64])
+            .collect();
+        let err_many = apply_world_xy_fence(
+            &mut pts,
+            DVec3::ZERO,
+            &too_many,
+            u32::MAX,
+            None,
+            FenceAction::HideInside,
+        )
+        .unwrap_err();
+        assert!(err_many.to_string().contains(ERR_TOO_MANY_FENCE_VERTICES));
+    }
+
+    #[test]
+    fn full_class_snapshot_count_apply_in_place_and_swap_roundtrip() {
+        let poly = vec![[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]];
+        let original = [1u8, 2, 5, 6, 11];
+        let mut pts = vec![
+            make_pt(1.0, 1.0, 0.0, original[0]),
+            make_pt(8.0, 8.0, 0.0, original[1]),
+            make_pt(9.0, 1.0, 0.0, original[2]),
+            make_pt(1.0, 9.0, 0.0, original[3]),
+            make_pt(12.0, 12.0, 0.0, original[4]),
+        ];
+
+        let affected = count_world_xy_fence_affected(
+            &pts,
+            DVec3::ZERO,
+            &poly,
+            u32::MAX,
+            None,
+            FenceAction::HideOutside,
+        )
+        .expect("count ok");
+        assert_eq!(affected, 4);
+
+        let mut snap = capture_fence_class_snapshot(&pts);
+        assert_eq!(snap, original.to_vec());
+
+        let changed = apply_world_xy_fence_in_place(
+            &mut pts,
+            DVec3::ZERO,
+            &poly,
+            u32::MAX,
+            None,
+            FenceAction::HideOutside,
+        )
+        .expect("apply in place ok");
+        assert_eq!(changed, 4);
+        assert_eq!(pts[0].classification(), 1);
+        for pt in &pts[1..] {
+            assert_eq!(pt.classification(), FENCE_NOISE_CLASS);
+        }
+
+        // Undo swap restores exact original classes in place.
+        assert_eq!(swap_fence_class_snapshot(&mut pts, &mut snap), 4);
+        for (i, &cls) in original.iter().enumerate() {
+            assert_eq!(pts[i].classification(), cls);
+        }
+        // Redo swap re-applies HideOutside.
+        assert_eq!(swap_fence_class_snapshot(&mut pts, &mut snap), 4);
+        assert_eq!(pts[0].classification(), 1);
+        for pt in &pts[1..] {
+            assert_eq!(pt.classification(), FENCE_NOISE_CLASS);
+        }
     }
 
     #[test]

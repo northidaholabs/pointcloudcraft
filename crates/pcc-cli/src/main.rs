@@ -347,7 +347,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "required": ["action"],
                             "properties": {
                                 "action": { "type": "string", "enum": ["reclassify", "hide_inside", "hide_outside", "undo"], "description": "Fence edit action" },
-                                "polygon_xy": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "2D world-XY polygon vertices [[x, y], ...] (at least 3 finite vertices; omitted for undo)" },
+                                "polygon_xy": { "type": "array", "maxItems": pcc_core::MAX_FENCE_VERTICES, "items": { "type": "array", "items": { "type": "number" } }, "description": "2D world-XY polygon vertices [[x, y], ...] (3..=10000 finite vertices; omitted for undo)" },
                                 "target_class": { "type": "integer", "minimum": 0, "maximum": 31, "description": "Target ASPRS classification (0..=31) for action 'reclassify'" }
                             }
                         }
@@ -594,11 +594,19 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.edit", args_val).map_err(|e| e.to_string()),
                 ),
-                "pcc_fence_edit" => mcp_tool_result(
-                    id,
-                    send_control_request(port, "pcc.fence_edit", args_val)
-                        .map_err(|e| e.to_string()),
-                ),
+                "pcc_fence_edit" => {
+                    let too_many = args_val
+                        .get("polygon_xy")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.len() > pcc_core::MAX_FENCE_VERTICES);
+                    let res = if too_many {
+                        Err(pcc_core::ERR_TOO_MANY_FENCE_VERTICES.to_string())
+                    } else {
+                        send_control_request(port, "pcc.fence_edit", args_val)
+                            .map_err(|e| e.to_string())
+                    };
+                    mcp_tool_result(id, res)
+                }
                 "pcc_adapt_local" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.adapt", args_val).map_err(|e| e.to_string()),

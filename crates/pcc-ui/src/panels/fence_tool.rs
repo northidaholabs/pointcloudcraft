@@ -4,10 +4,12 @@ use crate::workspace::{UndoSnapshot, MAX_UNDO_HISTORY};
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    apply_world_xy_fence, swap_fence_deltas, FenceAction, FenceDelta, ERR_FENCE_EMPTY_UNDO,
-    ERR_FENCE_INVALID_ACTION, ERR_FENCE_INVALID_CLASS, ERR_FENCE_LOADING,
-    ERR_FENCE_MISSING_POLYGON, ERR_FENCE_MISSING_TARGET_CLASS, ERR_FENCE_NON_FINITE,
-    ERR_FENCE_TOO_FEW_VERTICES, FENCE_NOISE_CLASS,
+    apply_world_xy_fence, apply_world_xy_fence_in_place, capture_fence_class_snapshot,
+    count_world_xy_fence_affected, swap_fence_class_snapshot, swap_fence_deltas, FenceAction,
+    FenceDelta, ERR_FENCE_EMPTY_UNDO, ERR_FENCE_INVALID_ACTION, ERR_FENCE_INVALID_CLASS,
+    ERR_FENCE_LOADING, ERR_FENCE_MISSING_POLYGON, ERR_FENCE_MISSING_TARGET_CLASS,
+    ERR_FENCE_NON_FINITE, ERR_FENCE_TOO_FEW_VERTICES, ERR_FENCE_UNDO_BUDGET_EXCEEDED,
+    ERR_TOO_MANY_FENCE_VERTICES, FENCE_NOISE_CLASS, MAX_FENCE_VERTICES,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -26,10 +28,24 @@ pub(crate) const FENCE_TARGET_CLASSES: &[(u8, &str)] = &[
 /// Maximum total compact `FenceDelta` entries retained across `undo_stack` (~40 MB at 8 B/pt).
 pub(crate) const MAX_FENCE_UNDO_DELTAS: usize = 5_000_000;
 
+/// Maximum total bytes retained for full-cloud 1 B/pt classification snapshots (64 MB).
+pub(crate) const MAX_FENCE_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of full-cloud classification snapshots retained across `undo_stack`.
+pub(crate) const MAX_FENCE_SNAPSHOTS: usize = 1;
+
+/// Reversible payload stored inside `FenceUndoEntry`.
+#[derive(Debug, Clone)]
+pub(crate) enum FenceUndoData {
+    Deltas(Vec<FenceDelta>),
+    /// Compact 1 B/pt fallback when `affected > points.len() / 8` or `affected > MAX_FENCE_UNDO_DELTAS`.
+    FullClassSnapshot(Vec<u8>),
+}
+
 /// Reversible snapshot stored inside `UndoSnapshot` for fence reclassification / hide edits.
 #[derive(Debug, Clone)]
 pub(crate) struct FenceUndoEntry {
-    pub(crate) deltas: Vec<FenceDelta>,
+    pub(crate) data: FenceUndoData,
     /// Tracks only ASPRS Class 7 visibility bit (`1 << 7`) when changed by a hide/crop action.
     /// `None` preserves the entire current `class_mask` untouched on Undo/Redo.
     pub(crate) changed_noise_mask_bit: Option<bool>,
@@ -39,12 +55,43 @@ fn total_fence_deltas(stack: &[UndoSnapshot]) -> usize {
     stack
         .iter()
         .filter_map(|s| s.fence_undo.as_ref())
-        .map(|e| e.deltas.len())
+        .map(|e| match &e.data {
+            FenceUndoData::Deltas(d) => d.len(),
+            FenceUndoData::FullClassSnapshot(_) => 0,
+        })
         .sum()
 }
 
-fn prune_fence_undo_budget(stack: &mut Vec<UndoSnapshot>, max_deltas: usize) {
-    while stack.len() > 1 && total_fence_deltas(stack) > max_deltas {
+fn total_fence_snapshot_bytes(stack: &[UndoSnapshot]) -> usize {
+    stack
+        .iter()
+        .filter_map(|s| s.fence_undo.as_ref())
+        .map(|e| match &e.data {
+            FenceUndoData::Deltas(_) => 0,
+            FenceUndoData::FullClassSnapshot(s) => s.len(),
+        })
+        .sum()
+}
+
+fn total_fence_snapshots(stack: &[UndoSnapshot]) -> usize {
+    stack
+        .iter()
+        .filter_map(|s| s.fence_undo.as_ref())
+        .filter(|e| matches!(e.data, FenceUndoData::FullClassSnapshot(_)))
+        .count()
+}
+
+fn prune_fence_undo_budget(
+    stack: &mut Vec<UndoSnapshot>,
+    max_deltas: usize,
+    max_snapshot_bytes: usize,
+    max_snapshots: usize,
+) {
+    while stack.len() > 1
+        && (total_fence_deltas(stack) > max_deltas
+            || total_fence_snapshot_bytes(stack) > max_snapshot_bytes
+            || total_fence_snapshots(stack) > max_snapshots)
+    {
         stack.remove(0);
     }
 }
@@ -102,12 +149,25 @@ fn target_class_label(code: u8) -> String {
         .unwrap_or_else(|| format!("Class {}", code))
 }
 
+pub(crate) fn target_class_status_label(code: u8) -> String {
+    match FENCE_TARGET_CLASSES.iter().find(|(c, _)| *c == code) {
+        Some((_, label)) => {
+            let name = label.split_once(' ').map(|(_, rest)| rest).unwrap_or(label);
+            format!("Class {} ({})", code, name)
+        }
+        None => format!("Class {}", code),
+    }
+}
+
 fn parse_polygon_xy(params: &Value) -> Result<Vec<[f64; 2]>, &'static str> {
     let Some(arr) = params.get("polygon_xy").and_then(|v| v.as_array()) else {
         return Err(ERR_FENCE_MISSING_POLYGON);
     };
     if arr.len() < 3 {
         return Err(ERR_FENCE_TOO_FEW_VERTICES);
+    }
+    if arr.len() > MAX_FENCE_VERTICES {
+        return Err(ERR_TOO_MANY_FENCE_VERTICES);
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -185,24 +245,34 @@ impl PccApp {
         // Drop stale pending upload/LOD Arc clones before `Arc::make_mut` so
         // consecutive edits/undos mutate in place instead of cloning the full buffer.
         let had_arcs = self.release_stale_gpu_arcs();
-        let inverse_deltas = {
-            let pts = Arc::make_mut(&mut self.cloud.points);
-            swap_fence_deltas(pts, &entry.deltas)
+        let (inverse_data, changed_count) = match entry.data {
+            FenceUndoData::Deltas(deltas) => {
+                let pts = Arc::make_mut(&mut self.cloud.points);
+                let inverse_deltas = swap_fence_deltas(pts, &deltas);
+                let count = inverse_deltas.len();
+                (FenceUndoData::Deltas(inverse_deltas), count)
+            }
+            FenceUndoData::FullClassSnapshot(mut snapshot) => {
+                let pts = Arc::make_mut(&mut self.cloud.points);
+                let count = swap_fence_class_snapshot(pts, &mut snapshot);
+                (FenceUndoData::FullClassSnapshot(snapshot), count)
+            }
         };
-        if !inverse_deltas.is_empty() {
+        if changed_count > 0 {
             self.sync_cloud_classification_buffers();
         } else {
             self.restore_gpu_arcs(had_arcs);
         }
         FenceUndoEntry {
-            deltas: inverse_deltas,
+            data: inverse_data,
             changed_noise_mask_bit: inverse_noise_bit,
         }
     }
 
     pub(crate) fn sync_cloud_classification_buffers(&mut self) {
         self.class_counts = compute_class_counts(&self.cloud.points);
-        self.cloud.has_classifications = self.class_counts[2..].iter().any(|&c| c > 0);
+        self.cloud.has_classifications =
+            self.cloud.has_classifications || self.class_counts[2..].iter().any(|&c| c > 0);
         // Always replace any prior pending upload/LOD Arc references cleanly; callers
         // drop stale slots before `Arc::make_mut` to avoid full-buffer clones.
         self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
@@ -229,8 +299,10 @@ impl PccApp {
             self.measure_mode = false;
             self.draft_mode = false;
             self.drop_point_mode = false;
-            self.status_msg =
-                "Fence mode ON (X) · Click vertices in 3D, Enter to apply, Esc to clear".into();
+            self.status_msg = format!(
+                "Fence mode ON (X) · Click vertices in 3D, Enter to reclassify -> {}, Esc to clear",
+                target_class_status_label(self.fence.target_class)
+            );
         } else {
             self.fence.clear_polygon();
             self.refresh_lines();
@@ -243,6 +315,23 @@ impl PccApp {
         polygon_xy: &[[f64; 2]],
         action: FenceAction,
     ) -> Result<(usize, u8, bool), String> {
+        self.execute_fence_action_with_budget(
+            polygon_xy,
+            action,
+            MAX_FENCE_UNDO_DELTAS,
+            MAX_FENCE_SNAPSHOT_BYTES,
+            MAX_FENCE_SNAPSHOTS,
+        )
+    }
+
+    fn execute_fence_action_with_budget(
+        &mut self,
+        polygon_xy: &[[f64; 2]],
+        action: FenceAction,
+        max_deltas: usize,
+        max_snapshot_bytes: usize,
+        max_snapshots: usize,
+    ) -> Result<(usize, u8, bool), String> {
         if self.loading.is_some() {
             return Err(ERR_FENCE_LOADING.into());
         }
@@ -252,82 +341,112 @@ impl PccApp {
             .enabled
             .then_some((self.slice.min, self.slice.max));
         let origin = self.cloud.origin_world;
-        // Drop stale pending upload/LOD Arc clones before `Arc::make_mut` so
-        // consecutive edits mutate in place instead of cloning the full buffer.
-        let had_arcs = self.release_stale_gpu_arcs();
-        let res = {
-            let pts = Arc::make_mut(&mut self.cloud.points);
-            apply_world_xy_fence(pts, origin, polygon_xy, prev_mask, slice_bounds, action)
-        };
-        let res = match res {
-            Ok(r) => r,
-            Err(e) => {
-                self.restore_gpu_arcs(had_arcs);
-                return Err(e.to_string());
-            }
-        };
+        let n = self.cloud.points.len();
+        // Validate and count affected points read-only before mutating or allocating undo buffers.
+        let affected_count = count_world_xy_fence_affected(
+            &self.cloud.points,
+            origin,
+            polygon_xy,
+            prev_mask,
+            slice_bounds,
+            action,
+        )
+        .map_err(|e| e.to_string())?;
+        let need_snapshot =
+            affected_count > 0 && (affected_count > n / 8 || affected_count > max_deltas);
+        if need_snapshot && n > max_snapshot_bytes {
+            return Err(ERR_FENCE_UNDO_BUDGET_EXCEEDED.into());
+        }
         let target_cls = action.target_class();
         let hide_bit = 1u32 << (FENCE_NOISE_CLASS as u32);
         let changed_noise_mask_bit =
             (action.is_hide_action() && (prev_mask & hide_bit) != 0).then_some(true);
         let mask_changes = changed_noise_mask_bit.is_some();
-        let mut undoable = true;
-        if res.affected_count > 0 || mask_changes {
-            if res.deltas.len() > MAX_FENCE_UNDO_DELTAS {
-                // Keep RAM bounded and prevent older undo entries from crossing an unrecorded edit.
-                self.undo_stack.clear();
-                self.redo_stack.clear();
-                undoable = false;
-            } else {
-                self.undo_stack
-                    .push(self.capture_undo_snapshot(Some(FenceUndoEntry {
-                        deltas: res.deltas,
-                        changed_noise_mask_bit,
-                    })));
-                if self.undo_stack.len() > MAX_UNDO_HISTORY {
-                    self.undo_stack.remove(0);
+        if affected_count > 0 || mask_changes {
+            // Drop stale pending upload/LOD Arc clones before `Arc::make_mut` so
+            // consecutive edits mutate in place instead of cloning the full buffer.
+            let had_arcs = self.release_stale_gpu_arcs();
+            let (undo_data, applied_count) = if affected_count == 0 {
+                (FenceUndoData::Deltas(Vec::new()), 0)
+            } else if need_snapshot {
+                let snapshot = capture_fence_class_snapshot(&self.cloud.points);
+                let applied = {
+                    let pts = Arc::make_mut(&mut self.cloud.points);
+                    apply_world_xy_fence_in_place(
+                        pts,
+                        origin,
+                        polygon_xy,
+                        prev_mask,
+                        slice_bounds,
+                        action,
+                    )
+                };
+                match applied {
+                    Ok(c) => (FenceUndoData::FullClassSnapshot(snapshot), c),
+                    Err(e) => {
+                        self.restore_gpu_arcs(had_arcs);
+                        return Err(e.to_string());
+                    }
                 }
-                prune_fence_undo_budget(&mut self.undo_stack, MAX_FENCE_UNDO_DELTAS);
-                self.redo_stack.clear();
+            } else {
+                let res = {
+                    let pts = Arc::make_mut(&mut self.cloud.points);
+                    apply_world_xy_fence(pts, origin, polygon_xy, prev_mask, slice_bounds, action)
+                };
+                match res {
+                    Ok(r) => (FenceUndoData::Deltas(r.deltas), r.affected_count),
+                    Err(e) => {
+                        self.restore_gpu_arcs(had_arcs);
+                        return Err(e.to_string());
+                    }
+                }
+            };
+            self.undo_stack
+                .push(self.capture_undo_snapshot(Some(FenceUndoEntry {
+                    data: undo_data,
+                    changed_noise_mask_bit,
+                })));
+            if self.undo_stack.len() > MAX_UNDO_HISTORY {
+                self.undo_stack.remove(0);
             }
+            prune_fence_undo_budget(
+                &mut self.undo_stack,
+                max_deltas,
+                max_snapshot_bytes,
+                max_snapshots,
+            );
+            self.redo_stack.clear();
             if action.is_hide_action() {
                 self.class_mask &= !hide_bit;
             }
-            if res.affected_count > 0 {
+            if applied_count > 0 {
                 self.sync_cloud_classification_buffers();
             } else {
                 self.restore_gpu_arcs(had_arcs);
             }
-        } else {
-            self.restore_gpu_arcs(had_arcs);
         }
-        let undo_note = if !undoable {
-            format!(
-                " — non-undoable: exceeds {} delta cap",
-                MAX_FENCE_UNDO_DELTAS
-            )
-        } else if res.affected_count > 0 || mask_changes {
-            " (Undo restores exact classes)".to_string()
+        let undo_note = if affected_count > 0 || mask_changes {
+            " (Undo restores exact classes)"
         } else {
-            String::new()
+            ""
         };
         self.status_msg = match action {
             FenceAction::Reclassify(cls) => format!(
                 "Fence reclassified {} pts to {}{}",
-                res.affected_count,
+                affected_count,
                 target_class_label(cls),
                 undo_note
             ),
             FenceAction::HideInside => format!(
                 "Fence: Hide Inside (→ Class 7 Noise; points remain in cloud & exports unless masked) — {} pts{}",
-                res.affected_count, undo_note
+                affected_count, undo_note
             ),
             FenceAction::HideOutside => format!(
                 "Fence: Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked) — {} pts{}",
-                res.affected_count, undo_note
+                affected_count, undo_note
             ),
         };
-        Ok((res.affected_count, target_cls, undoable))
+        Ok((affected_count, target_cls, true))
     }
 
     pub(crate) fn undo_last_fence(&mut self) -> Result<(), &'static str> {
@@ -465,7 +584,10 @@ impl PccApp {
                                         theme::INK_ON_CYAN,
                                     ),
                                 )
-                                .on_hover_text("Reclassify visible points inside fence (Enter)")
+                                .on_hover_text(format!(
+                                    "Reclassify visible points inside fence -> {} (Enter)",
+                                    target_class_status_label(self.fence.target_class)
+                                ))
                                 .clicked()
                             {
                                 pending_action =
@@ -676,6 +798,18 @@ mod tests {
             )
             .expect("response");
         assert_eq!(r_non_num["error"]["message"], ERR_FENCE_NON_FINITE);
+
+        let too_many: Vec<[f64; 2]> = (0..=MAX_FENCE_VERTICES)
+            .map(|i| [i as f64, (i % 2) as f64])
+            .collect();
+        let r_too_many = app
+            .handle_control_rpc(
+                json!(7),
+                "pcc.fence_edit",
+                &json!({ "action": "hide_inside", "polygon_xy": too_many }),
+            )
+            .expect("response");
+        assert_eq!(r_too_many["error"]["message"], ERR_TOO_MANY_FENCE_VERTICES);
     }
 
     #[test]
@@ -830,20 +964,210 @@ mod tests {
         let app = test_app(false);
         let mk = |n: u32| {
             app.capture_undo_snapshot(Some(FenceUndoEntry {
-                deltas: (0..n).map(|i| FenceDelta::new(i, 1)).collect(),
+                data: FenceUndoData::Deltas((0..n).map(|i| FenceDelta::new(i, 1)).collect()),
+                changed_noise_mask_bit: None,
+            }))
+        };
+        let mk_snap = |len: usize| {
+            app.capture_undo_snapshot(Some(FenceUndoEntry {
+                data: FenceUndoData::FullClassSnapshot(vec![2u8; len]),
                 changed_noise_mask_bit: None,
             }))
         };
         let mut stack = vec![mk(3), mk(3), mk(3)];
-        prune_fence_undo_budget(&mut stack, 6);
+        prune_fence_undo_budget(&mut stack, 6, 64, 1);
         assert_eq!(stack.len(), 2);
         assert_eq!(total_fence_deltas(&stack), 6);
 
         // Single newest entry larger than cap stays alone so prune never panics or empties itself.
         let mut stack2 = vec![mk(2), mk(10)];
-        prune_fence_undo_budget(&mut stack2, 6);
+        prune_fence_undo_budget(&mut stack2, 6, 64, 1);
         assert_eq!(stack2.len(), 1);
         assert_eq!(total_fence_deltas(&stack2), 10);
+
+        // Snapshot count cap (max 1) evicts older snapshot while keeping latest snapshot.
+        let mut stack3 = vec![mk_snap(8), mk(2), mk_snap(8)];
+        prune_fence_undo_budget(&mut stack3, 10, 64, 1);
+        assert_eq!(total_fence_snapshots(&stack3), 1);
+        assert_eq!(total_fence_snapshot_bytes(&stack3), 8);
+        assert_eq!(stack3.len(), 2);
+    }
+
+    #[test]
+    fn cap_exceeding_hide_outside_uses_full_snapshot_and_is_undoable() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let orig_classes = [1u8, 2, 5, 6, 11, 2, 6, 5];
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([1.0, 1.0, 0.0], 0.5, [255, 255, 255, 255], orig_classes[0]),
+            CloudPointGpu::new([8.0, 8.0, 0.0], 0.5, [255, 255, 255, 255], orig_classes[1]),
+            CloudPointGpu::new([9.0, 1.0, 0.0], 0.5, [255, 255, 255, 255], orig_classes[2]),
+            CloudPointGpu::new([1.0, 9.0, 0.0], 0.5, [255, 255, 255, 255], orig_classes[3]),
+            CloudPointGpu::new(
+                [12.0, 12.0, 0.0],
+                0.5,
+                [255, 255, 255, 255],
+                orig_classes[4],
+            ),
+            CloudPointGpu::new([15.0, 2.0, 0.0], 0.5, [255, 255, 255, 255], orig_classes[5]),
+            CloudPointGpu::new([2.0, 15.0, 0.0], 0.5, [255, 255, 255, 255], orig_classes[6]),
+            CloudPointGpu::new(
+                [20.0, 20.0, 0.0],
+                0.5,
+                [255, 255, 255, 255],
+                orig_classes[7],
+            ),
+        ]);
+        app.class_counts = compute_class_counts(&app.cloud.points);
+        app.cloud.has_classifications = true;
+        app.class_mask = u32::MAX;
+
+        let poly = [
+            [o.x, o.y],
+            [o.x + 5.0, o.y],
+            [o.x + 5.0, o.y + 5.0],
+            [o.x, o.y + 5.0],
+        ];
+        // Delta cap of 2 is strictly below the 7 affected outside points, so it MUST fall back
+        // to FullClassSnapshot (8 bytes = 1 B/pt) instead of dropping undo history!
+        let (affected, target_cls, undoable) = app
+            .execute_fence_action_with_budget(&poly, FenceAction::HideOutside, 2, 16, 1)
+            .expect("snapshot fallback succeeds");
+        assert_eq!(affected, 7);
+        assert_eq!(target_cls, FENCE_NOISE_CLASS);
+        assert!(undoable);
+        assert_eq!(app.class_mask & (1u32 << FENCE_NOISE_CLASS), 0);
+        assert!(matches!(
+            app.undo_stack.last().and_then(|s| s.fence_undo.as_ref()).map(|e| &e.data),
+            Some(FenceUndoData::FullClassSnapshot(s)) if s.len() == orig_classes.len()
+        ));
+
+        // Undo restores 100% of original ASPRS bytes and Class 7 visibility bit.
+        assert!(app.undo());
+        for (i, &cls) in orig_classes.iter().enumerate() {
+            assert_eq!(app.cloud.points[i].classification(), cls, "idx {i}");
+        }
+        assert_ne!(app.class_mask & (1u32 << FENCE_NOISE_CLASS), 0);
+
+        // Redo re-applies HideOutside cleanly.
+        assert!(app.redo());
+        assert_eq!(app.cloud.points[0].classification(), orig_classes[0]);
+        for i in 1..orig_classes.len() {
+            assert_eq!(app.cloud.points[i].classification(), FENCE_NOISE_CLASS);
+        }
+        assert_eq!(app.class_mask & (1u32 << FENCE_NOISE_CLASS), 0);
+
+        // When a single edit exceeds max_snapshot_bytes, refuse BEFORE mutating any point.
+        assert!(app.undo());
+        let err = app
+            .execute_fence_action_with_budget(&poly, FenceAction::HideOutside, 2, 4, 1)
+            .expect_err("must refuse before mutating when snapshot exceeds budget");
+        assert_eq!(err, ERR_FENCE_UNDO_BUDGET_EXCEEDED);
+        for (i, &cls) in orig_classes.iter().enumerate() {
+            assert_eq!(
+                app.cloud.points[i].classification(),
+                cls,
+                "untouched idx {i}"
+            );
+        }
+        assert_ne!(app.class_mask & (1u32 << FENCE_NOISE_CLASS), 0);
+    }
+
+    #[test]
+    fn rpc_fence_edit_respects_enabled_slice_box() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([2.0, 2.0, 1.0], 0.5, [255, 255, 255, 255], 2), // inside poly & slice
+            CloudPointGpu::new([2.0, 2.0, 9.0], 0.5, [255, 255, 255, 255], 2), // clipped above Z max
+            CloudPointGpu::new([2.0, 2.0, -3.0], 0.5, [255, 255, 255, 255], 5), // clipped below Z min
+            CloudPointGpu::new([8.0, 8.0, 1.0], 0.5, [255, 255, 255, 255], 6),  // outside poly
+        ]);
+        app.class_counts = compute_class_counts(&app.cloud.points);
+        app.cloud.has_classifications = true;
+        app.class_mask = u32::MAX;
+        app.slice.enabled = true;
+        app.slice.min = [0.0, 0.0, 0.0];
+        app.slice.max = [5.0, 5.0, 2.0];
+
+        let poly = json!([
+            [o.x, o.y],
+            [o.x + 5.0, o.y],
+            [o.x + 5.0, o.y + 5.0],
+            [o.x, o.y + 5.0],
+        ]);
+        let resp = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.fence_edit",
+                &json!({ "polygon_xy": poly, "action": "reclassify", "target_class": 11 }),
+            )
+            .expect("rpc response");
+        assert_eq!(resp["result"]["affected_count"], 1);
+        assert_eq!(app.cloud.points[0].classification(), 11);
+        assert_eq!(app.cloud.points[1].classification(), 2);
+        assert_eq!(app.cloud.points[2].classification(), 5);
+        assert_eq!(app.cloud.points[3].classification(), 6);
+
+        // HideOutside must also leave points outside the enabled slice box untouched.
+        let hide_resp = app
+            .handle_control_rpc(
+                json!(2),
+                "pcc.fence_edit",
+                &json!({ "polygon_xy": poly, "action": "hide_outside" }),
+            )
+            .expect("hide response");
+        assert_eq!(hide_resp["result"]["affected_count"], 0);
+        assert_eq!(app.cloud.points[1].classification(), 2);
+        assert_eq!(app.cloud.points[2].classification(), 5);
+        assert_eq!(app.cloud.points[3].classification(), 6);
+    }
+
+    #[test]
+    fn reclassifying_all_points_to_unclassified_preserves_has_classifications() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([1.0, 1.0, 0.0], 0.5, [255, 255, 255, 255], 2),
+            CloudPointGpu::new([2.0, 2.0, 0.0], 0.5, [255, 255, 255, 255], 6),
+        ]);
+        app.class_counts = compute_class_counts(&app.cloud.points);
+        app.cloud.has_classifications = true;
+        app.class_mask = u32::MAX;
+
+        let poly = json!([
+            [o.x, o.y],
+            [o.x + 5.0, o.y],
+            [o.x + 5.0, o.y + 5.0],
+            [o.x, o.y + 5.0],
+        ]);
+        let resp = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.fence_edit",
+                &json!({ "polygon_xy": poly, "action": "reclassify", "target_class": 1 }),
+            )
+            .expect("rpc response");
+        assert_eq!(resp["result"]["affected_count"], 2);
+        assert_eq!(app.class_counts[1], 2);
+        assert!(app.class_counts[2..].iter().all(|&c| c == 0));
+        assert!(app.cloud.has_classifications);
+        assert_eq!(resp["result"]["has_classifications"], true);
+    }
+
+    #[test]
+    fn fence_status_text_names_explicit_target_class() {
+        let mut app = test_app(false);
+        assert_eq!(target_class_status_label(7), "Class 7 (Noise)");
+        assert_eq!(target_class_status_label(11), "Class 11 (Road)");
+        assert_eq!(target_class_status_label(19), "Class 19");
+
+        app.fence.target_class = 7;
+        app.toggle_fence_mode();
+        assert!(app
+            .status_msg
+            .contains("Enter to reclassify -> Class 7 (Noise)"));
+        assert!(!app.status_msg.contains("Enter to reclassify,"));
     }
 
     #[test]

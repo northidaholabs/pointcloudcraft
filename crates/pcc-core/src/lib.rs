@@ -88,11 +88,13 @@ pub use export::{
     DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
 pub use fence::{
-    apply_world_xy_fence, point_in_polygon_2d, restore_fence_deltas, swap_fence_deltas,
-    FenceAction, FenceDelta, FenceEditResult, ERR_FENCE_EMPTY_UNDO, ERR_FENCE_INVALID_ACTION,
-    ERR_FENCE_INVALID_CLASS, ERR_FENCE_LOADING, ERR_FENCE_MISSING_POLYGON,
-    ERR_FENCE_MISSING_TARGET_CLASS, ERR_FENCE_NON_FINITE, ERR_FENCE_TOO_FEW_VERTICES,
-    ERR_FENCE_TOO_MANY_POINTS, FENCE_NOISE_CLASS,
+    apply_world_xy_fence, apply_world_xy_fence_in_place, capture_fence_class_snapshot,
+    count_world_xy_fence_affected, point_in_polygon_2d, restore_fence_deltas,
+    swap_fence_class_snapshot, swap_fence_deltas, FenceAction, FenceDelta, FenceEditResult,
+    ERR_FENCE_EMPTY_UNDO, ERR_FENCE_INVALID_ACTION, ERR_FENCE_INVALID_CLASS, ERR_FENCE_LOADING,
+    ERR_FENCE_MISSING_POLYGON, ERR_FENCE_MISSING_TARGET_CLASS, ERR_FENCE_NON_FINITE,
+    ERR_FENCE_TOO_FEW_VERTICES, ERR_FENCE_TOO_MANY_POINTS, ERR_FENCE_UNDO_BUDGET_EXCEEDED,
+    ERR_TOO_MANY_FENCE_VERTICES, FENCE_NOISE_CLASS, MAX_FENCE_VERTICES,
 };
 pub use gcp::{
     evaluate_gcps, evaluate_gcps_with_tolerance, parse_gcp_csv, parse_gcp_csv_str,

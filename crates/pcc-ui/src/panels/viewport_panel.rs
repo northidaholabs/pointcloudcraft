@@ -287,8 +287,11 @@ impl PccApp {
                                 } else if self.fence.active {
                                     self.fence.push_vertex(m.world_xyz);
                                     self.status_msg = format!(
-                                        "Fence: {} vertices (Enter to reclassify, Esc to clear)",
-                                        self.fence.polygon_xy.len()
+                                        "Fence: {} vertices (Enter to reclassify -> {}, Esc to clear)",
+                                        self.fence.polygon_xy.len(),
+                                        crate::panels::fence_tool::target_class_status_label(
+                                            self.fence.target_class
+                                        )
                                     );
                                     self.refresh_lines();
                                 }

@@ -1907,6 +1907,9 @@ fn mcp_fence_edit_forwards_rpc_and_surfaces_shared_validation_errors() {
         .env("XDG_RUNTIME_DIR", &rt_dir)
         .env("PCC_CONTROL_PORT", port.to_string());
     let mut child = cmd.spawn().expect("spawn pcc mcp");
+    let over_cap_poly: Vec<[f64; 2]> = (0..=pcc_core::MAX_FENCE_VERTICES)
+        .map(|i| [i as f64 * 0.01, (i % 2) as f64])
+        .collect();
     let reqs = [
         json!({
             "jsonrpc": "2.0",
@@ -1933,6 +1936,18 @@ fn mcp_fence_edit_forwards_rpc_and_surfaces_shared_validation_errors() {
                 }
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_fence_edit",
+                "arguments": {
+                    "action": "hide_inside",
+                    "polygon_xy": over_cap_poly
+                }
+            }
+        }),
     ];
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -1956,7 +1971,7 @@ fn mcp_fence_edit_forwards_rpc_and_surfaces_shared_validation_errors() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("json resp"))
         .collect();
-    assert_eq!(resps.len(), 2);
+    assert_eq!(resps.len(), 3);
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0]["action"], "reclassify");
     assert_eq!(seen[0]["target_class"], 11);
@@ -1974,4 +1989,10 @@ fn mcp_fence_edit_forwards_rpc_and_surfaces_shared_validation_errors() {
         .as_str()
         .expect("err text")
         .contains(pcc_core::ERR_FENCE_TOO_FEW_VERTICES));
+
+    assert_eq!(resps[2]["result"]["isError"], json!(true));
+    assert!(resps[2]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("over-cap err text")
+        .contains(pcc_core::ERR_TOO_MANY_FENCE_VERTICES));
 }
