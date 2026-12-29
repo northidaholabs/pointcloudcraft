@@ -746,7 +746,8 @@ impl PccApp {
             }
         }
         // Loading a workspace replaces the session cleanly; clear undo/redo so undo never
-        // produces a mixed camera/polyline state.
+        // produces a mixed camera/polyline state, and invalidate in-flight tile appends.
+        self.tiles.bump_generation();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.camera.target = glam::Vec3::from_array(ws.camera_target);

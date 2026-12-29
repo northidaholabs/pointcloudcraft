@@ -325,7 +325,13 @@ impl Receipt {
         license_id: Option<&str>,
         input_tiles: &[ReceiptTileInput],
     ) -> Result<Self> {
-        let input_sha256 = cloud.input_sha256.clone();
+        // For multi-tile composites, omit top-level input_sha256 so tile 0's hash
+        // never masquerades as covering every tile; per-tile hashes live in input_tiles.
+        let input_sha256 = if input_tiles.len() > 1 {
+            None
+        } else {
+            cloud.input_sha256.clone()
+        };
         let output_sha256 = sha256_file(output_dxf)?;
         let (qa_pending, qa_accepted, qa_rejected) = qa.counts();
         let qa_decisions = qa
@@ -479,17 +485,19 @@ mod tests {
         let dxf = std::env::temp_dir().join("pcc_qa_tiles_test.dxf");
         let rec = std::env::temp_dir().join("pcc_qa_tiles_test.receipt.json");
         std::fs::write(&dxf, "0\nEOF\n").unwrap();
-        let cloud = PointCloud::demo_corridor();
+        let mut cloud = PointCloud::demo_corridor();
+        cloud.input_sha256 = Some("aaa111".into());
         let qa = QaQueue::default();
 
-        // Single-cloud receipt omits `input_tiles`.
+        // Single-cloud receipt omits `input_tiles` and keeps top-level `input_sha256`.
         Receipt::build_and_write(&cloud, &dxf, &qa, &rec).unwrap();
         let raw_single = std::fs::read_to_string(&rec).unwrap();
         assert!(!raw_single.contains("input_tiles"));
         let parsed_old: Receipt = serde_json::from_str(&raw_single).unwrap();
         assert!(parsed_old.input_tiles.is_empty());
+        assert_eq!(parsed_old.input_sha256.as_deref(), Some("aaa111"));
 
-        // Multi-tile receipt records per-tile SHA-256 and point counts.
+        // Multi-tile receipt records per-tile SHA-256 and clears top-level `input_sha256`.
         let tiles = vec![
             ReceiptTileInput {
                 name: "tile_a.laz".into(),
@@ -503,8 +511,10 @@ mod tests {
             },
         ];
         let written = Receipt::build_and_write_with_tiles(&cloud, &dxf, &qa, &rec, &tiles).unwrap();
+        assert_eq!(written.input_sha256, None);
         assert_eq!(written.input_tiles, tiles);
         let verified = Receipt::verify_file_for_dxf(&rec, &dxf).unwrap();
+        assert_eq!(verified.input_sha256, None);
         assert_eq!(verified.input_tiles, tiles);
 
         let _ = std::fs::remove_file(&dxf);

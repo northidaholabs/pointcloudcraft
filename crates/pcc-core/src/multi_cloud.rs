@@ -120,6 +120,8 @@ fn bounds_vec_finite(v: [f64; 3]) -> bool {
 /// Every incoming point is reconstructed in `f64` as
 /// `(incoming.origin_world + local_f64) - base.origin_world` before packing to `f32`,
 /// keeping State Plane tiles sub-millimeter accurate across offsets.
+/// When `base` is empty (no points/tiles) or synthetic demo (`base.is_demo && !incoming.is_demo`),
+/// `base` is replaced cleanly with `incoming` instead of mixing real points into demo geometry.
 /// Rejects empty or non-finite clouds without mutating `base` or `tiles`.
 pub fn append_cloud_to_composite(
     base: &mut PointCloud,
@@ -129,11 +131,13 @@ pub fn append_cloud_to_composite(
     if incoming.points.is_empty() {
         return Err(PccError::InvalidData(ERR_APPEND_EMPTY_CLOUD.into()));
     }
-    if !incoming.origin_world.is_finite() || !base.origin_world.is_finite() {
+    let replacing =
+        (base.points.is_empty() && tiles.is_empty()) || (base.is_demo && !incoming.is_demo);
+    if !incoming.origin_world.is_finite() || (!replacing && !base.origin_world.is_finite()) {
         return Err(PccError::InvalidData(ERR_APPEND_NON_FINITE.into()));
     }
 
-    if base.points.is_empty() && tiles.is_empty() {
+    if replacing {
         let mut tile_min = [f32::INFINITY; 3];
         let mut tile_max = [f32::NEG_INFINITY; 3];
         for p in incoming.points.iter() {
@@ -156,6 +160,7 @@ pub fn append_cloud_to_composite(
             visible: true,
         };
         *base = incoming;
+        tiles.clear();
         tiles.push(record.clone());
         return Ok(record);
     }
@@ -495,6 +500,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_base_is_replaced_cleanly_by_first_real_tile() {
+        let mut base = PointCloud::demo_corridor();
+        assert!(base.is_demo);
+        let demo_pts = base.points.len();
+        let mut tiles = vec![TileRecord {
+            id: 0,
+            name: "stale_demo".into(),
+            source_path: None,
+            input_sha256: None,
+            point_range: 0..demo_pts,
+            bounds_local: ([0.0; 3], [1.0; 3]),
+            visible: true,
+        }];
+
+        // Invalid incoming tile must NOT replace the demo cloud.
+        let origin = DVec3::new(500_000.0, 4_500_000.0, 650.0);
+        let bad = make_tile("bad", origin, &[[f32::NAN, 0.0, 0.0]], None, false, false);
+        assert!(append_cloud_to_composite(&mut base, &mut tiles, bad).is_err());
+        assert!(base.is_demo);
+        assert_eq!(base.points.len(), demo_pts);
+        assert_eq!(tiles.len(), 1);
+
+        let real = make_tile(
+            "real_a",
+            origin,
+            &[[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+            Some("sha_real_a"),
+            true,
+            false,
+        );
+        let rec = append_cloud_to_composite(&mut base, &mut tiles, real).unwrap();
+        assert!(!base.is_demo);
+        assert_eq!(base.name, "real_a");
+        assert_eq!(base.points.len(), 2);
+        assert_eq!(base.origin_world, origin);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(rec.id, 0);
+        assert_eq!(rec.point_range, 0..2);
+        assert_eq!(rec.input_sha256.as_deref(), Some("sha_real_a"));
     }
 
     #[test]
