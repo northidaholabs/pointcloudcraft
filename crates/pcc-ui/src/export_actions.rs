@@ -142,10 +142,12 @@ impl PccApp {
         slice_bounds: Option<([f32; 3], [f32; 3])>,
         include_polyline_vertices: bool,
         input_tiles: &[ReceiptTileInput],
+        gcp_summary: Option<&pcc_core::GcpSummary>,
     ) -> Result<(usize, PathBuf, Receipt), String> {
         let mut receipt_meta = ExportReceiptMeta {
             format: Some(fmt),
             input_tiles: input_tiles.to_vec(),
+            gcp_summary: gcp_summary.cloned(),
             ..Default::default()
         };
         let count = match fmt {
@@ -271,6 +273,7 @@ impl PccApp {
         } else {
             Vec::new()
         };
+        let gcp_summary = self.gcp.report.as_ref().map(|r| r.summary.clone());
         let class_mask = if apply_class_mask {
             self.class_mask
         } else {
@@ -300,6 +303,7 @@ impl PccApp {
                 slice_bounds,
                 include_polyline_vertices,
                 &input_tiles,
+                gcp_summary.as_ref(),
             )
             .map(|(count, receipt_path, _)| {
                 let unit = match fmt {

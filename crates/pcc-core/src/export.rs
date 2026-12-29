@@ -276,6 +276,8 @@ pub struct ExportReceiptMeta {
     pub overlay_sha256: Option<String>,
     /// Per-tile provenance records when exporting from a multi-tile composite cloud.
     pub input_tiles: Vec<crate::ReceiptTileInput>,
+    /// Optional GCP / check-shot vertical residual summary when check-shots are loaded.
+    pub gcp_summary: Option<crate::GcpSummary>,
 }
 
 /// Return the canonical `export_scope` label for a LAS/LAZ point cloud export.
@@ -339,6 +341,7 @@ pub fn write_export_receipt_with_meta(
         .as_ref()
         .map(|p| p.display().to_string());
     receipt.overlay_sha256 = meta.overlay_sha256.clone();
+    receipt.gcp_summary = meta.gcp_summary.clone();
     receipt.write_json_atomic(receipt_path)?;
     Ok(receipt)
 }
