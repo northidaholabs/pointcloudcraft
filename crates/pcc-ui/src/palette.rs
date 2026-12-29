@@ -153,6 +153,8 @@ impl PccApp {
                     self.draft_mode = false;
                     self.drop_point_mode = false;
                     self.inline_edit.clear_active_tools();
+                    self.section.pick_active = false;
+                    self.section.pick_first_xyz = None;
                     self.status_msg =
                         "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
                             .into();
@@ -166,6 +168,8 @@ impl PccApp {
                     self.measure_mode = false;
                     self.drop_point_mode = false;
                     self.inline_edit.clear_active_tools();
+                    self.section.pick_active = false;
+                    self.section.pick_first_xyz = None;
                     self.status_msg = format!(
                         "Draft mode ON ({}) · Left-click points, C Close Polygon, Enter to finish",
                         self.draft_layer
@@ -190,6 +194,8 @@ impl PccApp {
                     self.measure_mode = false;
                     self.draft_mode = false;
                     self.inline_edit.clear_active_tools();
+                    self.section.pick_active = false;
+                    self.section.pick_first_xyz = None;
                     self.status_msg = format!(
                         "Drop Point mode ON ({}) · Left-click cloud to add human-verified point",
                         self.drop_point_layer
@@ -202,7 +208,11 @@ impl PccApp {
                 self.finish_active_draft();
             }
             egui::Key::Escape => {
-                if self.inline_edit.clear_active_tools() {
+                if self.section.pick_active {
+                    self.section.pick_active = false;
+                    self.section.pick_first_xyz = None;
+                    self.status_msg = "Cancelled 2-Pt baseline pick".into();
+                } else if self.inline_edit.clear_active_tools() {
                     self.status_msg = "Cancelled inline edit tool".into();
                 } else if self.draft_mode && !self.draft_active.is_empty() {
                     self.draft_active.clear();
@@ -273,6 +283,7 @@ impl PccApp {
             self.profile_center_x = 0.0;
             self.profile_measure.clear_for_new_cloud();
             self.profile_sync_3d = false;
+            self.section.clear();
             self.slice = SliceBox {
                 enabled: self.show_slicer,
                 min: demo.bounds.min_local,

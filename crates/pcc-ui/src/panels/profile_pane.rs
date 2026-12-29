@@ -1,6 +1,6 @@
 use crate::panels::review::format_qa_card_title;
 use crate::profile::{
-    compute_profile_grid_steps, format_profile_grid_legend, format_profile_station_label,
+    compute_profile_grid_steps, format_profile_grid_legend, format_profile_header_label,
     format_world_z_label, grid_start_aligned,
 };
 use crate::theme;
@@ -91,9 +91,10 @@ impl PccApp {
                             .color(theme::TEXT_PRIMARY),
                     );
                     ui.label(
-                        egui::RichText::new(format_profile_station_label(
+                        egui::RichText::new(format_profile_header_label(
                             self.profile_center_x,
                             self.profile_depth,
+                            self.section.alignment.as_ref(),
                             &self.cloud.crs.units,
                         ))
                         .small()
@@ -298,16 +299,49 @@ impl PccApp {
 
                     // Right column (25%): Pix4Dsurvey-style Profile Controls
                     let ctrl = &mut cols[3];
-                    let min_x = self.cloud.bounds.min_local[0];
-                    let max_x = self.cloud.bounds.max_local[0];
+                    if let Some(align) = self.section.alignment {
+                        let (min_s, max_s) = align.station_bounds_for_aabb(
+                            self.cloud.bounds.min_local,
+                            self.cloud.bounds.max_local,
+                        );
+                        let mut station = align.station;
+                        if ctrl
+                            .add(egui::Slider::new(&mut station, min_s..=max_s).text("Station"))
+                            .changed()
+                        {
+                            if let Some(ref mut a) = self.section.alignment {
+                                a.station = station;
+                            }
+                            self.profile_visited = true;
+                            self.refresh_lines();
+                        }
+                    } else {
+                        let min_x = self.cloud.bounds.min_local[0];
+                        let max_x = self.cloud.bounds.max_local[0];
+                        if ctrl
+                            .add(
+                                egui::Slider::new(&mut self.profile_center_x, min_x..=max_x)
+                                    .text("Station X"),
+                            )
+                            .changed()
+                        {
+                            self.sync_slice_to_profile();
+                        }
+                    }
+                    let mut az_deg = self
+                        .section
+                        .alignment
+                        .map(|a| a.azimuth_deg)
+                        .unwrap_or(90.0);
                     if ctrl
                         .add(
-                            egui::Slider::new(&mut self.profile_center_x, min_x..=max_x)
-                                .text("Station X"),
+                            egui::Slider::new(&mut az_deg, 0.0..=360.0)
+                                .suffix("°")
+                                .text("Azimuth"),
                         )
                         .changed()
                     {
-                        self.sync_slice_to_profile();
+                        self.set_profile_azimuth(az_deg);
                     }
                     if ctrl
                         .add(
@@ -337,6 +371,38 @@ impl PccApp {
                         }
                     }
                     ctrl.add_space(4.0);
+                    ctrl.horizontal(|ui| {
+                        let pick_label = if self.section.pick_active {
+                            "Picking 2-Pt…"
+                        } else {
+                            "Pick 2-Pt Line"
+                        };
+                        if ui
+                            .selectable_label(self.section.pick_active, pick_label)
+                            .clicked()
+                        {
+                            self.section.pick_active = !self.section.pick_active;
+                            self.section.pick_first_xyz = None;
+                            if self.section.pick_active {
+                                self.measure_mode = false;
+                                self.draft_mode = false;
+                                self.drop_point_mode = false;
+                                self.inline_edit.clear_active_tools();
+                                self.status_msg =
+                                    "Pick 2-Pt Baseline: click first point in 3D viewport".into();
+                            } else {
+                                self.status_msg = "Cancelled 2-Pt baseline pick".into();
+                            }
+                        }
+                        let can_reset =
+                            self.section.alignment.is_some() || self.section.pick_active;
+                        if ui
+                            .add_enabled(can_reset, egui::Button::new("Reset Axis"))
+                            .clicked()
+                        {
+                            self.reset_profile_alignment();
+                        }
+                    });
                     ctrl.horizontal(|ui| {
                         if ui.button("< Prev [").clicked() {
                             self.step_profile(-self.profile_step);

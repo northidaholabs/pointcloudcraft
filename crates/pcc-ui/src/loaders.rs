@@ -146,6 +146,7 @@ impl PccApp {
                 self.redo_stack.clear();
                 self.profile_center_x = (c.bounds.min_local[0] + c.bounds.max_local[0]) * 0.5;
                 self.profile_sync_3d = false;
+                self.section.clear();
                 self.show_slicer = false;
                 self.slice = SliceBox {
                     enabled: false,
@@ -236,6 +237,7 @@ impl PccApp {
                     self.redo_stack.clear();
                     self.profile_center_x = (bounds.min_local[0] + bounds.max_local[0]) * 0.5;
                     self.profile_sync_3d = false;
+                    self.section.clear();
                     self.show_slicer = false;
                     self.slice = SliceBox {
                         enabled: false,

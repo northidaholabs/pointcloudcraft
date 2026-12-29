@@ -7,7 +7,7 @@ use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
     feature_id_for_point, pick_nearest_dxf_to_ray_ex, pick_nearest_point_to_ray_ex, DxfPoint3d,
-    FeatureReviewStatus, PointMeasurement, QaStatus,
+    FeatureReviewStatus, PointMeasurement, QaStatus, SectionAlignment,
 };
 use pcc_render::RenderParams;
 use std::time::Instant;
@@ -131,7 +131,8 @@ impl PccApp {
                     && (self.measure_mode
                         || self.draft_mode
                         || self.drop_point_mode
-                        || self.inline_edit.pick_move_target.is_some())
+                        || self.inline_edit.pick_move_target.is_some()
+                        || self.section.pick_active)
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
@@ -238,31 +239,73 @@ impl PccApp {
                             ortho_cloud_r,
                             self.practitioner_fx.hide_sor_outliers,
                         ) {
-                            let m = PointMeasurement::from_gpu_point(pt, self.cloud.origin_world);
-                            if self.draft_mode {
-                                self.draft_active.push(m.world_xyz);
-                                self.status_msg = format!(
-                                    "Draft {}: {} vertices (Enter or Finish to commit)",
-                                    self.draft_layer,
-                                    self.draft_active.len()
-                                );
-                                self.refresh_lines();
-                            } else if self.drop_point_mode {
-                                let layer = self.drop_point_layer.clone();
-                                let id = feature_id_for_point(&layer, m.world_xyz);
-                                self.push_undo_snapshot();
-                                self.added_points.push(DxfPoint3d {
-                                    layer: layer.clone(),
-                                    pos: m.world_xyz,
-                                });
-                                self.feature_reviews
-                                    .insert(id.clone(), FeatureReviewStatus::Verified);
-                                self.active_feature_id = Some(id);
-                                self.status_msg = format!(
-                                    "Added human-verified {} at E {:.2}, N {:.2}, Z {:.2}",
-                                    layer, m.world_xyz[0], m.world_xyz[1], m.world_xyz[2]
-                                );
-                                self.refresh_lines();
+                            if self.section.pick_active {
+                                match self.section.pick_first_xyz {
+                                    None => {
+                                        self.section.pick_first_xyz = Some(pt.pos);
+                                        self.status_msg =
+                                            "Pick 2-Pt Baseline: click second point to set bearing"
+                                                .into();
+                                    }
+                                    Some(first) => {
+                                        let p1 = [first[0], first[1]];
+                                        let p2 = [pt.pos[0], pt.pos[1]];
+                                        match SectionAlignment::from_two_points(
+                                            p1,
+                                            p2,
+                                            self.profile_depth,
+                                        ) {
+                                            Ok(mut align) => {
+                                                let len = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+                                                align.station = len * 0.5;
+                                                let az = align.azimuth_deg;
+                                                self.section.alignment = Some(align);
+                                                self.section.pick_active = false;
+                                                self.section.pick_first_xyz = None;
+                                                self.show_profile = true;
+                                                self.profile_visited = true;
+                                                self.slice.enabled = self.show_slicer;
+                                                self.refresh_lines();
+                                                self.status_msg = format!(
+                                                    "Section baseline set · Azimuth {:.1}°",
+                                                    az
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.status_msg =
+                                                    format!("Pick distinct second point: {}", e);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let m =
+                                    PointMeasurement::from_gpu_point(pt, self.cloud.origin_world);
+                                if self.draft_mode {
+                                    self.draft_active.push(m.world_xyz);
+                                    self.status_msg = format!(
+                                        "Draft {}: {} vertices (Enter or Finish to commit)",
+                                        self.draft_layer,
+                                        self.draft_active.len()
+                                    );
+                                    self.refresh_lines();
+                                } else if self.drop_point_mode {
+                                    let layer = self.drop_point_layer.clone();
+                                    let id = feature_id_for_point(&layer, m.world_xyz);
+                                    self.push_undo_snapshot();
+                                    self.added_points.push(DxfPoint3d {
+                                        layer: layer.clone(),
+                                        pos: m.world_xyz,
+                                    });
+                                    self.feature_reviews
+                                        .insert(id.clone(), FeatureReviewStatus::Verified);
+                                    self.active_feature_id = Some(id);
+                                    self.status_msg = format!(
+                                        "Added human-verified {} at E {:.2}, N {:.2}, Z {:.2}",
+                                        layer, m.world_xyz[0], m.world_xyz[1], m.world_xyz[2]
+                                    );
+                                    self.refresh_lines();
+                                }
                             }
                         } else {
                             self.status_msg = "No visible point under cursor".into();
@@ -304,6 +347,23 @@ impl PccApp {
                 if !modal_open {
                     self.draw_3d_qa_pins(ui, rect);
                     self.draw_vertex_drag_handles(ui, rect);
+                    if let Some(p1) = self.section.pick_first_xyz {
+                        if let Some([sx, sy]) =
+                            self.camera
+                                .project_to_viewport(p1, rect.width(), rect.height())
+                        {
+                            let sp = egui::pos2(rect.left() + sx, rect.top() + sy);
+                            if rect.contains(sp) {
+                                let p = ui.painter_at(rect);
+                                p.circle_filled(sp, 5.5, theme::ACCENT_CYAN);
+                                p.circle_stroke(
+                                    sp,
+                                    10.0,
+                                    egui::Stroke::new(1.5_f32, theme::ACCENT_CYAN),
+                                );
+                            }
+                        }
+                    }
                 }
 
                 if hovering_files {

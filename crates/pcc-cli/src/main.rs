@@ -412,6 +412,23 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "pcc_profile_section",
+                        "description": "Set an arbitrary-bearing 2D cross-section alignment (origin_xy, azimuth_deg, station, depth, half_width, or 2-point p1/p2 baseline), reset:true to return to Station X, or {} to query.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "origin_xy": { "type": "array", "items": { "type": "number" } },
+                                "azimuth_deg": { "type": "number" },
+                                "station": { "type": "number" },
+                                "depth": { "type": "number" },
+                                "half_width": { "type": "number" },
+                                "p1": { "type": "array", "items": { "type": "number" } },
+                                "p2": { "type": "array", "items": { "type": "number" } },
+                                "reset": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
                         "name": "pcc_save_workspace",
                         "description": "Save the current PointCloudCraft workspace (camera, class visibility, grid, QA decisions, drafted polylines) to a .pcc.json file.",
                         "inputSchema": {
@@ -685,6 +702,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.draft", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_profile_section" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.profile_section", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
                 "pcc_save_workspace" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.save_workspace", args_val)
@@ -828,6 +850,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_sync"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_report_bug"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_profile_section"));
         assert!(tools.iter().any(|t| {
             t["name"] == "pcc_live_view"
                 && t["inputSchema"]["properties"]["intensity_range"].is_object()
@@ -843,7 +866,7 @@ mod tests {
             t["name"] == "pcc_append_clouds" && t["inputSchema"]["properties"]["paths"].is_object()
         }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_survey"));
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

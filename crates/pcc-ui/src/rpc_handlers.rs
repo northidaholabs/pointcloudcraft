@@ -395,6 +395,7 @@ impl PccApp {
             }
             "pcc.measure" => self.handle_rpc_measure(id, params),
             "pcc.draft" => self.handle_rpc_draft(id, params),
+            "pcc.profile_section" => self.handle_rpc_profile_section(id, params),
             "pcc.x9_status" => self.handle_rpc_x9_status(id, params),
             "pcc.x9_sync" => self.handle_rpc_x9_sync(id, params),
             "pcc.save_workspace" => self.handle_rpc_save_workspace(id, params),
@@ -1987,5 +1988,87 @@ mod tests {
         assert_eq!(override_res["result"]["updated"], true);
         assert_eq!(app.intensity_range, [0.1, 0.9]);
         assert!(app.edl_enabled);
+    }
+
+    #[test]
+    fn rpc_profile_section_sets_alignment_baseline_resets_and_validates() {
+        let mut app = test_app(false);
+
+        // Query when inactive.
+        let q0 = app
+            .handle_control_rpc(json!(801), "pcc.profile_section", &json!({}))
+            .unwrap();
+        assert_eq!(q0["result"]["active"], false);
+        assert!(q0["result"]["alignment"].is_null());
+
+        // Set explicit alignment at 135 degrees.
+        let set_ok = app
+            .handle_control_rpc(
+                json!(802),
+                "pcc.profile_section",
+                &json!({
+                    "origin_xy": [2.0, -4.0],
+                    "azimuth_deg": 495.0,
+                    "station": 6.0,
+                    "depth": 3.5,
+                    "half_width": 12.0
+                }),
+            )
+            .unwrap();
+        assert_eq!(set_ok["result"]["active"], true);
+        assert_eq!(set_ok["result"]["alignment"]["azimuth_deg"], 135.0);
+        assert_eq!(set_ok["result"]["alignment"]["station"], 6.0);
+        assert_eq!(set_ok["result"]["alignment"]["depth"], 3.5);
+        assert_eq!(set_ok["result"]["alignment"]["half_width"], 12.0);
+        assert!(app.pending_lines_upload.is_some());
+
+        // 2-point baseline sets alignment and validates coincident / missing p2.
+        let two_pt = app
+            .handle_control_rpc(
+                json!(803),
+                "pcc.profile_section",
+                &json!({ "p1": [0.0, 0.0], "p2": [10.0, 10.0], "depth": 4.0 }),
+            )
+            .unwrap();
+        assert_eq!(two_pt["result"]["active"], true);
+        let az = two_pt["result"]["alignment"]["azimuth_deg"]
+            .as_f64()
+            .unwrap();
+        assert!((az - 45.0).abs() < 1e-3);
+
+        let bad_coinc = app
+            .handle_control_rpc(
+                json!(804),
+                "pcc.profile_section",
+                &json!({ "p1": [1.0, 2.0], "p2": [1.0, 2.0] }),
+            )
+            .unwrap();
+        assert_eq!(bad_coinc["error"]["code"], -32602);
+
+        let bad_half = app
+            .handle_control_rpc(
+                json!(805),
+                "pcc.profile_section",
+                &json!({ "p1": [0.0, 0.0] }),
+            )
+            .unwrap();
+        assert_eq!(bad_half["error"]["code"], -32602);
+
+        let bad_conflict = app
+            .handle_control_rpc(
+                json!(806),
+                "pcc.profile_section",
+                &json!({ "reset": true, "azimuth_deg": 90.0 }),
+            )
+            .unwrap();
+        assert_eq!(bad_conflict["error"]["code"], -32602);
+
+        // Reset restores axis-aligned Station X mode.
+        let rst = app
+            .handle_control_rpc(json!(807), "pcc.profile_section", &json!({ "reset": true }))
+            .unwrap();
+        assert_eq!(rst["result"]["active"], false);
+        assert_eq!(rst["result"]["reset"], true);
+        assert!(app.section.alignment.is_none());
     }
 }

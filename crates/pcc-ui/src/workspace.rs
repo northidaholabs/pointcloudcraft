@@ -118,6 +118,7 @@ impl PccApp {
             self.draft_closed,
             &self.measure_points,
             self.active_feature_id.as_deref(),
+            self.section.alignment.as_ref(),
         ));
     }
 
