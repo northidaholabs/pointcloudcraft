@@ -1,8 +1,11 @@
 use pcc_core::{
-    adapt_local, build_batch_items, default_inventory_path, load_and_verify_manifest,
-    run_batch_fifo, run_native_extraction_path_with_profile, AdaptOutcome, AdaptRequest,
-    BatchItemState, NarrowAiConfig, NarrowAiTarget, NarrowAiWorkflow, ProcessedInventory,
-    SensorProfile,
+    adapt_local, build_batch_items, default_inventory_path, export_cloud_las_laz, export_geojson,
+    export_scope_for_cloud, export_survey_csv, load_and_verify_manifest, qa::sha256_file,
+    receipt_path_for_export, run_batch_fifo, run_native_extraction_path_with_profile,
+    validate_export_path, write_export_receipt_with_meta, AdaptOutcome, AdaptRequest,
+    BatchItemState, CsvCoordOrder, DxfDocument, ExportReceiptMeta, NarrowAiConfig, NarrowAiTarget,
+    NarrowAiWorkflow, PointCloud, ProcessedInventory, QaQueue, SensorProfile, SurveyExportFormat,
+    DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -330,4 +333,134 @@ pub(crate) fn run_mcp_stdio(handle_line: impl Fn(&str) -> Option<Value>) -> std:
         }
     }
     Ok(())
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ExportArgs {
+    /// Input .las/.laz/.tzf/.ply point cloud file
+    pub(crate) cloud: PathBuf,
+    /// Output deliverable file path
+    #[arg(short, long)]
+    pub(crate) out: PathBuf,
+    /// Export format: laz|las|csv_pnezd|csv_penzd|geojson|dxf
+    #[arg(short, long)]
+    pub(crate) format: String,
+    /// Optional 3D DXF overlay geometry for CSV/GeoJSON/DXF exports
+    #[arg(long)]
+    pub(crate) dxf: Option<PathBuf>,
+    /// Include 3D polyline vertices as numbered rows in CSV exports (default: true)
+    #[arg(long, conflicts_with = "no_polyline_vertices")]
+    pub(crate) include_polyline_vertices: bool,
+    /// Exclude 3D polyline vertices from CSV exports (export only standalone points)
+    #[arg(long, conflicts_with = "include_polyline_vertices")]
+    pub(crate) no_polyline_vertices: bool,
+    /// Optional ASPRS class bitmask for LAS/LAZ exports (default: all classes)
+    #[arg(long, default_value_t = u32::MAX)]
+    pub(crate) class_mask: u32,
+}
+
+pub(crate) fn run_export_cmd(args: ExportArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let fmt = SurveyExportFormat::from_str_loose(&args.format).ok_or_else(|| {
+        format!(
+            "Unknown export format '{}' (expected laz|las|csv_pnezd|csv_penzd|geojson|dxf)",
+            args.format
+        )
+    })?;
+    let out_path = validate_export_path(&args.out, fmt)?;
+    let include_polyline_vertices = if args.no_polyline_vertices {
+        false
+    } else if args.include_polyline_vertices {
+        true
+    } else {
+        DEFAULT_INCLUDE_POLYLINE_VERTICES
+    };
+    let cloud = PointCloud::from_las_path(&args.cloud)?;
+    let qa = QaQueue::default();
+    let mut receipt_meta = ExportReceiptMeta {
+        format: Some(fmt),
+        ..Default::default()
+    };
+    let count = match fmt {
+        SurveyExportFormat::Laz | SurveyExportFormat::Las => {
+            let exported = export_cloud_las_laz(&cloud, &out_path, args.class_mask, None)?;
+            receipt_meta.exported_point_count = Some(exported);
+            receipt_meta.export_scope = Some(export_scope_for_cloud(args.class_mask, None).into());
+            receipt_meta.class_mask = (args.class_mask != u32::MAX).then_some(args.class_mask);
+            exported
+        }
+        SurveyExportFormat::CsvPnezd
+        | SurveyExportFormat::CsvPenzd
+        | SurveyExportFormat::GeoJson
+        | SurveyExportFormat::Dxf => {
+            let doc = match &args.dxf {
+                Some(p) => {
+                    receipt_meta.overlay_source_path = Some(p.clone());
+                    receipt_meta.overlay_sha256 = Some(sha256_file(p)?);
+                    receipt_meta.export_scope = Some("overlay_dxf".into());
+                    DxfDocument::from_dxf_path(p)?
+                }
+                None => {
+                    receipt_meta.export_scope = Some("cloud_derived".into());
+                    DxfDocument::from_cloud_and_qa(&cloud, &qa)?
+                }
+            };
+            if doc.points.is_empty() && doc.polylines.is_empty() {
+                return Err(format!(
+                    "Nothing to export for format '{}': resulting document has 0 points and 0 polylines (pass --dxf with extracted vector geometry)",
+                    fmt.as_str()
+                )
+                .into());
+            }
+            match fmt {
+                SurveyExportFormat::CsvPnezd => export_survey_csv(
+                    &doc,
+                    &out_path,
+                    CsvCoordOrder::Pnezd,
+                    include_polyline_vertices,
+                )?,
+                SurveyExportFormat::CsvPenzd => export_survey_csv(
+                    &doc,
+                    &out_path,
+                    CsvCoordOrder::Penzd,
+                    include_polyline_vertices,
+                )?,
+                SurveyExportFormat::GeoJson => export_geojson(&doc, &cloud.crs, &out_path)?,
+                SurveyExportFormat::Dxf => {
+                    doc.write_dxf(&out_path)?;
+                    doc.polylines.len() + doc.points.len()
+                }
+                SurveyExportFormat::Laz | SurveyExportFormat::Las => 0,
+            }
+        }
+    };
+    let receipt_path = receipt_path_for_export(&out_path);
+    let receipt =
+        write_export_receipt_with_meta(&cloud, &out_path, &qa, &receipt_path, &receipt_meta)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "exported": true,
+            "format": fmt.as_str(),
+            "path": out_path,
+            "receipt_path": receipt_path,
+            "output_sha256": receipt.output_sha256,
+            "count": count,
+            "disclaimer": "Drafting aid for licensed PLS review — not a sealed survey."
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn export_survey_mcp_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["format", "path"],
+        "properties": {
+            "format": { "type": "string", "description": "dxf | laz | las | csv_pnezd | csv_penzd | geojson" },
+            "path": { "type": "string", "description": "Destination output file path" },
+            "apply_slice": { "type": "boolean", "description": "Apply active 3D slice box filter to LAS/LAZ export" },
+            "apply_class_mask": { "type": "boolean", "description": "Apply active ASPRS class visibility mask to LAS/LAZ export" },
+            "include_polyline_vertices": { "type": "boolean", "description": "Include 3D polyline vertices as rows in CSV exports (default: true)" }
+        }
+    })
 }

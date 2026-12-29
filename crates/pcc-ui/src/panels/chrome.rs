@@ -241,6 +241,9 @@ impl PccApp {
                         .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
                     self.draw_intensity_colormap_controls(ui);
                     self.draw_practitioner_strip_pills(ui);
+                    ui.menu_button("Export", |ui| {
+                        self.draw_export_menu(ui);
+                    });
                     ui.menu_button("Engine", |ui| {
                         ui.checkbox(&mut self.compute_raster, "Compute Rasterizer")
                             .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");

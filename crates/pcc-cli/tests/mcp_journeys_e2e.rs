@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 25, "expected exactly 25 MCP tools");
+    assert_eq!(tools.len(), 26, "expected exactly 26 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -173,6 +173,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_live_ui",
         "pcc_x9_status",
         "pcc_x9_sync",
+        "pcc_export_survey",
         "pcc_report_bug",
     ]
     .into_iter()
@@ -877,4 +878,373 @@ fn mcp_draft_polyline_closed_short_surfaces_error() {
     assert_eq!(payload["vertex_count"], 3);
     assert_eq!(payload["drafted_count"], 1);
     assert!((payload["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+}
+
+#[test]
+fn cli_export_laz_csv_geojson_and_mcp_export_survey_e2e() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_export_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+
+    let las_in = dir.join("input_epsg2243.las");
+    let (_, _, expected_pts) = write_synthetic_epsg2243_usft_las(&las_in);
+
+    let dxf_in = dir.join("overlay.dxf");
+    let mut doc = pcc_core::DxfDocument::default();
+    doc.add_point("POLE", [2_450_125.0, 1_980_655.0, 2_150.5])
+        .expect("add point");
+    doc.add_polyline(
+        "BLDG",
+        vec![
+            [2_450_123.0, 1_980_654.0, 2_150.0],
+            [2_450_128.0, 1_980_654.0, 2_150.0],
+            [2_450_128.0, 1_980_659.0, 2_150.0],
+        ],
+        true,
+    )
+    .expect("add closed poly");
+    doc.write_dxf(&dxf_in).expect("write dxf");
+
+    // 1. CLI `pcc export` -> LAZ
+    let laz_out = dir.join("out.laz");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &laz_out.to_string_lossy(),
+            "--format",
+            "laz",
+        ])
+        .output()
+        .expect("pcc export laz");
+    assert!(
+        out.status.success(),
+        "pcc export laz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("laz summary json");
+    assert_eq!(summary["exported"], true);
+    assert_eq!(summary["format"], "laz");
+    assert_eq!(summary["count"].as_u64(), Some(expected_pts as u64));
+    let laz_receipt = pcc_core::receipt_path_for_export(&laz_out);
+    assert!(laz_receipt.is_file());
+    assert!(pcc_core::Receipt::verify_file_for_dxf(&laz_receipt, &laz_out).is_ok());
+
+    // 2. CLI `pcc export` -> PNEZD CSV defaults to include_polyline_vertices = true (matches RPC/GUI/MCP)
+    let csv_out = dir.join("out_pnezd.csv");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &csv_out.to_string_lossy(),
+            "--format",
+            "csv_pnezd",
+            "--dxf",
+            &dxf_in.to_string_lossy(),
+        ])
+        .output()
+        .expect("pcc export csv_pnezd");
+    assert!(
+        out.status.success(),
+        "pcc export csv_pnezd failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv_txt = std::fs::read_to_string(&csv_out).expect("read csv");
+    let lines: Vec<&str> = csv_txt.lines().collect();
+    assert_eq!(lines[0], "Point,Northing,Easting,Elevation,Description");
+    assert_eq!(lines.len(), 5); // header + 1 point + 3 vertices (matches RPC default!)
+    let csv_summary: Value = serde_json::from_slice(&out.stdout).expect("csv summary json");
+    assert_eq!(csv_summary["count"].as_u64(), Some(4));
+
+    // Verify receipt records overlay DXF source path and SHA-256.
+    let csv_receipt_path = pcc_core::receipt_path_for_export(&csv_out);
+    let csv_receipt = pcc_core::Receipt::verify_file_for_dxf(&csv_receipt_path, &csv_out)
+        .expect("verify csv receipt");
+    assert_eq!(csv_receipt.export_format.as_deref(), Some("csv_pnezd"));
+    assert_eq!(csv_receipt.export_scope.as_deref(), Some("overlay_dxf"));
+    assert_eq!(
+        csv_receipt.overlay_source_file.as_deref(),
+        Some(dxf_in.to_string_lossy().as_ref())
+    );
+    let expected_dxf_sha = pcc_core::qa::sha256_file(&dxf_in).expect("sha256 dxf");
+    assert_eq!(
+        csv_receipt.overlay_sha256.as_deref(),
+        Some(expected_dxf_sha.as_str())
+    );
+
+    // 2b. CLI `--no-polyline-vertices` opts out cleanly (exports only standalone points).
+    let csv_no_pl = dir.join("out_pnezd_no_pl.csv");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &csv_no_pl.to_string_lossy(),
+            "--format",
+            "csv_pnezd",
+            "--dxf",
+            &dxf_in.to_string_lossy(),
+            "--no-polyline-vertices",
+        ])
+        .output()
+        .expect("pcc export csv_pnezd --no-polyline-vertices");
+    assert!(
+        out.status.success(),
+        "pcc export --no-polyline-vertices failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv_no_pl_txt = std::fs::read_to_string(&csv_no_pl).expect("read csv_no_pl");
+    assert_eq!(csv_no_pl_txt.lines().count(), 2); // header + 1 point
+
+    // 2c. Class-masked LAZ receipt records actual exported point count (not full cloud count).
+    let las_mixed = dir.join("mixed_classes.las");
+    {
+        let mut builder = las::Builder::from((1, 4));
+        builder.point_format = las::point::Format::new(6).expect("format 6");
+        let header = builder.into_header().expect("header");
+        let mut writer = las::Writer::from_path(&las_mixed, header).expect("writer");
+        for (i, cls) in [
+            las::point::Classification::Ground,
+            las::point::Classification::Ground,
+            las::point::Classification::HighVegetation,
+            las::point::Classification::Building,
+            las::point::Classification::Unclassified,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writer
+                .write_point(las::Point {
+                    x: i as f64,
+                    y: 0.0,
+                    z: 0.0,
+                    classification: cls,
+                    gps_time: Some(0.0),
+                    ..Default::default()
+                })
+                .expect("write pt");
+        }
+        writer.close().expect("close writer");
+    }
+    let masked_laz = dir.join("ground_only.laz");
+    let ground_mask = (1u32 << 2).to_string();
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_mixed.to_string_lossy(),
+            "--out",
+            &masked_laz.to_string_lossy(),
+            "--format",
+            "laz",
+            "--class-mask",
+            &ground_mask,
+        ])
+        .output()
+        .expect("pcc export masked laz");
+    assert!(
+        out.status.success(),
+        "pcc export masked laz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let masked_rec_path = pcc_core::receipt_path_for_export(&masked_laz);
+    let masked_rec = pcc_core::Receipt::verify_file_for_dxf(&masked_rec_path, &masked_laz)
+        .expect("verify masked laz receipt");
+    assert_eq!(masked_rec.exported_point_count, Some(2));
+    assert_eq!(masked_rec.export_scope.as_deref(), Some("class_masked"));
+    assert_eq!(masked_rec.class_mask, Some(1u32 << 2));
+
+    // 3. CLI `pcc export` -> GeoJSON with closed Polygon ring
+    let gj_out = dir.join("out.geojson");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &gj_out.to_string_lossy(),
+            "--format",
+            "geojson",
+            "--dxf",
+            &dxf_in.to_string_lossy(),
+        ])
+        .output()
+        .expect("pcc export geojson");
+    assert!(
+        out.status.success(),
+        "pcc export geojson failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gj: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gj_out).expect("read geojson")).unwrap();
+    assert_eq!(gj["type"], "FeatureCollection");
+    let feats = gj["features"].as_array().expect("features");
+    assert_eq!(feats.len(), 2);
+    assert_eq!(feats[1]["geometry"]["type"], "Polygon");
+    let ring = feats[1]["geometry"]["coordinates"][0]
+        .as_array()
+        .expect("ring");
+    assert_eq!(ring.len(), 4);
+    assert_eq!(ring[0], ring[3]);
+
+    // 4. MCP `pcc_export_survey` fails closed cleanly when no live window is running.
+    let resps = run_mcp_session(
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_export_survey",
+                "arguments": {
+                    "format": "laz",
+                    "path": laz_out.to_string_lossy()
+                }
+            }
+        })
+        .to_string()],
+        &[],
+    );
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0]["id"], 77);
+    assert_eq!(resps[0]["result"]["isError"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_export_rejects_format_extension_mismatch() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_export_bad_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+
+    let las_in = dir.join("input_epsg2243.las");
+    write_synthetic_epsg2243_usft_las(&las_in);
+
+    // Mismatched format/extension pairs and missing extension must fail before creating files.
+    for (fmt, name) in [
+        ("laz", "bad.csv"),
+        ("las", "bad.laz"),
+        ("csv_pnezd", "bad.txt"),
+        ("csv_penzd", "bad.geojson"),
+        ("geojson", "bad.csv"),
+        ("dxf", "bad.laz"),
+        ("laz", "no_extension"),
+    ] {
+        let out_path = dir.join(name);
+        let out = Command::new(pcc_bin())
+            .args([
+                "export",
+                &las_in.to_string_lossy(),
+                "--out",
+                &out_path.to_string_lossy(),
+                "--format",
+                fmt,
+            ])
+            .output()
+            .expect("run pcc export mismatch");
+        assert!(
+            !out.status.success(),
+            "CLI should reject format={} out={}",
+            fmt,
+            name
+        );
+        assert!(
+            !out_path.exists(),
+            "CLI must not create mismatched output {}",
+            name
+        );
+    }
+
+    // Control characters in output path must be rejected.
+    let bad_ctrl = format!("{}/bad\nname.laz", dir.to_string_lossy());
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &bad_ctrl,
+            "--format",
+            "laz",
+        ])
+        .output()
+        .expect("run pcc export control char");
+    assert!(!out.status.success());
+
+    // Symlink target must be rejected without touching the symlink destination.
+    #[cfg(unix)]
+    {
+        let target = dir.join("real.laz");
+        std::fs::write(&target, b"untouched").expect("write target");
+        let link = dir.join("link.laz");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        let out = Command::new(pcc_bin())
+            .args([
+                "export",
+                &las_in.to_string_lossy(),
+                "--out",
+                &link.to_string_lossy(),
+                "--format",
+                "laz",
+            ])
+            .output()
+            .expect("run pcc export symlink");
+        assert!(!out.status.success());
+        assert_eq!(std::fs::read(&target).expect("read target"), b"untouched");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_export_empty_doc_without_dxf_errors() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_export_empty_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+
+    let las_in = dir.join("input_epsg2243.las");
+    write_synthetic_epsg2243_usft_las(&las_in);
+
+    for (fmt, name) in [
+        ("csv_pnezd", "empty_pnezd.csv"),
+        ("csv_penzd", "empty_penzd.csv"),
+        ("geojson", "empty.geojson"),
+        ("dxf", "empty.dxf"),
+    ] {
+        let out_path = dir.join(name);
+        let out = Command::new(pcc_bin())
+            .args([
+                "export",
+                &las_in.to_string_lossy(),
+                "--out",
+                &out_path.to_string_lossy(),
+                "--format",
+                fmt,
+            ])
+            .output()
+            .expect("run pcc export empty doc");
+        assert!(
+            !out.status.success(),
+            "CLI should fail for empty {} export without --dxf",
+            fmt
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("0 points and 0 polylines"),
+            "unexpected stderr for {}: {}",
+            fmt,
+            stderr
+        );
+        assert!(
+            !out_path.exists(),
+            "empty deliverable should not be written for {}",
+            fmt
+        );
+        assert!(
+            !pcc_core::receipt_path_for_export(&out_path).exists(),
+            "receipt should not be written for empty {}",
+            fmt
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

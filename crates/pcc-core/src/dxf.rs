@@ -376,94 +376,102 @@ impl DxfDocument {
             layers.insert(pt.layer.clone());
         }
 
-        let file = File::create(path)?;
-        let mut w = BufWriter::new(file);
+        let out_path = path.as_ref();
+        let (tmp_path, file) = crate::export::create_sibling_tmp(out_path)?;
+        let write_res = (|| -> Result<()> {
+            let mut w = BufWriter::new(file);
 
-        // Optional DXF 999 comment header (sanitized to a single line so group codes cannot be injected)
-        if let Some(comment) = &self.header_comment {
-            let clean: String = comment
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-                .collect();
-            if !clean.trim().is_empty() {
-                writeln!(w, "999\n{}", clean.trim())?;
+            // Optional DXF 999 comment header (sanitized to a single line so group codes cannot be injected)
+            if let Some(comment) = &self.header_comment {
+                let clean: String = comment
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .collect();
+                if !clean.trim().is_empty() {
+                    writeln!(w, "999\n{}", clean.trim())?;
+                }
             }
-        }
 
-        // HEADER section (R12 / AC1009)
-        writeln!(w, "0\nSECTION\n2\nHEADER")?;
-        writeln!(w, "9\n$ACADVER\n1\n{}", DXF_ACADVER)?;
-        writeln!(w, "0\nENDSEC")?;
-
-        // TABLES section with declared LTYPE (CONTINUOUS) and LAYER tables
-        writeln!(w, "0\nSECTION\n2\nTABLES")?;
-        writeln!(w, "0\nTABLE\n2\nLTYPE\n70\n1")?;
-        writeln!(
-            w,
-            "0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0"
-        )?;
-        writeln!(w, "0\nENDTAB")?;
-        writeln!(w, "0\nTABLE\n2\nLAYER\n70\n{}", layers.len())?;
-        for layer in &layers {
-            let color = match layer.as_str() {
-                "ADA_CURB_RAMP" => 6,
-                "STORM_INLET" => 4,
-                _ => 7,
-            };
-            writeln!(
-                w,
-                "0\nLAYER\n2\n{}\n70\n0\n62\n{}\n6\nCONTINUOUS",
-                layer, color
-            )?;
-        }
-        writeln!(w, "0\nENDTAB\n0\nENDSEC")?;
-
-        // Optional BLOCKS section for ADA_CURB_RAMP and STORM_INLET CAD block symbols
-        let has_ramp = self.points.iter().any(|p| p.layer == "ADA_CURB_RAMP");
-        let has_inlet = self.points.iter().any(|p| p.layer == "STORM_INLET");
-        if has_ramp || has_inlet {
-            writeln!(w, "0\nSECTION\n2\nBLOCKS")?;
-            if has_inlet {
-                write_topo_block_def(&mut w, "STORM_INLET")?;
-            }
-            if has_ramp {
-                write_topo_block_def(&mut w, "ADA_CURB_RAMP")?;
-            }
+            // HEADER section (R12 / AC1009)
+            writeln!(w, "0\nSECTION\n2\nHEADER")?;
+            writeln!(w, "9\n$ACADVER\n1\n{}", DXF_ACADVER)?;
             writeln!(w, "0\nENDSEC")?;
-        }
 
-        // ENTITIES section with 3D POLYLINE, POINT, and optional BLOCK INSERT entities
-        writeln!(w, "0\nSECTION\n2\nENTITIES")?;
-        for pl in &self.polylines {
-            let flags = if pl.closed { 9 } else { 8 }; // 8 = 3D polyline, 1 = closed
-            writeln!(w, "0\nPOLYLINE\n8\n{}\n66\n1\n70\n{}", pl.layer, flags)?;
-            writeln!(w, "10\n0.0\n20\n0.0\n30\n0.0")?;
-            for v in &pl.vertices {
-                writeln!(
-                    w,
-                    "0\nVERTEX\n8\n{}\n70\n32\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}",
-                    pl.layer, v[0], v[1], v[2]
-                )?;
-            }
-            writeln!(w, "0\nSEQEND")?;
-        }
-        for pt in &self.points {
+            // TABLES section with declared LTYPE (CONTINUOUS) and LAYER tables
+            writeln!(w, "0\nSECTION\n2\nTABLES")?;
+            writeln!(w, "0\nTABLE\n2\nLTYPE\n70\n1")?;
             writeln!(
                 w,
-                "0\nPOINT\n8\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}",
-                pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
+                "0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0"
             )?;
-            if matches!(pt.layer.as_str(), "ADA_CURB_RAMP" | "STORM_INLET") {
+            writeln!(w, "0\nENDTAB")?;
+            writeln!(w, "0\nTABLE\n2\nLAYER\n70\n{}", layers.len())?;
+            for layer in &layers {
+                let color = match layer.as_str() {
+                    "ADA_CURB_RAMP" => 6,
+                    "STORM_INLET" => 4,
+                    _ => 7,
+                };
                 writeln!(
                     w,
-                    "0\nINSERT\n8\n{}\n2\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}\n41\n1.0\n42\n1.0\n43\n1.0\n50\n0.0",
-                    pt.layer, pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
+                    "0\nLAYER\n2\n{}\n70\n0\n62\n{}\n6\nCONTINUOUS",
+                    layer, color
                 )?;
             }
+            writeln!(w, "0\nENDTAB\n0\nENDSEC")?;
+
+            // Optional BLOCKS section for ADA_CURB_RAMP and STORM_INLET CAD block symbols
+            let has_ramp = self.points.iter().any(|p| p.layer == "ADA_CURB_RAMP");
+            let has_inlet = self.points.iter().any(|p| p.layer == "STORM_INLET");
+            if has_ramp || has_inlet {
+                writeln!(w, "0\nSECTION\n2\nBLOCKS")?;
+                if has_inlet {
+                    write_topo_block_def(&mut w, "STORM_INLET")?;
+                }
+                if has_ramp {
+                    write_topo_block_def(&mut w, "ADA_CURB_RAMP")?;
+                }
+                writeln!(w, "0\nENDSEC")?;
+            }
+
+            // ENTITIES section with 3D POLYLINE, POINT, and optional BLOCK INSERT entities
+            writeln!(w, "0\nSECTION\n2\nENTITIES")?;
+            for pl in &self.polylines {
+                let flags = if pl.closed { 9 } else { 8 }; // 8 = 3D polyline, 1 = closed
+                writeln!(w, "0\nPOLYLINE\n8\n{}\n66\n1\n70\n{}", pl.layer, flags)?;
+                writeln!(w, "10\n0.0\n20\n0.0\n30\n0.0")?;
+                for v in &pl.vertices {
+                    writeln!(
+                        w,
+                        "0\nVERTEX\n8\n{}\n70\n32\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}",
+                        pl.layer, v[0], v[1], v[2]
+                    )?;
+                }
+                writeln!(w, "0\nSEQEND")?;
+            }
+            for pt in &self.points {
+                writeln!(
+                    w,
+                    "0\nPOINT\n8\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}",
+                    pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
+                )?;
+                if matches!(pt.layer.as_str(), "ADA_CURB_RAMP" | "STORM_INLET") {
+                    writeln!(
+                        w,
+                        "0\nINSERT\n8\n{}\n2\n{}\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}\n41\n1.0\n42\n1.0\n43\n1.0\n50\n0.0",
+                        pt.layer, pt.layer, pt.pos[0], pt.pos[1], pt.pos[2]
+                    )?;
+                }
+            }
+            writeln!(w, "0\nENDSEC\n0\nEOF")?;
+            w.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            crate::export::remove_tmp_best_effort(&tmp_path);
+            return Err(err);
         }
-        writeln!(w, "0\nENDSEC\n0\nEOF")?;
-        w.flush()?;
-        Ok(())
+        crate::export::rename_or_cleanup(&tmp_path, out_path)
     }
 }
 

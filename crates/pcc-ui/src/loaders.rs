@@ -2,13 +2,11 @@ use crate::viewport::{compute_class_counts, default_color_mode_for_cloud};
 use crate::{PccApp, INTERACTIVE_REFINE_DELAY};
 use eframe::egui;
 use pcc_core::{
-    feature_id_for_point, feature_id_for_polyline, receipt_tile_inputs, CloudPointGpu, DxfDocument,
-    DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, LoadStreamEvent, PointCloud, QaQueue, Receipt,
-    TileRecord,
+    CloudPointGpu, LoadStreamEvent, PointCloud, QaQueue, TileRecord,
+    DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
 use pcc_render::SliceBox;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -53,34 +51,6 @@ impl MultiTileState {
         self.clear_for_new_cloud();
         self.pending_append_paths.clear();
     }
-}
-
-/// Validate a DXF export destination path: append missing `.dxf`, reject control characters,
-/// mismatched extensions, and symlink targets.
-pub(crate) fn validate_dxf_export_path(path: &Path) -> std::result::Result<PathBuf, String> {
-    let raw = path.to_string_lossy();
-    if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
-        return Err("Invalid DXF export path".into());
-    }
-    let normalized = match path.extension().and_then(|e| e.to_str()) {
-        None => path.with_extension("dxf"),
-        Some(ext) if ext.eq_ignore_ascii_case("dxf") => path.to_path_buf(),
-        Some(ext) => {
-            return Err(format!(
-                "Export path extension '.{}' does not match required '.dxf'",
-                ext
-            ));
-        }
-    };
-    if let Ok(meta) = std::fs::symlink_metadata(&normalized) {
-        if meta.file_type().is_symlink() {
-            return Err("Refusing to export DXF through a symlink".into());
-        }
-        if meta.is_dir() {
-            return Err("Export destination path is a directory".into());
-        }
-    }
-    Ok(normalized)
 }
 
 pub(crate) struct InFlightLoad {
@@ -473,132 +443,6 @@ impl PccApp {
         });
     }
 
-    pub(crate) fn export_dxf_dialog(&mut self) {
-        if self.loading.is_some() {
-            self.status_msg = "Wait for point cloud load to finish before exporting".into();
-            return;
-        }
-        if self.export_rx.is_some() {
-            self.status_msg = "Wait for current DXF export to finish".into();
-            return;
-        }
-        if self.save_file_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.save_file_rx = Some(rx);
-        self.status_msg = "Choose export .dxf destination…".into();
-        std::thread::spawn(move || {
-            let out_path = rfd::FileDialog::new()
-                .set_file_name("pointcloudcraft_export.dxf")
-                .add_filter("AutoCAD 3D DXF", &["dxf"])
-                .save_file();
-            if tx.send(out_path).is_err() {
-                // UI closed before save dialog returned.
-            }
-        });
-    }
-
-    pub(crate) fn build_export_dxf_document(
-        cloud: &PointCloud,
-        qa: &QaQueue,
-        overlay: Option<&DxfDocument>,
-        drafted: &[DxfPolyline3d],
-        added_pts: &[DxfPoint3d],
-        reviews: &BTreeMap<String, FeatureReviewStatus>,
-    ) -> Result<DxfDocument, String> {
-        let mut doc = DxfDocument::from_cloud_and_qa(cloud, qa)
-            .map_err(|e| format!("DXF build failed: {}", e))?;
-        if let Some(ov) = overlay {
-            for pl in &ov.polylines {
-                let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
-                if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                    doc.polylines.push(pl.clone());
-                }
-            }
-            for pt in &ov.points {
-                let id = feature_id_for_point(&pt.layer, pt.pos);
-                if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                    doc.points.push(pt.clone());
-                }
-            }
-        }
-        for pl in drafted {
-            let id = feature_id_for_polyline(&pl.layer, &pl.vertices);
-            if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                doc.polylines.push(pl.clone());
-            }
-        }
-        for pt in added_pts {
-            let id = feature_id_for_point(&pt.layer, pt.pos);
-            if reviews.get(&id).copied() != Some(FeatureReviewStatus::Rejected) {
-                doc.points.push(pt.clone());
-            }
-        }
-        Ok(doc)
-    }
-
-    pub(crate) fn start_background_export(&mut self, out_path: PathBuf) {
-        let out_path = match validate_dxf_export_path(&out_path) {
-            Ok(p) => p,
-            Err(msg) => {
-                self.status_msg = format!("Export error: {}", msg);
-                return;
-            }
-        };
-        let cloud = self.cloud.clone();
-        let qa = self.qa_queue.clone();
-        let overlay = self.overlay_dxf.clone();
-        let drafted = self.drafted_polylines.clone();
-        let added_pts = self.added_points.clone();
-        let reviews = self.feature_reviews.clone();
-        let input_tiles = if self.tiles.records.len() > 1 {
-            receipt_tile_inputs(&self.tiles.records)
-        } else {
-            Vec::new()
-        };
-        let (tx, rx) = mpsc::channel();
-        self.status_msg = format!("Exporting {} on background worker…", out_path.display());
-        self.export_rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let res = (|| -> Result<String, String> {
-                let doc = Self::build_export_dxf_document(
-                    &cloud,
-                    &qa,
-                    overlay.as_ref(),
-                    &drafted,
-                    &added_pts,
-                    &reviews,
-                )?;
-                doc.write_dxf(&out_path)
-                    .map_err(|e| format!("DXF export failed: {}", e))?;
-                let receipt_path = out_path.with_extension("receipt.json");
-                Receipt::build_and_write_with_tiles(
-                    &cloud,
-                    &out_path,
-                    &qa,
-                    &receipt_path,
-                    &input_tiles,
-                )
-                .map_err(|e| format!("Exported DXF, but failed to write receipt.json: {}", e))?;
-                Ok(format!(
-                    "Exported {} ({} lines, {} points) + {}",
-                    out_path.display(),
-                    doc.polylines.len(),
-                    doc.points.len(),
-                    receipt_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                ))
-            })();
-            if tx.send(res).is_err() {
-                // UI closed before background export finished.
-            }
-        });
-    }
-
     pub(crate) fn poll_file_dialogs(&mut self) {
         match self.pick_file_rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(opt_path)) => {
@@ -616,10 +460,16 @@ impl PccApp {
             _ => {}
         }
         match self.save_file_rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(opt_path)) => {
+            Some(Ok(opt_entry)) => {
                 self.save_file_rx = None;
-                if let Some(path) = opt_path {
-                    self.start_background_export(path);
+                if let Some((fmt, path)) = opt_entry {
+                    self.start_background_survey_export(
+                        fmt,
+                        path,
+                        self.slice.enabled,
+                        true,
+                        DEFAULT_INCLUDE_POLYLINE_VERTICES,
+                    );
                 } else {
                     self.status_msg = "Export cancelled".into();
                 }
@@ -673,9 +523,11 @@ impl PccApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export_actions::validate_dxf_export_path;
     use crate::test_app;
-    use pcc_core::QaStatus;
+    use pcc_core::{receipt_path_for_export, QaStatus, SurveyExportFormat};
     use pcc_render::ColorMode;
+    use std::path::Path;
 
     #[test]
     fn failed_startup_load_restores_consistent_demo_state() {
@@ -763,7 +615,7 @@ mod tests {
         app.export_rx = Some(rx);
         app.export_dxf_dialog();
         assert!(app.save_file_rx.is_none());
-        assert!(app.status_msg.contains("current DXF export"));
+        assert!(app.status_msg.contains("current export"));
     }
 
     #[test]
@@ -1044,6 +896,88 @@ mod tests {
         assert_eq!(app.cloud.points.len(), 12);
         assert_eq!(app.tiles.records[0].name, "stream_first.ply");
         assert_eq!(app.tiles.records[1].name, "stream_second.ply");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_dialog_appends_missing_extension_and_validates_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("pcc_save_dialog_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Extensionless paths get fmt.extension() appended for every format.
+        for (fmt, expected_name) in [
+            (SurveyExportFormat::Laz, "out.laz"),
+            (SurveyExportFormat::Las, "out.las"),
+            (SurveyExportFormat::CsvPnezd, "out.csv"),
+            (SurveyExportFormat::CsvPenzd, "out.csv"),
+            (SurveyExportFormat::GeoJson, "out.geojson"),
+            (SurveyExportFormat::Dxf, "out.dxf"),
+        ] {
+            let resolved =
+                PccApp::prepare_dialog_export_path(fmt, dir.join("out")).expect("append ext");
+            assert_eq!(resolved, dir.join(expected_name));
+        }
+
+        // 2. Feeding an extensionless path through save_file_rx writes <path>.laz + receipt.
+        let mut app = test_app(false);
+        app.cloud = PointCloud::demo_corridor();
+        let (tx, rx) = mpsc::channel();
+        app.save_file_rx = Some(rx);
+        let bare_path = dir.join("dialog_export");
+        tx.send(Some((SurveyExportFormat::Laz, bare_path.clone())))
+            .unwrap();
+        app.poll_file_dialogs();
+        assert!(app.export_rx.is_some());
+        for _ in 0..200 {
+            app.poll_background_export();
+            if app.export_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.export_rx.is_none());
+        let expected_laz = dir.join("dialog_export.laz");
+        assert!(expected_laz.is_file());
+        assert!(receipt_path_for_export(&expected_laz).is_file());
+
+        // 3. Mismatched extension is rejected before spawning a worker.
+        let bad_ext = dir.join("wrong.csv");
+        let (tx, rx) = mpsc::channel();
+        app.save_file_rx = Some(rx);
+        tx.send(Some((SurveyExportFormat::Laz, bad_ext.clone())))
+            .unwrap();
+        app.poll_file_dialogs();
+        assert!(app.export_rx.is_none());
+        assert!(app.status_msg.contains("Export path rejected"));
+        assert!(!bad_ext.exists());
+
+        // 4. Symlink target path is rejected without modifying the destination file.
+        #[cfg(unix)]
+        {
+            let real_target = dir.join("real.laz");
+            std::fs::write(&real_target, b"untouched").unwrap();
+            let link_path = dir.join("link.laz");
+            std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+
+            assert!(
+                PccApp::prepare_dialog_export_path(SurveyExportFormat::Laz, link_path.clone())
+                    .is_err()
+            );
+
+            let (tx, rx) = mpsc::channel();
+            app.save_file_rx = Some(rx);
+            tx.send(Some((SurveyExportFormat::Laz, link_path))).unwrap();
+            app.poll_file_dialogs();
+            assert!(app.export_rx.is_none());
+            assert!(app.status_msg.contains("symlink"));
+            assert_eq!(std::fs::read(&real_target).unwrap(), b"untouched");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

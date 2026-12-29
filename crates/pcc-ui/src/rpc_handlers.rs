@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 impl PccApp {
     /// Returns `Some(response)` immediately for synchronous commands, or `None` when
-    /// an async screenshot capture will reply on the next frame.
+    /// an async command (`pcc.screenshot`, `pcc.export_survey`) replies later via `reply_tx`.
     pub(crate) fn handle_control_rpc(
         &mut self,
         id: Value,
@@ -397,43 +397,9 @@ impl PccApp {
             "pcc.draft" => self.handle_rpc_draft(id, params),
             "pcc.x9_status" => self.handle_rpc_x9_status(id, params),
             "pcc.x9_sync" => self.handle_rpc_x9_sync(id, params),
-            "pcc.save_workspace" => {
-                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
-                    return err(-32602, "Invalid params: expected string 'path'");
-                };
-                if path_str.trim().is_empty() {
-                    return err(-32602, "Invalid params: 'path' cannot be empty");
-                }
-                match self.save_workspace_to_path(std::path::Path::new(path_str)) {
-                    Ok(()) => {
-                        self.status_msg = format!("Saved workspace to {}", path_str);
-                        self.agent_toast = Some(("Saved workspace".into(), Instant::now()));
-                        ok(json!({ "saved": true, "path": path_str }))
-                    }
-                    Err(e) => err(-32000, &e),
-                }
-            }
-            "pcc.load_workspace" => {
-                let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
-                    return err(-32602, "Invalid params: expected string 'path'");
-                };
-                if path_str.trim().is_empty() {
-                    return err(-32602, "Invalid params: 'path' cannot be empty");
-                }
-                match self.load_workspace_from_path(std::path::Path::new(path_str)) {
-                    Ok(ws) => {
-                        self.status_msg = format!("Loaded workspace from {}", path_str);
-                        self.agent_toast = Some(("Loaded workspace".into(), Instant::now()));
-                        ok(json!({
-                            "loaded": true,
-                            "path": path_str,
-                            "drafted_polylines": ws.drafted_polylines.len(),
-                            "qa_flags": ws.qa_queue.flags.len(),
-                        }))
-                    }
-                    Err(e) => err(-32000, &e),
-                }
-            }
+            "pcc.save_workspace" => self.handle_rpc_save_workspace(id, params),
+            "pcc.load_workspace" => self.handle_rpc_load_workspace(id, params),
+            "pcc.export_survey" => self.handle_rpc_export_survey(id, params),
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),
             "pcc.adapt" => self.handle_rpc_adapt(id, params),
@@ -756,6 +722,10 @@ impl PccApp {
                         }));
                     }
                 }
+                continue;
+            }
+            if env.method == "pcc.export_survey" {
+                self.handle_rpc_export_survey_async(env.id, &env.params, env.reply_tx, ctx);
                 continue;
             }
             if env.method == "pcc.ui" {

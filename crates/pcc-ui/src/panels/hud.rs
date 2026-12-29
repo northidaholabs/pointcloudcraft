@@ -258,6 +258,9 @@ impl PccApp {
             self.guide_step = GuideStep::Export;
             self.export_dxf_dialog();
         }
+        ui.menu_button("v", |ui| self.draw_export_menu(ui))
+            .response
+            .on_hover_text("More survey exports: LAZ, LAS, PNEZD/PENZD CSV, GeoJSON");
     }
 
     pub(crate) fn draw_coach_card(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
@@ -375,7 +378,7 @@ impl PccApp {
                                 ui.strong("4. Export Clean 3D DXF + Receipt");
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Export layered {} 3D DXF in full f64 survey coordinates alongside a cryptographic receipt.json for Civil 3D, BricsCAD, or TBC.",
+                                        "Export layered {} 3D DXF, classified/cropped LAZ/LAS, PNEZD/PENZD CSV, or GeoJSON in full f64 survey coordinates alongside receipt.json.",
                                         DXF_FORMAT_LABEL
                                     ))
                                     .small()
