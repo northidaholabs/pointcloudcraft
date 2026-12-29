@@ -443,27 +443,69 @@ mod tests {
 
     #[test]
     fn palette_exposes_and_dispatches_workspace_and_dxf_commands() {
+        use crate::file_actions::WorkspaceDialogKind;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        type RecordedCalls = Rc<RefCell<Vec<(WorkspaceDialogKind, Option<String>)>>>;
+
         for cmd in ["save workspace", "load workspace", "open dxf"] {
             assert!(PALETTE_COMMANDS.contains(&cmd), "missing {cmd}");
             assert_eq!(resolve_palette_enter(cmd), cmd);
         }
 
         let mut app = test_app(false);
-        let (_tx1, rx1) = std::sync::mpsc::channel();
-        let (_tx2, rx2) = std::sync::mpsc::channel();
-        let (_tx3, rx3) = std::sync::mpsc::channel();
-        app.file_dialogs.save_workspace_rx = Some(rx1);
-        app.file_dialogs.load_workspace_rx = Some(rx2);
-        app.file_dialogs.open_dxf_rx = Some(rx3);
+        let calls: RecordedCalls = Rc::new(RefCell::new(Vec::new()));
+        let senders = Rc::new(RefCell::new(Vec::new()));
+        let calls_hook = Rc::clone(&calls);
+        let senders_hook = Rc::clone(&senders);
+        app.file_dialogs.dialog_opener = Some(Box::new(move |kind, default_name| {
+            calls_hook.borrow_mut().push((kind, default_name));
+            let (tx, rx) = std::sync::mpsc::channel();
+            senders_hook.borrow_mut().push(tx);
+            rx
+        }));
 
-        for cmd in ["save workspace", "load workspace", "open dxf"] {
-            app.status_msg.clear();
-            app.execute_command(cmd);
-            assert!(
-                !app.status_msg.contains("Unknown command"),
-                "{cmd} was not handled: {}",
-                app.status_msg
-            );
-        }
+        // 1. "save workspace" with its receiver empty (other two empty).
+        app.status_msg.clear();
+        app.execute_command("save workspace");
+        assert!(app.file_dialogs.save_workspace_rx.is_some());
+        assert!(app.file_dialogs.load_workspace_rx.is_none());
+        assert!(app.file_dialogs.open_dxf_rx.is_none());
+        assert_eq!(app.status_msg, "Choose workspace .pcc.json destination…");
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(calls.borrow()[0].0, WorkspaceDialogKind::SaveWorkspace);
+        assert!(calls.borrow()[0]
+            .1
+            .as_deref()
+            .is_some_and(|s| s.ends_with(".pcc.json")));
+        app.file_dialogs.save_workspace_rx = None;
+
+        // 2. "load workspace" with its receiver empty.
+        app.status_msg.clear();
+        app.execute_command("load workspace");
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+        assert!(app.file_dialogs.load_workspace_rx.is_some());
+        assert!(app.file_dialogs.open_dxf_rx.is_none());
+        assert_eq!(app.status_msg, "Opening workspace picker…");
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(
+            calls.borrow()[1],
+            (WorkspaceDialogKind::LoadWorkspace, None)
+        );
+        app.file_dialogs.load_workspace_rx = None;
+
+        // 3. "open dxf" with its receiver empty.
+        app.status_msg.clear();
+        app.execute_command("open dxf");
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+        assert!(app.file_dialogs.load_workspace_rx.is_none());
+        assert!(app.file_dialogs.open_dxf_rx.is_some());
+        assert_eq!(app.status_msg, "Opening DXF overlay picker…");
+        assert_eq!(calls.borrow().len(), 3);
+        assert_eq!(calls.borrow()[2], (WorkspaceDialogKind::OpenDxf, None));
+
+        app.file_dialogs.open_dxf_rx = None;
+        app.file_dialogs.dialog_opener = None;
     }
 }
