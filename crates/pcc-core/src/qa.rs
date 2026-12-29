@@ -293,7 +293,7 @@ impl Receipt {
         } else {
             "manual-local"
         };
-        let receipt = Self::build_from_cloud_inner(
+        let receipt = Self::build_from_cloud_with_tiles(
             cloud,
             output_dxf,
             qa,
@@ -314,7 +314,7 @@ impl Receipt {
         licensed_to: Option<&str>,
         license_id: Option<&str>,
     ) -> Result<Self> {
-        Self::build_from_cloud_inner(
+        Self::build_from_cloud_with_tiles(
             cloud,
             output_dxf,
             qa,
@@ -326,7 +326,7 @@ impl Receipt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_from_cloud_inner(
+    pub(crate) fn build_from_cloud_with_tiles(
         cloud: &PointCloud,
         output_dxf: &Path,
         qa: &QaQueue,

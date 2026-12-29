@@ -1,6 +1,7 @@
 mod adapt_bridge;
 mod ai_bridge;
 mod control_server;
+mod export_actions;
 mod file_actions;
 mod inventory_bridge;
 mod loaders;

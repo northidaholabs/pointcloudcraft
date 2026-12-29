@@ -168,6 +168,11 @@ impl PccApp {
         let drafted = self.drafted_polylines.clone();
         let added_pts = self.added_points.clone();
         let reviews = self.feature_reviews.clone();
+        let input_tiles = if self.tiles.records.len() > 1 {
+            pcc_core::receipt_tile_inputs(&self.tiles.records)
+        } else {
+            Vec::new()
+        };
         let (status_tx, status_rx) = mpsc::channel();
         self.export_rx = Some(status_rx);
         self.status_msg = format!(
@@ -191,6 +196,7 @@ impl PccApp {
                 prep.class_mask,
                 prep.slice_bounds,
                 prep.include_polyline_vertices,
+                &input_tiles,
             );
             let status_res = res
                 .as_ref()
@@ -226,6 +232,11 @@ impl PccApp {
             Ok(p) => p,
             Err(err_resp) => return Some(err_resp),
         };
+        let input_tiles = if self.tiles.records.len() > 1 {
+            pcc_core::receipt_tile_inputs(&self.tiles.records)
+        } else {
+            Vec::new()
+        };
         let res = Self::execute_survey_export(
             prep.fmt,
             &prep.out_path,
@@ -238,6 +249,7 @@ impl PccApp {
             prep.class_mask,
             prep.slice_bounds,
             prep.include_polyline_vertices,
+            &input_tiles,
         );
         if let Ok((count, ref receipt_path, _)) = res {
             self.exported_once = true;

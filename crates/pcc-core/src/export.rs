@@ -274,6 +274,8 @@ pub struct ExportReceiptMeta {
     pub overlay_source_path: Option<PathBuf>,
     /// SHA-256 hex digest of the external `--dxf` overlay file.
     pub overlay_sha256: Option<String>,
+    /// Per-tile provenance records when exporting from a multi-tile composite cloud.
+    pub input_tiles: Vec<crate::ReceiptTileInput>,
 }
 
 /// Return the canonical `export_scope` label for a LAS/LAZ point cloud export.
@@ -319,7 +321,15 @@ pub fn write_export_receipt_with_meta(
     } else {
         "manual-local"
     };
-    let mut receipt = Receipt::build_from_cloud(cloud, out_path, qa, model, None, None)?;
+    let mut receipt = Receipt::build_from_cloud_with_tiles(
+        cloud,
+        out_path,
+        qa,
+        model,
+        None,
+        None,
+        &meta.input_tiles,
+    )?;
     receipt.export_format = meta.format.map(|f| f.as_str().to_string());
     receipt.exported_point_count = meta.exported_point_count;
     receipt.export_scope = meta.export_scope.clone();
