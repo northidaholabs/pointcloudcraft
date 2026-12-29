@@ -349,7 +349,7 @@ impl PccApp {
                     has_rgb,
                     has_classifications,
                 } => {
-                    if let Some(load) = self.loading.take() {
+                    let took_load = if let Some(load) = self.loading.take() {
                         let elapsed_ms = load.started.elapsed().as_millis();
                         let pts = Arc::new(load.streamed_points);
                         self.cloud.input_sha256 = Some(input_sha256);
@@ -366,6 +366,12 @@ impl PccApp {
                         );
                         self.refresh_lines();
                         self.check_prior_artifacts_for_open_cloud();
+                        true
+                    } else {
+                        false
+                    };
+                    if took_load {
+                        // Drain queued multi-drop appends strictly after `self.loading` is None.
                         self.drain_pending_append_paths();
                     }
                     return;
@@ -943,6 +949,88 @@ mod tests {
         assert_eq!(app.cloud.points.len(), 12);
         assert_eq!(app.tiles.records[0].name, "first.ply");
         assert_eq!(app.tiles.records[1].name, "tile_b.ply");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_drop_streaming_first_file_appends_queued_tiles() {
+        let dir = std::env::temp_dir().join(format!("pcc_drop_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let write_ply = |path: &Path, ox: f64, count: usize| {
+            let mut s = format!(
+                "ply\nformat ascii 1.0\nelement vertex {}\nproperty double x\nproperty double y\nproperty double z\nend_header\n",
+                count
+            );
+            for i in 0..count {
+                s.push_str(&format!("{:.4} 4500000.0 650.0\n", ox + i as f64));
+            }
+            std::fs::write(path, s).expect("write ply");
+        };
+
+        let first = dir.join("stream_first.ply");
+        let second = dir.join("stream_second.ply");
+        write_ply(&first, 500_000.0, 5);
+        write_ply(&second, 500_100.0, 7);
+
+        let first_cloud = PointCloud::from_las_path(&first).expect("load first");
+        let first_sha = first_cloud.input_sha256.clone().unwrap_or_default();
+
+        let mut app = test_app(false);
+        let (tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            expected_points: first_cloud.points.len() as u64,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        app.tiles.pending_append_paths = vec![second.clone()];
+
+        tx.send(LoadStreamEvent::Header {
+            source_path: first.clone(),
+            name: "stream_first.ply".into(),
+            expected_points: first_cloud.points.len() as u64,
+            origin_world: first_cloud.origin_world,
+            bounds: first_cloud.bounds.clone(),
+            crs: first_cloud.crs.clone(),
+            copc_node_count: None,
+        })
+        .expect("send header");
+        tx.send(LoadStreamEvent::Chunk {
+            points: (*first_cloud.points).clone(),
+            has_rgb: first_cloud.has_rgb,
+            has_classifications: first_cloud.has_classifications,
+        })
+        .expect("send chunk");
+        tx.send(LoadStreamEvent::Finished {
+            input_sha256: first_sha,
+            bounds: first_cloud.bounds,
+            has_rgb: first_cloud.has_rgb,
+            has_classifications: first_cloud.has_classifications,
+        })
+        .expect("send finished");
+
+        app.poll_background_load();
+        assert!(app.loading.is_none());
+        assert!(app.tiles.pending_append_paths.is_empty());
+        assert!(app.tiles.append_rx.is_some());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.tiles.append_rx.is_some() && Instant::now() < deadline {
+            app.poll_tile_append();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.tiles.append_rx.is_none());
+        assert_eq!(app.tiles.records.len(), 2);
+        assert_eq!(app.cloud.points.len(), 12);
+        assert_eq!(app.tiles.records[0].name, "stream_first.ply");
+        assert_eq!(app.tiles.records[1].name, "stream_second.ply");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

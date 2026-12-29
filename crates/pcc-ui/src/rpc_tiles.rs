@@ -177,16 +177,17 @@ impl PccApp {
                 .map_err(|e| e.to_string())?;
             added.push(rec);
         }
-        let replacing_demo = self.cloud.is_demo && !working_cloud.is_demo;
+        let replacing_base = (self.cloud.points.is_empty() && self.tiles.records.is_empty())
+            || (self.cloud.is_demo && !working_cloud.is_demo);
         self.cloud = working_cloud;
         self.tiles.records = working_tiles;
-        self.apply_post_append_refresh(replacing_demo);
+        self.apply_post_append_refresh(replacing_base);
         Ok(added)
     }
 
-    fn apply_post_append_refresh(&mut self, replacing_demo: bool) {
-        if replacing_demo {
-            // Demo corridor was replaced by the first real tile; reset demo-scoped state.
+    fn apply_post_append_refresh(&mut self, replacing_base: bool) {
+        if replacing_base {
+            // Demo or empty non-demo base was replaced by the first real tile; reset scoped state.
             self.tiles.bump_generation();
             self.camera
                 .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
@@ -291,10 +292,12 @@ impl PccApp {
                     }
                 }
                 if appended > 0 {
-                    let replacing_demo = self.cloud.is_demo && !working_cloud.is_demo;
+                    let replacing_base = (self.cloud.points.is_empty()
+                        && self.tiles.records.is_empty())
+                        || (self.cloud.is_demo && !working_cloud.is_demo);
                     self.cloud = working_cloud;
                     self.tiles.records = working_tiles;
-                    self.apply_post_append_refresh(replacing_demo);
+                    self.apply_post_append_refresh(replacing_base);
                 }
                 self.status_msg = format!(
                     "Appended {} tile(s) · {} total tiles ({} pts)",
@@ -555,6 +558,52 @@ mod tests {
         assert_eq!(app.cloud.points.len(), 4);
         assert!(app.tiles.records.is_empty());
         assert!(app.status_msg.contains("no tiles merged"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_replacing_empty_non_demo_base_resets_camera_slice_and_qa() {
+        let dir =
+            std::env::temp_dir().join(format!("pcc_empty_nondemo_rep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let tile = dir.join("real.ply");
+        write_state_plane_ply(&tile, 500_000.0, 4_500_000.0, 650.0, 6);
+
+        let mut app = test_app(false);
+        app.cloud.is_demo = false;
+        app.cloud.points = Arc::new(Vec::new());
+        app.tiles.records.clear();
+        app.slice = SliceBox {
+            enabled: true,
+            min: [-99.0, -99.0, -99.0],
+            max: [99.0, 99.0, 99.0],
+        };
+        app.show_slicer = true;
+        app.profile_sync_3d = true;
+        app.camera.target = glam::Vec3::new(999.0, 999.0, 999.0);
+        assert!(!app.qa_queue.flags.is_empty());
+
+        let resp = app
+            .handle_control_rpc(
+                json!(30),
+                "pcc.append_clouds",
+                &json!({ "paths": [tile.to_string_lossy()] }),
+            )
+            .expect("resp");
+        assert!(resp["error"].is_null(), "unexpected error: {}", resp);
+        assert!(!app.cloud.is_demo);
+        assert_eq!(app.cloud.points.len(), 6);
+        assert_eq!(app.tiles.records.len(), 1);
+        assert!(!app.slice.enabled);
+        assert!(!app.show_slicer);
+        assert!(!app.profile_sync_3d);
+        assert_eq!(app.slice.min, app.cloud.bounds.min_local);
+        assert_eq!(app.slice.max, app.cloud.bounds.max_local);
+        assert!(app.qa_queue.flags.is_empty());
+        assert_ne!(app.camera.target, glam::Vec3::new(999.0, 999.0, 999.0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

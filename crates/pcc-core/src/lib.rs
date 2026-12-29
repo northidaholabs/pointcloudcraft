@@ -91,9 +91,9 @@ pub use measure::{
 pub use multi_cloud::{
     append_cloud_to_composite, ensure_first_tile_record, receipt_tile_inputs,
     supported_tile_extension, validate_append_cloud_paths, write_bytes_atomic, ReceiptTileInput,
-    TileRecord, ERR_APPEND_CONTROL_CHAR, ERR_APPEND_EMPTY_CLOUD, ERR_APPEND_EMPTY_PATH,
-    ERR_APPEND_EMPTY_PATHS, ERR_APPEND_NON_FINITE, ERR_APPEND_NOT_FILE, ERR_APPEND_SYMLINK,
-    ERR_APPEND_UNSUPPORTED_EXT,
+    TileRecord, ERR_APPEND_CONTROL_CHAR, ERR_APPEND_CRS_MISMATCH, ERR_APPEND_EMPTY_CLOUD,
+    ERR_APPEND_EMPTY_PATH, ERR_APPEND_EMPTY_PATHS, ERR_APPEND_NON_FINITE, ERR_APPEND_NOT_FILE,
+    ERR_APPEND_SYMLINK, ERR_APPEND_UNSUPPORTED_EXT, ERR_DUPLICATE_TILE,
 };
 pub use native_extract::{
     decrypt_verified_bundle_in_memory, discover_native_model_dir, discover_native_model_dir_exact,

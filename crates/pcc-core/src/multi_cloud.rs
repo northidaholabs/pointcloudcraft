@@ -18,6 +18,8 @@ pub const ERR_APPEND_UNSUPPORTED_EXT: &str =
     "Unsupported tile extension (expected .las, .laz, .ply, or .tzf)";
 pub const ERR_APPEND_NON_FINITE: &str =
     "Cannot append point cloud with non-finite coordinates or origin";
+pub const ERR_APPEND_CRS_MISMATCH: &str = "Cannot append point cloud: CRS or linear units mismatch";
+pub const ERR_DUPLICATE_TILE: &str = "Cannot append duplicate point cloud tile";
 
 /// Metadata for a single source tile merged into a composite [`PointCloud`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +117,204 @@ fn bounds_vec_finite(v: [f64; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
 }
 
+fn normalized_units(units: &str) -> String {
+    units.trim().to_ascii_lowercase()
+}
+
+fn is_unknown_units(normalized: &str) -> bool {
+    normalized.is_empty() || normalized == "unknown"
+}
+
+fn parse_epsg_code_after_tag(s: &str) -> Option<u32> {
+    let trimmed = s.trim_start_matches(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, ':' | ',' | '"' | '\'')
+    });
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    trimmed
+        .get(..digit_len)?
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| v > 0)
+}
+
+fn is_word_boundary(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    bytes
+        .get(pos - 1)
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+}
+
+fn extract_epsg_from_label(label: &str) -> Option<u32> {
+    let lower = label.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower.get(offset..).and_then(|s| s.find("epsg")) {
+        let idx = offset + rel;
+        let after = idx + 4;
+        if is_word_boundary(bytes, idx) {
+            if let Some(rest) = label.get(after..) {
+                if let Some(next_char) = rest.chars().next() {
+                    if matches!(next_char, ':' | ' ' | '\t' | ',' | '"' | '\'') {
+                        if let Some(code) = parse_epsg_code_after_tag(rest) {
+                            return Some(code);
+                        }
+                    }
+                }
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+fn extract_epsg_from_wkt(wkt: &str) -> Option<u32> {
+    let bytes = wkt.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    let mut found: Option<u32> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth <= 1 && is_word_boundary(bytes, i) {
+            let tail = wkt.get(i..).unwrap_or("");
+            let prefix_len = if tail
+                .get(..10)
+                .is_some_and(|s| s.eq_ignore_ascii_case("authority["))
+            {
+                Some(10)
+            } else if tail.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("id[")) {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len {
+                let inner_start = i + plen;
+                if let Some(rel_end) = wkt.get(inner_start..).and_then(|s| s.find(']')) {
+                    let inner = wkt.get(inner_start..inner_start + rel_end).unwrap_or("");
+                    if let Some(code) = extract_epsg_from_label(inner) {
+                        found = Some(code);
+                    }
+                }
+                i += plen - 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    found.or_else(|| {
+        if !wkt.contains('[') {
+            extract_epsg_from_label(wkt)
+        } else {
+            None
+        }
+    })
+}
+
+fn extract_crs_epsg(crs: &crate::CrsInfo) -> Option<u32> {
+    extract_epsg_from_label(&crs.label)
+        .or_else(|| crs.wkt.as_deref().and_then(extract_epsg_from_wkt))
+}
+
+fn validate_crs_compatible(base: &crate::CrsInfo, incoming: &crate::CrsInfo) -> Result<()> {
+    let base_u = normalized_units(&base.units);
+    let inc_u = normalized_units(&incoming.units);
+    if !(is_unknown_units(&base_u) && is_unknown_units(&inc_u)) && base_u != inc_u {
+        return Err(PccError::InvalidData(format!(
+            "{} (base units '{}', incoming units '{}')",
+            ERR_APPEND_CRS_MISMATCH,
+            base.units.trim(),
+            incoming.units.trim()
+        )));
+    }
+    if let (Some(base_epsg), Some(inc_epsg)) = (extract_crs_epsg(base), extract_crs_epsg(incoming))
+    {
+        if base_epsg != inc_epsg {
+            return Err(PccError::InvalidData(format!(
+                "{} (base EPSG:{}, incoming EPSG:{})",
+                ERR_APPEND_CRS_MISMATCH, base_epsg, inc_epsg
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_path_for_compare(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn check_duplicate_tile(
+    base: &PointCloud,
+    tiles: &[TileRecord],
+    incoming: &PointCloud,
+) -> Result<()> {
+    let inc_sha = incoming
+        .input_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inc_path = incoming
+        .source_path
+        .as_deref()
+        .map(canonical_path_for_compare);
+
+    let matches_entry =
+        |existing_sha: Option<&str>, existing_path: Option<&Path>| -> Option<String> {
+            if let Some(sha) = inc_sha {
+                if let Some(ex) = existing_sha.map(str::trim).filter(|s| !s.is_empty()) {
+                    if ex.eq_ignore_ascii_case(sha) {
+                        return Some(format!("{}: sha256 {}", ERR_DUPLICATE_TILE, sha));
+                    }
+                }
+            }
+            if let (Some(ip), Some(ep)) = (inc_path.as_deref(), existing_path) {
+                if canonical_path_for_compare(ep) == ip {
+                    return Some(format!("{}: path {}", ERR_DUPLICATE_TILE, ip.display()));
+                }
+            }
+            None
+        };
+
+    if tiles.is_empty() {
+        if let Some(msg) = matches_entry(base.input_sha256.as_deref(), base.source_path.as_deref())
+        {
+            return Err(PccError::InvalidData(msg));
+        }
+    } else {
+        for t in tiles {
+            if let Some(msg) = matches_entry(t.input_sha256.as_deref(), t.source_path.as_deref()) {
+                return Err(PccError::InvalidData(msg));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Append `incoming` into `base`'s shared `f64` `origin_world` frame.
 ///
 /// Every incoming point is reconstructed in `f64` as
@@ -122,7 +322,7 @@ fn bounds_vec_finite(v: [f64; 3]) -> bool {
 /// keeping State Plane tiles sub-millimeter accurate across offsets.
 /// When `base` is empty (no points/tiles) or synthetic demo (`base.is_demo && !incoming.is_demo`),
 /// `base` is replaced cleanly with `incoming` instead of mixing real points into demo geometry.
-/// Rejects empty or non-finite clouds without mutating `base` or `tiles`.
+/// Rejects empty, non-finite, CRS/unit-mismatched, or duplicate tiles without mutating `base` or `tiles`.
 pub fn append_cloud_to_composite(
     base: &mut PointCloud,
     tiles: &mut Vec<TileRecord>,
@@ -135,6 +335,12 @@ pub fn append_cloud_to_composite(
         (base.points.is_empty() && tiles.is_empty()) || (base.is_demo && !incoming.is_demo);
     if !incoming.origin_world.is_finite() || (!replacing && !base.origin_world.is_finite()) {
         return Err(PccError::InvalidData(ERR_APPEND_NON_FINITE.into()));
+    }
+    if !replacing && !base.is_demo {
+        validate_crs_compatible(&base.crs, &incoming.crs)?;
+    }
+    if !replacing {
+        check_duplicate_tile(base, tiles, &incoming)?;
     }
 
     if replacing {
@@ -563,6 +769,238 @@ mod tests {
             assert!(write_bytes_atomic(&link, b"bad").is_err());
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_rejects_crs_or_units_mismatch_without_mutation() {
+        let origin = DVec3::new(500_000.0, 4_500_000.0, 100.0);
+        let mut base = make_tile(
+            "tile_a",
+            origin,
+            &[[0.0, 0.0, 0.0]],
+            Some("sha_a"),
+            false,
+            false,
+        );
+        let mut tiles = Vec::new();
+
+        // 1. Units mismatch ("m" vs "us-ft").
+        let mut ft_tile = make_tile(
+            "tile_ft",
+            origin,
+            &[[1.0, 0.0, 0.0]],
+            Some("sha_ft"),
+            true,
+            true,
+        );
+        ft_tile.crs.units = "us-ft".into();
+        let err = append_cloud_to_composite(&mut base, &mut tiles, ft_tile).unwrap_err();
+        assert!(err.to_string().contains(ERR_APPEND_CRS_MISMATCH));
+        assert_eq!(base.points.len(), 1);
+        assert!(tiles.is_empty());
+        assert!(!base.has_rgb);
+
+        // 2. Known units ("m") vs "unknown" must also be rejected.
+        let mut unk_tile = make_tile(
+            "tile_unk",
+            origin,
+            &[[1.0, 0.0, 0.0]],
+            Some("sha_unk"),
+            false,
+            false,
+        );
+        unk_tile.crs.units = "unknown".into();
+        let err = append_cloud_to_composite(&mut base, &mut tiles, unk_tile).unwrap_err();
+        assert!(err.to_string().contains(ERR_APPEND_CRS_MISMATCH));
+        assert_eq!(base.points.len(), 1);
+        assert!(tiles.is_empty());
+
+        // 3. Differing explicit EPSG codes in label.
+        let mut other_epsg = make_tile(
+            "tile_epsg",
+            origin,
+            &[[1.0, 0.0, 0.0]],
+            Some("sha_epsg"),
+            false,
+            false,
+        );
+        other_epsg.crs.label = "EPSG:26912".into();
+        let err = append_cloud_to_composite(&mut base, &mut tiles, other_epsg).unwrap_err();
+        assert!(err.to_string().contains(ERR_APPEND_CRS_MISMATCH));
+        assert_eq!(base.points.len(), 1);
+        assert!(tiles.is_empty());
+
+        // 4. Differing explicit EPSG codes in WKT (ignoring inner unit/datum codes).
+        let mut wkt_base = make_tile(
+            "wkt_a",
+            origin,
+            &[[0.0, 0.0, 0.0]],
+            Some("sha_wa"),
+            false,
+            false,
+        );
+        wkt_base.crs = CrsInfo {
+            label: "NAD83 / UTM zone 11N".into(),
+            units: "m".into(),
+            wkt: Some(
+                "PROJCS[\"NAD83 / UTM zone 11N\",GEOGCS[\"NAD83\",AUTHORITY[\"EPSG\",\"4269\"]],UNIT[\"metre\",1,AUTHORITY[\"EPSG\",\"9001\"]],AUTHORITY[\"EPSG\",\"26911\"]]"
+                    .into(),
+            ),
+        };
+        let mut wkt_other = make_tile(
+            "wkt_b",
+            origin,
+            &[[2.0, 0.0, 0.0]],
+            Some("sha_wb"),
+            false,
+            false,
+        );
+        wkt_other.crs = CrsInfo {
+            label: "NAD83 / UTM zone 12N".into(),
+            units: "M".into(),
+            wkt: Some(
+                "PROJCRS[\"NAD83 / UTM zone 12N\",LENGTHUNIT[\"metre\",1,ID[\"EPSG\",9001]],ID[\"EPSG\",26912]]"
+                    .into(),
+            ),
+        };
+        let mut wkt_tiles = Vec::new();
+        let err = append_cloud_to_composite(&mut wkt_base, &mut wkt_tiles, wkt_other).unwrap_err();
+        assert!(err.to_string().contains(ERR_APPEND_CRS_MISMATCH));
+        assert_eq!(wkt_base.points.len(), 1);
+        assert!(wkt_tiles.is_empty());
+
+        // 5. Case-insensitive matching units + matching EPSG succeeds.
+        let mut same_wkt = make_tile(
+            "wkt_ok",
+            origin,
+            &[[2.0, 0.0, 0.0]],
+            Some("sha_wok"),
+            false,
+            false,
+        );
+        same_wkt.crs = CrsInfo {
+            label: "EPSG:26911".into(),
+            units: "M".into(),
+            wkt: None,
+        };
+        append_cloud_to_composite(&mut wkt_base, &mut wkt_tiles, same_wkt).unwrap();
+        assert_eq!(wkt_base.points.len(), 2);
+        assert_eq!(wkt_tiles.len(), 2);
+
+        // 6. Both "unknown"/"" units are ignored and allowed to merge.
+        let mut unk_a = make_tile(
+            "unk_a",
+            origin,
+            &[[0.0, 0.0, 0.0]],
+            Some("sha_ua"),
+            false,
+            false,
+        );
+        unk_a.crs = CrsInfo {
+            label: "Unknown".into(),
+            units: "unknown".into(),
+            wkt: None,
+        };
+        let mut unk_b = make_tile(
+            "unk_b",
+            origin,
+            &[[1.0, 0.0, 0.0]],
+            Some("sha_ub"),
+            false,
+            false,
+        );
+        unk_b.crs = CrsInfo {
+            label: "Unknown".into(),
+            units: "".into(),
+            wkt: None,
+        };
+        let mut unk_tiles = Vec::new();
+        append_cloud_to_composite(&mut unk_a, &mut unk_tiles, unk_b).unwrap();
+        assert_eq!(unk_a.points.len(), 2);
+        assert_eq!(unk_tiles.len(), 2);
+    }
+
+    #[test]
+    fn append_rejects_duplicate_tile_sha() {
+        let origin = DVec3::new(500_000.0, 4_500_000.0, 100.0);
+        let mut base = make_tile(
+            "tile_a",
+            origin,
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            Some("deadbeef"),
+            false,
+            false,
+        );
+        let mut tiles = Vec::new();
+
+        // Duplicate SHA against base (even before `tiles` has tile 0 materialized).
+        let dup_base_sha = make_tile(
+            "tile_copy",
+            origin,
+            &[[5.0, 0.0, 0.0]],
+            Some("DEADBEEF"),
+            true,
+            true,
+        );
+        let err = append_cloud_to_composite(&mut base, &mut tiles, dup_base_sha).unwrap_err();
+        assert!(err.to_string().contains(ERR_DUPLICATE_TILE));
+        assert_eq!(base.points.len(), 2);
+        assert!(tiles.is_empty());
+
+        // Distinct second tile appends cleanly.
+        let tile_b = make_tile(
+            "tile_b",
+            origin,
+            &[[2.0, 0.0, 0.0]],
+            Some("cafebabe"),
+            false,
+            false,
+        );
+        append_cloud_to_composite(&mut base, &mut tiles, tile_b).unwrap();
+        assert_eq!(base.points.len(), 3);
+        assert_eq!(tiles.len(), 2);
+
+        // Duplicate SHA against already-appended tile record.
+        let dup_second_sha = make_tile(
+            "tile_b_copy",
+            origin,
+            &[[3.0, 0.0, 0.0]],
+            Some("cafebabe"),
+            false,
+            false,
+        );
+        let err = append_cloud_to_composite(&mut base, &mut tiles, dup_second_sha).unwrap_err();
+        assert!(err.to_string().contains(ERR_DUPLICATE_TILE));
+        assert_eq!(base.points.len(), 3);
+        assert_eq!(tiles.len(), 2);
+
+        // Duplicate canonical source_path even with empty sha256.
+        let dir = std::env::temp_dir().join(format!("pcc_dup_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("tile_c.laz");
+        std::fs::write(&real_path, b"stub").unwrap();
+        let mut tile_c = make_tile("tile_c", origin, &[[4.0, 0.0, 0.0]], Some(""), false, false);
+        tile_c.source_path = Some(real_path.clone());
+        append_cloud_to_composite(&mut base, &mut tiles, tile_c).unwrap();
+        assert_eq!(base.points.len(), 4);
+        assert_eq!(tiles.len(), 3);
+
+        let mut dup_path = make_tile(
+            "tile_c_again",
+            origin,
+            &[[5.0, 0.0, 0.0]],
+            Some(""),
+            false,
+            false,
+        );
+        dup_path.source_path = Some(dir.join(".").join("tile_c.laz"));
+        let err = append_cloud_to_composite(&mut base, &mut tiles, dup_path).unwrap_err();
+        assert!(err.to_string().contains(ERR_DUPLICATE_TILE));
+        assert_eq!(base.points.len(), 4);
+        assert_eq!(tiles.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
