@@ -238,8 +238,21 @@ impl PccApp {
                                 "Show clipped 3D DXF breaklines and center-plane piercing diamonds",
                             );
                         if self.profile_measure.show_dxf {
+                            let (dr, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                            let c = dr.center();
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![
+                                    egui::pos2(c.x, c.y - 3.5),
+                                    egui::pos2(c.x + 3.5, c.y),
+                                    egui::pos2(c.x, c.y + 3.5),
+                                    egui::pos2(c.x - 3.5, c.y),
+                                ],
+                                theme::ACCENT_CYAN,
+                                egui::Stroke::NONE,
+                            ));
                             ui.label(
-                                egui::RichText::new("◆ pierce")
+                                egui::RichText::new("pierce")
                                     .small()
                                     .color(theme::TEXT_MUTED),
                             );
