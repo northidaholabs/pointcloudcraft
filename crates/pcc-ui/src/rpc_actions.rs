@@ -746,69 +746,6 @@ impl PccApp {
         }
         ok(res)
     }
-
-    pub(crate) fn handle_rpc_save_workspace(&mut self, id: Value, params: &Value) -> Option<Value> {
-        let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
-            return Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32602, "message": "Invalid params: expected string 'path'" }
-            }));
-        };
-        if path_str.trim().is_empty() {
-            return Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32602, "message": "Invalid params: 'path' cannot be empty" }
-            }));
-        }
-        match self.save_workspace_to_path(std::path::Path::new(path_str)) {
-            Ok(()) => {
-                self.status_msg = format!("Saved workspace to {}", path_str);
-                self.agent_toast = Some(("Saved workspace".into(), Instant::now()));
-                Some(json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": { "saved": true, "path": path_str }
-                }))
-            }
-            Err(e) => Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32000, "message": e }
-            })),
-        }
-    }
-
-    pub(crate) fn handle_rpc_load_workspace(&mut self, id: Value, params: &Value) -> Option<Value> {
-        let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
-            return Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32602, "message": "Invalid params: expected string 'path'" }
-            }));
-        };
-        if path_str.trim().is_empty() {
-            return Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32602, "message": "Invalid params: 'path' cannot be empty" }
-            }));
-        }
-        match self.load_workspace_from_path(std::path::Path::new(path_str)) {
-            Ok(ws) => {
-                self.status_msg = format!("Loaded workspace from {}", path_str);
-                self.agent_toast = Some(("Loaded workspace".into(), Instant::now()));
-                Some(json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": {
-                        "loaded": true,
-                        "path": path_str,
-                        "drafted_polylines": ws.drafted_polylines.len(),
-                        "qa_flags": ws.qa_queue.flags.len(),
-                    }
-                }))
-            }
-            Err(e) => Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32000, "message": e }
-            })),
-        }
-    }
 }
 
 #[cfg(test)]
