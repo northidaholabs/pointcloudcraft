@@ -5,6 +5,7 @@ All notable changes to PointCloudCraft are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Multi-tile point cloud loader**: append multiple `.las`/`.laz`/`.ply`/`.tzf` tiles into a shared `f64` `origin_world` frame with CRS/unit mismatch and duplicate-tile guards, a `Loaded Tiles` popover, composite `Receipt.input_tiles` provenance, and `pcc.append_clouds` / `pcc_append_clouds` RPC/MCP parity (#71).
 - **Inline QA `Modify / Edit` (`E`), point-asset editing, 3D vertex drag, and Undo/Redo safety**: edit ~80%-right AI detections in place (move/nudge, Pick-on-Cloud, reclassify, and 3D vertex drag) across `QA Flags` and point assets (`POLE`, `SIGN`, `SIGNAL`) with full Undo/Redo snapshot support and `pcc.edit` / `pcc_edit_feature` RPC/MCP parity (#55).
 - **Practitioner quick wins**: 1-click `Ground+Road` (`2, 11`) preset, perceptual Intensity colormaps (`Grayscale / Paint / Ironbow`), deterministic Statistical Outlier Removal (SOR) + `Hide Noise` (`7, 18`), True Orthographic projection (`O` / `Top Ortho`) with ortho-aware EDL, and `pcc_live_view` schema parity (#56).
 - **2D Cross-Section DXF overlay & click-to-measure**: Liang-Barsky slab clipping and cyan piercing markers inside the 2D profile pane, click-to-measure `ΔZ / ΔCross / Slope Dist / grade%`, and `pcc.measure` validation (#57).
