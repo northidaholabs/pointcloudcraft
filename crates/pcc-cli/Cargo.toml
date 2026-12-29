@@ -18,4 +18,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+e57.workspace = true
 las.workspace = true

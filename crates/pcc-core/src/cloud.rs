@@ -258,6 +258,13 @@ impl PointCloud {
         {
             return crate::tzf::load_tzf_path(path, cancel);
         }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("e57"))
+        {
+            return crate::e57_io::load_e57_path(path, cancel);
+        }
         let meta_before = std::fs::metadata(path)?;
         if !meta_before.is_file() {
             return Err(PccError::InvalidData(format!(
@@ -608,6 +615,14 @@ impl PointCloud {
                     }
                 }
             }
+            return;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("e57"))
+        {
+            crate::e57_io::stream_from_e57_path(path, cancel, tx);
             return;
         }
         let meta_before = match std::fs::metadata(path) {
