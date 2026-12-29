@@ -113,6 +113,7 @@ impl PccApp {
                             });
 
                         ui.add_space(4.0);
+                        self.draw_tile_controls(ui);
                         self.draw_workflow_stepper(ui);
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -532,6 +533,7 @@ impl PccApp {
                     });
                 }
             });
+        self.draw_tiles_popover(ctx);
     }
 
     pub(crate) fn draw_status_bar(&self, ctx: &egui::Context) {

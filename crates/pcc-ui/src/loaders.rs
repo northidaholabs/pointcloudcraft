@@ -2,16 +2,86 @@ use crate::viewport::{compute_class_counts, default_color_mode_for_cloud};
 use crate::{PccApp, INTERACTIVE_REFINE_DELAY};
 use eframe::egui;
 use pcc_core::{
-    feature_id_for_point, feature_id_for_polyline, CloudPointGpu, DxfDocument, DxfPoint3d,
-    DxfPolyline3d, FeatureReviewStatus, LoadStreamEvent, PointCloud, QaQueue, Receipt,
+    feature_id_for_point, feature_id_for_polyline, receipt_tile_inputs, CloudPointGpu, DxfDocument,
+    DxfPoint3d, DxfPolyline3d, FeatureReviewStatus, LoadStreamEvent, PointCloud, QaQueue, Receipt,
+    TileRecord,
 };
 use pcc_render::SliceBox;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(crate) type AppendBatchResult = Vec<std::result::Result<PointCloud, (PathBuf, String)>>;
+pub(crate) type StampedAppendResult = (u64, AppendBatchResult);
+
+/// State for multi-tile composite loading, drag-and-drop queueing, and the tile list popover.
+#[derive(Default)]
+pub(crate) struct MultiTileState {
+    pub(crate) cloud_generation: u64,
+    pub(crate) records: Vec<TileRecord>,
+    pub(crate) pending_append_paths: Vec<PathBuf>,
+    pub(crate) pick_files_rx: Option<Receiver<Option<Vec<PathBuf>>>>,
+    pub(crate) append_rx: Option<Receiver<StampedAppendResult>>,
+    pub(crate) show_popover: bool,
+}
+
+impl MultiTileState {
+    pub(crate) fn has_bg_work(&self) -> bool {
+        self.pick_files_rx.is_some() || self.append_rx.is_some()
+    }
+
+    /// Advance the monotonic cloud generation and drop in-flight tile append workers
+    /// so stale background results arriving after a cloud/session change are discarded.
+    pub(crate) fn bump_generation(&mut self) {
+        self.cloud_generation = self.cloud_generation.wrapping_add(1);
+        self.pick_files_rx = None;
+        self.append_rx = None;
+    }
+
+    /// Clear composite tile records and invalidate stale append workers while keeping
+    /// `pending_append_paths` queued by a multi-file drop for the newly loaded cloud.
+    pub(crate) fn clear_for_new_cloud(&mut self) {
+        self.bump_generation();
+        self.records.clear();
+        self.show_popover = false;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.clear_for_new_cloud();
+        self.pending_append_paths.clear();
+    }
+}
+
+/// Validate a DXF export destination path: append missing `.dxf`, reject control characters,
+/// mismatched extensions, and symlink targets.
+pub(crate) fn validate_dxf_export_path(path: &Path) -> std::result::Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("Invalid DXF export path".into());
+    }
+    let normalized = match path.extension().and_then(|e| e.to_str()) {
+        None => path.with_extension("dxf"),
+        Some(ext) if ext.eq_ignore_ascii_case("dxf") => path.to_path_buf(),
+        Some(ext) => {
+            return Err(format!(
+                "Export path extension '.{}' does not match required '.dxf'",
+                ext
+            ));
+        }
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&normalized) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to export DXF through a symlink".into());
+        }
+        if meta.is_dir() {
+            return Err("Export destination path is a directory".into());
+        }
+    }
+    Ok(normalized)
+}
 
 pub(crate) struct InFlightLoad {
     pub(crate) started: Instant,
@@ -30,6 +100,7 @@ impl PccApp {
         if let Some(prev) = self.loading.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
+        self.tiles.reset();
         let label = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -54,6 +125,28 @@ impl PccApp {
         });
     }
 
+    pub(crate) fn handle_dropped_cloud_files(&mut self, dropped: &[eframe::egui::DroppedFile]) {
+        let mut paths = Vec::new();
+        for file in dropped {
+            if let Some(path) = &file.path {
+                paths.push(path.clone());
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let first = paths.remove(0);
+        self.load_cloud_path(first);
+        if !paths.is_empty() {
+            let queued_count = paths.len();
+            self.tiles.pending_append_paths = paths;
+            self.status_msg = format!(
+                "{} (+{} tile(s) queued to append)",
+                self.status_msg, queued_count
+            );
+        }
+    }
+
     pub(crate) fn apply_load_result(
         &mut self,
         result: pcc_core::Result<PointCloud>,
@@ -64,6 +157,7 @@ impl PccApp {
 
         match result {
             Ok(c) => {
+                self.tiles.clear_for_new_cloud();
                 self.camera
                     .fit_bounds(c.bounds.min_local, c.bounds.max_local);
                 self.color_mode = default_color_mode_for_cloud(&c);
@@ -107,9 +201,11 @@ impl PccApp {
                 if !self.cloud.is_demo && self.cloud.source_path.is_some() {
                     self.check_prior_artifacts_for_open_cloud();
                 }
+                self.drain_pending_append_paths();
             }
             Err(err) => {
                 self.queued_artifacts_for_cloud = None;
+                self.tiles.pending_append_paths.clear();
                 // Only restore demo GPU upload & QA flags when the initial CLI startup load fails.
                 // A failed drag/drop or File->Open later must NEVER wipe existing QA progress.
                 if was_startup && self.cloud.is_demo {
@@ -123,6 +219,7 @@ impl PccApp {
     }
 
     pub(crate) fn poll_background_load(&mut self) {
+        self.poll_tile_append();
         // Drain up to 4 chunks per frame (~2M pts/frame) so progressive streaming fills
         // smoothly while keeping the viewport at 60-120 FPS during background decode.
         let mut events = Vec::new();
@@ -152,6 +249,7 @@ impl PccApp {
                     copc_node_count,
                 } => {
                     self.startup_load_pending = false;
+                    self.tiles.clear_for_new_cloud();
                     self.camera.fit_bounds(bounds.min_local, bounds.max_local);
                     self.highlight_class = None;
                     self.class_mask = u32::MAX;
@@ -251,7 +349,7 @@ impl PccApp {
                     has_rgb,
                     has_classifications,
                 } => {
-                    if let Some(load) = self.loading.take() {
+                    let took_load = if let Some(load) = self.loading.take() {
                         let elapsed_ms = load.started.elapsed().as_millis();
                         let pts = Arc::new(load.streamed_points);
                         self.cloud.input_sha256 = Some(input_sha256);
@@ -268,6 +366,13 @@ impl PccApp {
                         );
                         self.refresh_lines();
                         self.check_prior_artifacts_for_open_cloud();
+                        true
+                    } else {
+                        false
+                    };
+                    if took_load {
+                        // Drain queued multi-drop appends strictly after `self.loading` is None.
+                        self.drain_pending_append_paths();
                     }
                     return;
                 }
@@ -422,12 +527,24 @@ impl PccApp {
     }
 
     pub(crate) fn start_background_export(&mut self, out_path: PathBuf) {
+        let out_path = match validate_dxf_export_path(&out_path) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.status_msg = format!("Export error: {}", msg);
+                return;
+            }
+        };
         let cloud = self.cloud.clone();
         let qa = self.qa_queue.clone();
         let overlay = self.overlay_dxf.clone();
         let drafted = self.drafted_polylines.clone();
         let added_pts = self.added_points.clone();
         let reviews = self.feature_reviews.clone();
+        let input_tiles = if self.tiles.records.len() > 1 {
+            receipt_tile_inputs(&self.tiles.records)
+        } else {
+            Vec::new()
+        };
         let (tx, rx) = mpsc::channel();
         self.status_msg = format!("Exporting {} on background worker…", out_path.display());
         self.export_rx = Some(rx);
@@ -445,9 +562,14 @@ impl PccApp {
                 doc.write_dxf(&out_path)
                     .map_err(|e| format!("DXF export failed: {}", e))?;
                 let receipt_path = out_path.with_extension("receipt.json");
-                Receipt::build_and_write(&cloud, &out_path, &qa, &receipt_path).map_err(|e| {
-                    format!("Exported DXF, but failed to write receipt.json: {}", e)
-                })?;
+                Receipt::build_and_write_with_tiles(
+                    &cloud,
+                    &out_path,
+                    &qa,
+                    &receipt_path,
+                    &input_tiles,
+                )
+                .map_err(|e| format!("Exported DXF, but failed to write receipt.json: {}", e))?;
                 Ok(format!(
                     "Exported {} ({} lines, {} points) + {}",
                     out_path.display(),
@@ -502,6 +624,7 @@ impl PccApp {
     /// capture are active; otherwise sleep at 0% GPU until the next user event.
     pub(crate) fn schedule_idle_repaint(&self, ctx: &egui::Context) {
         let has_bg_work = self.loading.is_some()
+            || self.tiles.has_bg_work()
             || self.export_rx.is_some()
             || self.pick_file_rx.is_some()
             || self.save_file_rx.is_some()
@@ -688,5 +811,227 @@ mod tests {
         );
         assert!(app.queued_artifacts_for_cloud.is_none());
         assert!(app.status_msg.contains("Load error"));
+    }
+
+    #[test]
+    fn single_load_resets_tile_records_and_validate_dxf_path_normalizes() {
+        let mut app = test_app(false);
+        app.tiles.records.push(TileRecord {
+            id: 0,
+            name: "old_tile".into(),
+            source_path: None,
+            input_sha256: Some("abc".into()),
+            point_range: 0..10,
+            bounds_local: ([0.0; 3], [1.0; 3]),
+            visible: true,
+        });
+        app.tiles.show_popover = true;
+
+        app.apply_load_result(Ok(PointCloud::demo_corridor()), 4);
+        assert!(app.tiles.records.is_empty());
+        assert!(!app.tiles.show_popover);
+
+        let appended_ext = validate_dxf_export_path(Path::new("/tmp/pcc_out_no_ext")).unwrap();
+        assert_eq!(appended_ext, PathBuf::from("/tmp/pcc_out_no_ext.dxf"));
+        assert!(validate_dxf_export_path(Path::new("/tmp/pcc_wrong.txt")).is_err());
+        assert!(validate_dxf_export_path(Path::new("/tmp/bad\nname.dxf")).is_err());
+    }
+
+    #[test]
+    fn multi_file_drop_queues_remaining_tiles_after_first() {
+        let mut app = test_app(false);
+        let d1 = eframe::egui::DroppedFile {
+            path: Some(PathBuf::from("/tmp/pcc_nonexistent_drop_1.laz")),
+            ..Default::default()
+        };
+        let d2 = eframe::egui::DroppedFile {
+            path: Some(PathBuf::from("/tmp/pcc_nonexistent_drop_2.laz")),
+            ..Default::default()
+        };
+        let d3 = eframe::egui::DroppedFile {
+            path: Some(PathBuf::from("/tmp/pcc_nonexistent_drop_3.laz")),
+            ..Default::default()
+        };
+        app.handle_dropped_cloud_files(&[d1, d2, d3]);
+        assert_eq!(app.tiles.pending_append_paths.len(), 2);
+        assert_eq!(
+            app.tiles.pending_append_paths[0],
+            PathBuf::from("/tmp/pcc_nonexistent_drop_2.laz")
+        );
+        assert_eq!(
+            app.tiles.pending_append_paths[1],
+            PathBuf::from("/tmp/pcc_nonexistent_drop_3.laz")
+        );
+        // Cancel background worker cleanly so test leaves no dangling work.
+        if let Some(load) = app.loading.take() {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn multi_drop_non_streaming_first_file_appends_queued_tiles_and_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!("pcc_drop_nonstream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let write_ply = |path: &Path, ox: f64, count: usize| {
+            let mut s = format!(
+                "ply\nformat ascii 1.0\nelement vertex {}\nproperty double x\nproperty double y\nproperty double z\nend_header\n",
+                count
+            );
+            for i in 0..count {
+                s.push_str(&format!("{:.4} 4500000.0 650.0\n", ox + i as f64));
+            }
+            std::fs::write(path, s).expect("write ply");
+        };
+
+        let first = dir.join("first.ply");
+        let tile_b = dir.join("tile_b.ply");
+        let bad_ext = dir.join("notes.txt");
+        write_ply(&first, 500_000.0, 5);
+        write_ply(&tile_b, 500_100.0, 7);
+        std::fs::write(&bad_ext, "not a cloud").expect("write txt");
+
+        let mut dropped = vec![
+            eframe::egui::DroppedFile {
+                path: Some(first.clone()),
+                ..Default::default()
+            },
+            eframe::egui::DroppedFile {
+                path: Some(bad_ext),
+                ..Default::default()
+            },
+        ];
+        #[cfg(unix)]
+        {
+            let sym = dir.join("sym_tile.ply");
+            std::os::unix::fs::symlink(&tile_b, &sym).expect("symlink");
+            dropped.push(eframe::egui::DroppedFile {
+                path: Some(sym),
+                ..Default::default()
+            });
+        }
+        dropped.push(eframe::egui::DroppedFile {
+            path: Some(tile_b.clone()),
+            ..Default::default()
+        });
+
+        let mut app = test_app(false);
+        app.handle_dropped_cloud_files(&dropped);
+        if let Some(load) = app.loading.take() {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
+
+        // Simulate non-streaming completion of the first cloud.
+        let first_cloud = PointCloud::from_las_path(&first).expect("load first");
+        app.apply_load_result(Ok(first_cloud), 2);
+        assert!(app.tiles.pending_append_paths.is_empty());
+        assert!(app.tiles.append_rx.is_some());
+        assert!(
+            app.status_msg.contains("Skipped"),
+            "expected invalid queued tile warning, got: {}",
+            app.status_msg
+        );
+        #[cfg(unix)]
+        assert!(
+            app.status_msg.contains("symlink"),
+            "expected symlink rejection warning, got: {}",
+            app.status_msg
+        );
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.tiles.append_rx.is_some() && Instant::now() < deadline {
+            app.poll_tile_append();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.tiles.append_rx.is_none());
+        assert_eq!(app.tiles.records.len(), 2);
+        assert_eq!(app.cloud.points.len(), 12);
+        assert_eq!(app.tiles.records[0].name, "first.ply");
+        assert_eq!(app.tiles.records[1].name, "tile_b.ply");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_drop_streaming_first_file_appends_queued_tiles() {
+        let dir = std::env::temp_dir().join(format!("pcc_drop_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let write_ply = |path: &Path, ox: f64, count: usize| {
+            let mut s = format!(
+                "ply\nformat ascii 1.0\nelement vertex {}\nproperty double x\nproperty double y\nproperty double z\nend_header\n",
+                count
+            );
+            for i in 0..count {
+                s.push_str(&format!("{:.4} 4500000.0 650.0\n", ox + i as f64));
+            }
+            std::fs::write(path, s).expect("write ply");
+        };
+
+        let first = dir.join("stream_first.ply");
+        let second = dir.join("stream_second.ply");
+        write_ply(&first, 500_000.0, 5);
+        write_ply(&second, 500_100.0, 7);
+
+        let first_cloud = PointCloud::from_las_path(&first).expect("load first");
+        let first_sha = first_cloud.input_sha256.clone().unwrap_or_default();
+
+        let mut app = test_app(false);
+        let (tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            expected_points: first_cloud.points.len() as u64,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        app.tiles.pending_append_paths = vec![second.clone()];
+
+        tx.send(LoadStreamEvent::Header {
+            source_path: first.clone(),
+            name: "stream_first.ply".into(),
+            expected_points: first_cloud.points.len() as u64,
+            origin_world: first_cloud.origin_world,
+            bounds: first_cloud.bounds.clone(),
+            crs: first_cloud.crs.clone(),
+            copc_node_count: None,
+        })
+        .expect("send header");
+        tx.send(LoadStreamEvent::Chunk {
+            points: (*first_cloud.points).clone(),
+            has_rgb: first_cloud.has_rgb,
+            has_classifications: first_cloud.has_classifications,
+        })
+        .expect("send chunk");
+        tx.send(LoadStreamEvent::Finished {
+            input_sha256: first_sha,
+            bounds: first_cloud.bounds,
+            has_rgb: first_cloud.has_rgb,
+            has_classifications: first_cloud.has_classifications,
+        })
+        .expect("send finished");
+
+        app.poll_background_load();
+        assert!(app.loading.is_none());
+        assert!(app.tiles.pending_append_paths.is_empty());
+        assert!(app.tiles.append_rx.is_some());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.tiles.append_rx.is_some() && Instant::now() < deadline {
+            app.poll_tile_append();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.tiles.append_rx.is_none());
+        assert_eq!(app.tiles.records.len(), 2);
+        assert_eq!(app.cloud.points.len(), 12);
+        assert_eq!(app.tiles.records[0].name, "stream_first.ply");
+        assert_eq!(app.tiles.records[1].name, "stream_second.ply");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

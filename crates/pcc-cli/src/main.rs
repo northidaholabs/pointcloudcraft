@@ -9,7 +9,6 @@ use pcc_core::{
     send_control_request, DxfDocument, PointCloud, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -163,33 +162,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             profile,
         } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
-        Commands::Mcp => run_mcp_stdio()?,
+        Commands::Mcp => commands::run_mcp_stdio(handle_mcp_line)?,
     }
     Ok(())
 }
 
-fn mcp_tool_result(id: Value, res: std::result::Result<Value, String>) -> Value {
-    match res {
-        Ok(val) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                }]
-            }
-        }),
-        Err(msg) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "isError": true,
-                "content": [{ "type": "text", "text": msg }]
-            }
-        }),
-    }
-}
+use commands::mcp_tool_result;
 
 /// Process a single JSON-RPC 2.0 line for MCP.
 fn handle_mcp_line(line: &str) -> Option<Value> {
@@ -274,6 +252,17 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "path": { "type": "string" },
                                 "demo": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "pcc_append_clouds",
+                        "description": "Append one or more .las/.laz/.ply/.tzf point cloud tiles into the live composite cloud in shared f64 origin_world coordinates.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["paths"],
+                            "properties": {
+                                "paths": { "type": "array", "items": { "type": "string" } }
                             }
                         }
                     },
@@ -630,6 +619,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.open", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_append_clouds" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.append_clouds", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
                 "pcc_live_view" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.view", args_val).map_err(|e| e.to_string()),
@@ -770,20 +764,6 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
     Some(resp)
 }
 
-fn run_mcp_stdio() -> io::Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if let Some(resp) = handle_mcp_line(&line) {
-            writeln!(stdout, "{}", resp)?;
-            stdout.flush()?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,7 +826,10 @@ mod tests {
             t["name"] == "pcc_load_overlay"
                 && t["inputSchema"]["properties"]["asprs_grid_path"].is_object()
         }));
-        assert_eq!(tools.len(), 24);
+        assert!(tools.iter().any(|t| {
+            t["name"] == "pcc_append_clouds" && t["inputSchema"]["properties"]["paths"].is_object()
+        }));
+        assert_eq!(tools.len(), 25);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

@@ -96,3 +96,12 @@ features:
     required_terms:
       - "DXF overlay|DXF Overlay"
       - "grade%|Slope Dist|&Delta;Z|ΔZ"
+
+  - id: "multi_tile_cloud_loader"
+    pr: "#71"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "multi-tile|tiles"
+      - "input_tiles|provenance"

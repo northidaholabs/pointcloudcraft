@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 24, "expected exactly 24 MCP tools");
+    assert_eq!(tools.len(), 25, "expected exactly 25 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -154,6 +154,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_live_state",
         "pcc_live_audit",
         "pcc_live_open",
+        "pcc_append_clouds",
         "pcc_live_view",
         "pcc_live_screenshot",
         "pcc_extract",
@@ -583,4 +584,137 @@ fn mcp_tools_list_advertises_inline_qa_edit_actions() {
     ] {
         assert!(desc.contains(act), "action description missing {}", act);
     }
+}
+
+#[test]
+fn mcp_append_clouds_e2e_wire_parity_and_error_constant() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let runtime_dir = std::env::temp_dir().join(format!(
+        "pcc_mcp_append_e2e_rt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+
+    let token_path = runtime_dir.join("pointcloudcraft.token");
+    let token = pcc_core::control::write_control_token_to_path(&token_path).expect("write token");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let server_token = token.clone();
+    let handle = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for idx in 0..2 {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read rpc");
+            let (id, method, params) =
+                pcc_core::parse_control_line(&line, &server_token).expect("valid control line");
+            assert_eq!(method, "pcc.append_clouds");
+            received.push(params.clone());
+
+            let resp = if idx == 0 {
+                assert_eq!(params["paths"], json!([]));
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": pcc_core::ERR_APPEND_EMPTY_PATHS }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "appended": 2, "tile_count": 3, "point_count": 420 }
+                })
+            };
+            let mut writer = stream;
+            writeln!(writer, "{}", resp).expect("write rpc resp");
+            writer.flush().expect("flush rpc resp");
+        }
+        received
+    });
+
+    let port_str = port.to_string();
+    let rt_str = runtime_dir.to_string_lossy().to_string();
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "pcc_append_clouds", "arguments": { "paths": [] } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_append_clouds",
+                "arguments": { "paths": ["/tmp/tile_a.laz", "/tmp/tile_b.laz"] }
+            }
+        })
+        .to_string(),
+    ];
+
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &rt_str)
+        .env("PCC_CONTROL_PORT", &port_str);
+    let mut child = cmd.spawn().expect("spawn pcc mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for line in &reqs {
+            writeln!(stdin, "{}", line).expect("write line");
+        }
+        stdin.flush().expect("flush");
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+
+    let received = handle.join().expect("server thread");
+    assert_eq!(received.len(), 2);
+    assert_eq!(
+        received[1]["paths"],
+        json!(["/tmp/tile_a.laz", "/tmp/tile_b.laz"])
+    );
+
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0]["result"]["isError"], json!(true));
+    assert!(resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains(pcc_core::ERR_APPEND_EMPTY_PATHS));
+
+    assert!(resps[1]["result"]["isError"].is_null());
+    let ok_payload: Value = serde_json::from_str(
+        resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("ok text"),
+    )
+    .expect("ok json");
+    assert_eq!(ok_payload["appended"], 2);
+    assert_eq!(ok_payload["tile_count"], 3);
+    assert_eq!(ok_payload["point_count"], 420);
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
 }

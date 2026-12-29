@@ -25,20 +25,8 @@ impl PccApp {
         method: &str,
         params: &Value,
     ) -> Option<Value> {
-        let ok = |result: Value| {
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            }))
-        };
-        let err = |code: i32, msg: &str| {
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": code, "message": msg }
-            }))
-        };
+        let ok = |result: Value| crate::rpc_tiles::rpc_ok(&id, result);
+        let err = |code: i32, msg: &str| crate::rpc_tiles::rpc_err(&id, code, msg);
 
         match method {
             "pcc.ping" => ok(json!({
@@ -125,6 +113,7 @@ impl PccApp {
                 self.agent_toast = Some((format!("Opened {}", path_str), Instant::now()));
                 ok(json!({ "loading": path_str }))
             }
+            "pcc.append_clouds" => self.handle_rpc_append_clouds(id, params),
             "pcc.view" => self.handle_rpc_view(id, params),
             "pcc.extract" | "pcc.run_ai" => {
                 let Some(wf_str) = params.get("workflow").and_then(|v| v.as_str()) else {
@@ -455,20 +444,8 @@ impl PccApp {
     }
 
     pub(crate) fn handle_rpc_edit(&mut self, id: Value, params: &Value) -> Option<Value> {
-        let ok = |result: Value| {
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            }))
-        };
-        let err = |code: i32, msg: &str| {
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": code, "message": msg }
-            }))
-        };
+        let ok = |result: Value| crate::rpc_tiles::rpc_ok(&id, result);
+        let err = |code: i32, msg: &str| crate::rpc_tiles::rpc_err(&id, code, msg);
 
         let Some(action_raw) = params.get("action").and_then(|v| v.as_str()) else {
             return err(-32602, "Invalid params: expected string 'action'");

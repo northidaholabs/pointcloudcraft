@@ -13,6 +13,7 @@ pub mod edit;
 pub mod inventory;
 pub mod license;
 pub mod measure;
+pub mod multi_cloud;
 pub mod native_extract;
 pub mod native_vectorize;
 pub mod nilabs;
@@ -86,6 +87,13 @@ pub use measure::{
     nearest_dxf_point_to_world_with_mode, pick_nearest_dxf_to_ray, pick_nearest_dxf_to_ray_ex,
     pick_nearest_point_to_ray, pick_nearest_point_to_ray_ex, polygon_area_2d, DistanceMeasurement,
     DxfRayHit, PointMeasurement,
+};
+pub use multi_cloud::{
+    append_cloud_to_composite, ensure_first_tile_record, receipt_tile_inputs,
+    supported_tile_extension, validate_append_cloud_paths, write_bytes_atomic, ReceiptTileInput,
+    TileRecord, ERR_APPEND_CONTROL_CHAR, ERR_APPEND_CRS_MISMATCH, ERR_APPEND_EMPTY_CLOUD,
+    ERR_APPEND_EMPTY_PATH, ERR_APPEND_EMPTY_PATHS, ERR_APPEND_NON_FINITE, ERR_APPEND_NOT_FILE,
+    ERR_APPEND_SYMLINK, ERR_APPEND_UNSUPPORTED_EXT, ERR_DUPLICATE_TILE,
 };
 pub use native_extract::{
     decrypt_verified_bundle_in_memory, discover_native_model_dir, discover_native_model_dir_exact,
