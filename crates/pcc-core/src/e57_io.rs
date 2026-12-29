@@ -27,6 +27,13 @@ pub const E57_DEFAULT_CRS_LABEL: &str = "Local / E57 (Meters)";
 const CANCEL_CHECK_INTERVAL: usize = 16_384;
 const STREAM_CHUNK_POINTS: usize = 250_000;
 const MAX_INITIAL_CAPACITY: u64 = 16_000_000;
+const MAX_ORIGIN_OFFSET_M: f64 = 50_000.0;
+const ERR_ZERO_VALID_POINTS: &str = "E57 file contains 0 valid points";
+
+fn scan_has_rgb_fields(pc: &e57::PointCloud) -> bool {
+    let has = |name: RecordName| pc.prototype.iter().any(|r| r.name == name);
+    has(RecordName::ColorRed) && has(RecordName::ColorGreen) && has(RecordName::ColorBlue)
+}
 
 struct RawE57Point {
     xyz: [f64; 3],
@@ -228,19 +235,22 @@ fn parse_e57_crs(wkt_opt: Option<&str>) -> CrsInfo {
         })
         .unwrap_or_else(|| "E57 WKT CRS".to_string());
     let lower = raw.to_ascii_lowercase();
-    let wkt_mentions_feet = lower.contains("us survey foot")
-        || lower.contains("foot_us")
-        || lower.contains("ftus")
-        || lower.contains("foot")
-        || lower.contains("feet");
-    if wkt_mentions_feet && !label.to_ascii_lowercase().contains("meters") {
-        label.push_str(" (E57 XYZ in meters)");
-    }
+    let wkt_mentions_feet =
+        lower.contains("foot") || lower.contains("feet") || lower.contains("ftus");
     // ASTM E57 §5.3 mandates all Cartesian coordinates in meters regardless of WKT linear unit.
+    // Drop foot-unit WKT so downstream exporters never pair a foot CRS with meter XYZ values.
+    let wkt = if wkt_mentions_feet {
+        if !label.to_ascii_lowercase().contains("meters") {
+            label.push_str(" (E57 XYZ in meters)");
+        }
+        None
+    } else {
+        Some(raw.to_string())
+    };
     CrsInfo {
         label,
         units: "m".to_string(),
-        wkt: Some(raw.to_string()),
+        wkt,
     }
 }
 
@@ -249,22 +259,22 @@ fn pack_raw_point(
     origin: DVec3,
     i_range: Option<ValueRange>,
     rgb_ranges: [ValueRange; 3],
-) -> (CloudPointGpu, bool) {
+) -> CloudPointGpu {
     let norm_i = match (raw.intensity, i_range) {
         (Some(val), Some(range)) => range.normalize(val),
         (Some(val), None) if val.is_finite() => val.clamp(0.0, 1.0) as f32,
         _ => 0.5,
     };
-    let (rgba, has_rgb) = match raw.rgb {
+    let rgba = match raw.rgb {
         Some([r, g, b]) => {
             let ru = (rgb_ranges[0].normalize(r) * 255.0).round() as u8;
             let gu = (rgb_ranges[1].normalize(g) * 255.0).round() as u8;
             let bu = (rgb_ranges[2].normalize(b) * 255.0).round() as u8;
-            ([ru, gu, bu, 255], ru != 0 || gu != 0 || bu != 0)
+            [ru, gu, bu, 255]
         }
         None => {
             let v = (norm_i * 255.0).clamp(40.0, 255.0) as u8;
-            ([v, v, v, 255], false)
+            [v, v, v, 255]
         }
     };
     let local = [
@@ -272,7 +282,7 @@ fn pack_raw_point(
         (raw.xyz[1] - origin.y) as f32,
         (raw.xyz[2] - origin.z) as f32,
     ];
-    (CloudPointGpu::new(local, norm_i, rgba, 0), has_rgb)
+    CloudPointGpu::new(local, norm_i, rgba, 0)
 }
 
 #[inline]
@@ -308,28 +318,40 @@ fn origin_from_minmax(min_w: [f64; 3], max_w: [f64; 3]) -> DVec3 {
     )
 }
 
+fn origin_needs_rebase(origin: DVec3, min_w: [f64; 3], max_w: [f64; 3]) -> bool {
+    let max_dist = |o: DVec3| {
+        let oa = [o.x, o.y, o.z];
+        (0..3)
+            .map(|i| (min_w[i] - oa[i]).abs().max((max_w[i] - oa[i]).abs()))
+            .fold(0.0_f64, f64::max)
+    };
+    let current = max_dist(origin);
+    current > MAX_ORIGIN_OFFSET_M && max_dist(origin_from_minmax(min_w, max_w)) < current * 0.5
+}
+
 fn estimate_header_bounds(pointclouds: &[e57::PointCloud]) -> Option<([f64; 3], [f64; 3])> {
     let (mut min_w, mut max_w, mut any) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false);
     for pc in pointclouds {
-        let Some(cb) = pc.get_cartesian_bounds() else {
+        if pc.records == 0 {
             continue;
-        };
-        let (Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) =
-            (cb.x_min, cb.x_max, cb.y_min, cb.y_max, cb.z_min, cb.z_max)
-        else {
-            continue;
-        };
-        if ![x0, x1, y0, y1, z0, z1].iter().all(|v| v.is_finite()) {
-            continue;
+        }
+        let cb = pc.get_cartesian_bounds()?;
+        let (x0, x1, y0, y1, z0, z1) = (
+            cb.x_min?, cb.x_max?, cb.y_min?, cb.y_max?, cb.z_min?, cb.z_max?,
+        );
+        if ![x0, x1, y0, y1, z0, z1].iter().all(|v| v.is_finite()) || x0 > x1 || y0 > y1 || z0 > z1
+        {
+            return None;
         }
         any = true;
         for &x in &[x0, x1] {
             for &y in &[y0, y1] {
                 for &z in &[z0, z1] {
                     let w = apply_e57_pose(x, y, z, pc.transform.as_ref());
-                    if w.iter().all(|v| v.is_finite()) {
-                        expand_minmax(&mut min_w, &mut max_w, w);
+                    if !w.iter().all(|v| v.is_finite()) {
+                        return None;
                     }
+                    expand_minmax(&mut min_w, &mut max_w, w);
                 }
             }
         }
@@ -496,98 +518,117 @@ fn read_scan_points(
     Ok(stats)
 }
 
+struct DecodedE57 {
+    origin_world: DVec3,
+    min_w: [f64; 3],
+    max_w: [f64; 3],
+    points: Vec<CloudPointGpu>,
+    has_rgb: bool,
+    stats: ScanReadStats,
+}
+
+fn decode_e57_scans(
+    opened: &mut OpenedE57,
+    cancel: &AtomicBool,
+    origin: Option<DVec3>,
+) -> Result<DecodedE57> {
+    let (mut min_w, mut max_w) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let (mut has_rgb, mut stats) = (false, ScanReadStats::default());
+    let mut points = origin
+        .map(|_| Vec::with_capacity(opened.expected_points.min(MAX_INITIAL_CAPACITY) as usize))
+        .unwrap_or_default();
+    let mut buffered = Vec::new();
+    for (idx, pc) in opened.pointclouds.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PccError::Cancelled("E57 load cancelled".into()));
+        }
+        if pc.records == 0 {
+            continue;
+        }
+        let (i_range, rgb_ranges) = ScanRanges::from_pointcloud(pc).resolved_fixed();
+        let scan_rgb = scan_has_rgb_fields(pc);
+        let mut scan_raw = if origin.is_none() {
+            Vec::with_capacity(pc.records.min(MAX_INITIAL_CAPACITY) as usize)
+        } else {
+            Vec::new()
+        };
+        let scan_stats = read_scan_points(&mut opened.reader, pc, idx, cancel, &mut |pt| {
+            expand_minmax(&mut min_w, &mut max_w, pt.xyz);
+            match origin {
+                Some(o) => points.push(pack_raw_point(&pt, o, i_range, rgb_ranges)),
+                None => scan_raw.push(pt),
+            }
+            Ok(())
+        })?;
+        if scan_stats.valid > 0 {
+            has_rgb |= scan_rgb;
+        }
+        stats.merge(scan_stats);
+        if origin.is_none() {
+            buffered.push((i_range, rgb_ranges, scan_raw));
+        }
+    }
+    let origin_world = match origin {
+        Some(o) => o,
+        None if stats.valid > 0 => {
+            let o = origin_from_minmax(min_w, max_w);
+            points.reserve((stats.valid as usize).min(MAX_INITIAL_CAPACITY as usize));
+            for (i_range, rgb_ranges, scan_raw) in buffered {
+                for raw in &scan_raw {
+                    points.push(pack_raw_point(raw, o, i_range, rgb_ranges));
+                }
+            }
+            o
+        }
+        None => DVec3::ZERO,
+    };
+    Ok(DecodedE57 {
+        origin_world,
+        min_w,
+        max_w,
+        points,
+        has_rgb,
+        stats,
+    })
+}
+
 /// Load a single- or multi-scan ASTM `.e57` file into a `PointCloud` with `f64`
 /// pose transforms applied before subtracting `origin_world`, SHA-256 provenance,
 /// and cooperative cancellation.
 ///
-/// When header bounds (`cartesianBounds` / `sphericalBounds`) are available, packs
-/// points directly into `Vec<CloudPointGpu>` in a single pass (~24 B/pt instead of
-/// buffering `RawE57Point` at ~72 B/pt). Falls back to a two-pass buffer only when
-/// header bounds are absent.
+/// When every non-empty scan has finite bounds from `get_cartesian_bounds()`
+/// (`cartesianBounds`, or `sphericalBounds::to_cartesian()` via `e57`), packs points
+/// directly into `Vec<CloudPointGpu>` in a single pass (~24 B/pt instead of buffering
+/// `RawE57Point` at ~72 B/pt). Falls back to (or re-bases via) a two-pass buffer when
+/// header bounds are incomplete or deviate far from decoded coordinates.
 pub fn load_e57_path(path: &Path, cancel: &AtomicBool) -> Result<PointCloud> {
     let (mut cloud, hash) = with_e57_hash(path, cancel, || {
         let mut opened = open_e57_file(path)?;
-        let (mut min_w, mut max_w) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        let mut has_rgb = false;
-        let mut stats = ScanReadStats::default();
-        let (origin_world, points) =
-            if let Some((h_min, h_max)) = estimate_header_bounds(&opened.pointclouds) {
-                let origin = origin_from_minmax(h_min, h_max);
-                let mut pts =
-                    Vec::with_capacity(opened.expected_points.min(MAX_INITIAL_CAPACITY) as usize);
-                for (idx, pc) in opened.pointclouds.iter().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(PccError::Cancelled("E57 load cancelled".into()));
-                    }
-                    if pc.records == 0 {
-                        continue;
-                    }
-                    let (i_range, rgb_ranges) = ScanRanges::from_pointcloud(pc).resolved_fixed();
-                    let scan_stats =
-                        read_scan_points(&mut opened.reader, pc, idx, cancel, &mut |pt| {
-                            expand_minmax(&mut min_w, &mut max_w, pt.xyz);
-                            let (gpu_pt, pt_rgb) = pack_raw_point(&pt, origin, i_range, rgb_ranges);
-                            has_rgb |= pt_rgb;
-                            pts.push(gpu_pt);
-                            Ok(())
-                        })?;
-                    stats.merge(scan_stats);
-                }
-                (origin, pts)
-            } else {
-                let mut all_scans = Vec::with_capacity(opened.pointclouds.len());
-                for (idx, pc) in opened.pointclouds.iter().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(PccError::Cancelled("E57 load cancelled".into()));
-                    }
-                    if pc.records == 0 {
-                        continue;
-                    }
-                    let ranges = ScanRanges::from_pointcloud(pc).resolved_fixed();
-                    let mut scan_pts =
-                        Vec::with_capacity(pc.records.min(MAX_INITIAL_CAPACITY) as usize);
-                    let scan_stats =
-                        read_scan_points(&mut opened.reader, pc, idx, cancel, &mut |pt| {
-                            expand_minmax(&mut min_w, &mut max_w, pt.xyz);
-                            scan_pts.push(pt);
-                            Ok(())
-                        })?;
-                    stats.merge(scan_stats);
-                    all_scans.push((ranges, scan_pts));
-                }
-                if stats.valid == 0 {
-                    return Err(PccError::InvalidData(
-                        "E57 file contains 0 valid points".into(),
-                    ));
-                }
-                let origin = origin_from_minmax(min_w, max_w);
-                let mut pts =
-                    Vec::with_capacity((stats.valid as usize).min(MAX_INITIAL_CAPACITY as usize));
-                for ((i_range, rgb_ranges), scan_pts) in all_scans {
-                    for raw in &scan_pts {
-                        let (gpu_pt, pt_rgb) = pack_raw_point(raw, origin, i_range, rgb_ranges);
-                        has_rgb |= pt_rgb;
-                        pts.push(gpu_pt);
-                    }
-                }
-                (origin, pts)
-            };
-        if stats.valid == 0 || points.is_empty() {
-            return Err(PccError::InvalidData(
-                "E57 file contains 0 valid points".into(),
-            ));
+        let header_origin = estimate_header_bounds(&opened.pointclouds)
+            .map(|(h_min, h_max)| origin_from_minmax(h_min, h_max));
+        let mut decoded = decode_e57_scans(&mut opened, cancel, header_origin)?;
+        if header_origin.is_some()
+            && decoded.stats.valid > 0
+            && origin_needs_rebase(decoded.origin_world, decoded.min_w, decoded.max_w)
+        {
+            drop(decoded);
+            let mut reopened = open_e57_file(path)?;
+            decoded = decode_e57_scans(&mut reopened, cancel, None)?;
+        }
+        if decoded.stats.valid == 0 || decoded.points.is_empty() {
+            return Err(PccError::InvalidData(ERR_ZERO_VALID_POINTS.into()));
         }
         Ok(PointCloud {
             source_path: Some(path.to_path_buf()),
             input_sha256: None,
             name: opened.name,
             is_demo: false,
-            origin_world,
-            bounds: bounds_from_minmax(min_w, max_w, origin_world),
+            origin_world: decoded.origin_world,
+            bounds: bounds_from_minmax(decoded.min_w, decoded.max_w, decoded.origin_world),
             crs: opened.crs,
-            has_rgb,
+            has_rgb: decoded.has_rgb,
             has_classifications: false,
-            points: Arc::new(points),
+            points: Arc::new(decoded.points),
         })
     })?;
     cloud.input_sha256 = Some(hash);
@@ -602,7 +643,6 @@ struct StreamState<'a> {
     tx: &'a Sender<LoadStreamEvent>,
     cancel: &'a AtomicBool,
     origin_world: Option<DVec3>,
-    header_sent: bool,
     min_w: [f64; 3],
     max_w: [f64; 3],
     any_rgb: bool,
@@ -610,13 +650,11 @@ struct StreamState<'a> {
 }
 
 impl StreamState<'_> {
-    fn send_header(&mut self, min_w: [f64; 3], max_w: [f64; 3]) -> Result<()> {
-        let origin = *self
-            .origin_world
-            .get_or_insert_with(|| origin_from_minmax(min_w, max_w));
-        if self.header_sent {
-            return Ok(());
+    fn ensure_header(&mut self, min_w: [f64; 3], max_w: [f64; 3]) -> Result<DVec3> {
+        if let Some(origin) = self.origin_world {
+            return Ok(origin);
         }
+        let origin = origin_from_minmax(min_w, max_w);
         self.tx
             .send(LoadStreamEvent::Header {
                 source_path: self.path.to_path_buf(),
@@ -628,16 +666,15 @@ impl StreamState<'_> {
                 copc_node_count: None,
             })
             .map_err(|_| PccError::Cancelled("E57 stream receiver closed".into()))?;
-        self.header_sent = true;
-        Ok(())
+        self.origin_world = Some(origin);
+        Ok(origin)
     }
 
-    fn flush_gpu(&mut self, gpu_buf: &mut Vec<CloudPointGpu>, chunk_rgb: &mut bool) -> Result<()> {
+    fn flush_gpu(&mut self, gpu_buf: &mut Vec<CloudPointGpu>, has_rgb: bool) -> Result<()> {
         if gpu_buf.is_empty() {
             return Ok(());
         }
         let points = std::mem::replace(gpu_buf, Vec::with_capacity(STREAM_CHUNK_POINTS));
-        let has_rgb = std::mem::take(chunk_rgb);
         self.any_rgb |= has_rgb;
         self.tx
             .send(LoadStreamEvent::Chunk {
@@ -657,23 +694,18 @@ impl StreamState<'_> {
         raw_buf: &mut Vec<RawE57Point>,
         i_range: Option<ValueRange>,
         rgb_ranges: [ValueRange; 3],
+        has_rgb: bool,
     ) -> Result<()> {
         if raw_buf.is_empty() {
             return Ok(());
         }
-        self.send_header(self.min_w, self.max_w)?;
-        let origin = self
-            .origin_world
-            .unwrap_or_else(|| origin_from_minmax(self.min_w, self.max_w));
+        let origin = self.ensure_header(self.min_w, self.max_w)?;
         let mut points = Vec::with_capacity(raw_buf.len());
-        let mut chunk_rgb = false;
         for raw in raw_buf.iter() {
-            let (gpu_pt, pt_rgb) = pack_raw_point(raw, origin, i_range, rgb_ranges);
-            chunk_rgb |= pt_rgb;
-            points.push(gpu_pt);
+            points.push(pack_raw_point(raw, origin, i_range, rgb_ranges));
         }
         raw_buf.clear();
-        self.flush_gpu(&mut points, &mut chunk_rgb)
+        self.flush_gpu(&mut points, has_rgb)
     }
 }
 
@@ -690,14 +722,13 @@ pub fn stream_from_e57_path(path: &Path, cancel: &AtomicBool, tx: &Sender<LoadSt
             tx,
             cancel,
             origin_world: None,
-            header_sent: false,
             min_w: [f64::INFINITY; 3],
             max_w: [f64::NEG_INFINITY; 3],
             any_rgb: false,
             stats: ScanReadStats::default(),
         };
         if let Some((h_min, h_max)) = estimate_header_bounds(&opened.pointclouds) {
-            state.send_header(h_min, h_max)?;
+            state.ensure_header(h_min, h_max)?;
         }
         for (idx, pc) in opened.pointclouds.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -707,40 +738,31 @@ pub fn stream_from_e57_path(path: &Path, cancel: &AtomicBool, tx: &Sender<LoadSt
                 continue;
             }
             let (i_range, rgb_ranges) = ScanRanges::from_pointcloud(pc).resolved_fixed();
+            let scan_rgb = scan_has_rgb_fields(pc);
             let mut raw_buf = Vec::new();
             let mut gpu_buf = Vec::with_capacity(STREAM_CHUNK_POINTS);
-            let mut chunk_rgb = false;
             let scan_stats = read_scan_points(&mut opened.reader, pc, idx, cancel, &mut |pt| {
                 expand_minmax(&mut state.min_w, &mut state.max_w, pt.xyz);
                 if let Some(origin) = state.origin_world {
-                    let (gpu_pt, pt_rgb) = pack_raw_point(&pt, origin, i_range, rgb_ranges);
-                    chunk_rgb |= pt_rgb;
-                    gpu_buf.push(gpu_pt);
+                    gpu_buf.push(pack_raw_point(&pt, origin, i_range, rgb_ranges));
                     if gpu_buf.len() >= STREAM_CHUNK_POINTS {
-                        state.flush_gpu(&mut gpu_buf, &mut chunk_rgb)?;
+                        state.flush_gpu(&mut gpu_buf, scan_rgb)?;
                     }
                 } else {
                     raw_buf.push(pt);
                     if raw_buf.len() >= STREAM_CHUNK_POINTS {
-                        state.flush_raw(&mut raw_buf, i_range, rgb_ranges)?;
+                        state.flush_raw(&mut raw_buf, i_range, rgb_ranges, scan_rgb)?;
                     }
                 }
                 Ok(())
             })?;
             state.stats.merge(scan_stats);
-            state.flush_raw(&mut raw_buf, i_range, rgb_ranges)?;
-            state.flush_gpu(&mut gpu_buf, &mut chunk_rgb)?;
+            state.flush_raw(&mut raw_buf, i_range, rgb_ranges, scan_rgb)?;
+            state.flush_gpu(&mut gpu_buf, scan_rgb)?;
         }
-        let Some(origin) = state.origin_world else {
-            return Err(PccError::InvalidData(
-                "E57 file contains 0 valid points".into(),
-            ));
+        let Some(origin) = state.origin_world.filter(|_| state.stats.valid > 0) else {
+            return Err(PccError::InvalidData(ERR_ZERO_VALID_POINTS.into()));
         };
-        if state.stats.valid == 0 {
-            return Err(PccError::InvalidData(
-                "E57 file contains 0 valid points".into(),
-            ));
-        }
         Ok((
             bounds_from_minmax(state.min_w, state.max_w, origin),
             state.any_rgb,
@@ -1111,18 +1133,211 @@ mod tests {
 
         let cloud = load_e57_path(&path, &AtomicBool::new(false)).unwrap();
         assert_eq!(cloud.crs.units, "m");
-        assert_eq!(cloud.crs.wkt.as_deref(), Some(wkt));
+        assert!(cloud.crs.wkt.is_none());
         assert!(cloud.crs.label.contains("NAD83 / Idaho West (ftUS)"));
         assert!(cloud.crs.label.contains("E57 XYZ in meters"));
         assert!(audit_scan(&cloud).crs_warning.is_none());
 
         let (tx, rx) = mpsc::channel();
         stream_from_e57_path(&path, &AtomicBool::new(false), &tx);
-        let header_units = rx.try_iter().find_map(|e| match e {
-            LoadStreamEvent::Header { crs, .. } => Some(crs.units),
-            _ => None,
-        });
-        assert_eq!(header_units.as_deref(), Some("m"));
+        let header_crs = rx
+            .try_iter()
+            .find_map(|e| match e {
+                LoadStreamEvent::Header { crs, .. } => Some(crs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(header_crs.units, "m");
+        assert!(header_crs.wkt.is_none());
+        assert!(header_crs.label.contains("E57 XYZ in meters"));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn mixed_bounds_multi_scan_keeps_submm_world_precision() {
+        let path = temp_e57_path("mixed_bounds");
+        let mut writer = E57Writer::from_file(&path, "root-guid-mixed").unwrap();
+        let proto = vec![
+            Record::CARTESIAN_X_F64,
+            Record::CARTESIAN_Y_F64,
+            Record::CARTESIAN_Z_F64,
+        ];
+        let (base_x, base_y, base_z) = (500_000.0, 4_500_000.0, 100.0);
+        // Scan A declares bounds near (0, 0, 0) while scan B omits bounds and transforms
+        // into State Plane (~500 km away). estimate_header_bounds must return None so we
+        // fall back to actual decoded coordinates rather than anchoring at (0, 0, 0).
+        let mut pc_a = writer.add_pointcloud("scan-a", proto.clone()).unwrap();
+        pc_a.set_cartesian_bounds(Some(e57::CartesianBounds {
+            x_min: Some(0.0),
+            x_max: Some(1.0),
+            y_min: Some(0.0),
+            y_max: Some(1.0),
+            z_min: Some(0.0),
+            z_max: Some(1.0),
+        }));
+        pc_a.add_point(vec![
+            RecordValue::Double(base_x),
+            RecordValue::Double(base_y),
+            RecordValue::Double(base_z),
+        ])
+        .unwrap();
+        pc_a.finalize().unwrap();
+
+        let mut pc_b = writer.add_pointcloud("scan-b", proto).unwrap();
+        let pose = Transform {
+            rotation: Quaternion {
+                w: 1.0,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            translation: Translation {
+                x: base_x,
+                y: base_y,
+                z: base_z,
+            },
+        };
+        pc_b.set_transform(Some(pose));
+        pc_b.add_point(vec![
+            RecordValue::Double(1.2345),
+            RecordValue::Double(2.3456),
+            RecordValue::Double(3.4567),
+        ])
+        .unwrap();
+        // Call after add_point because e57::E57Writer updates cartesian_bounds during add_point.
+        pc_b.set_cartesian_bounds(None);
+        pc_b.finalize().unwrap();
+        writer.finalize().unwrap();
+
+        let opened = open_e57_file(&path).unwrap();
+        assert!(estimate_header_bounds(&opened.pointclouds).is_none());
+        drop(opened);
+
+        let cloud = load_e57_path(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(cloud.points.len(), 2);
+        let w0 = cloud.local_to_world(glam::Vec3::from_array(cloud.points[0].pos));
+        let w1 = cloud.local_to_world(glam::Vec3::from_array(cloud.points[1].pos));
+        assert!((w0.x - base_x).abs() < 1e-3);
+        assert!((w0.y - base_y).abs() < 1e-3);
+        assert!((w0.z - base_z).abs() < 1e-3);
+        assert!((w1.x - (base_x + 1.2345)).abs() < 1e-3);
+        assert!((w1.y - (base_y + 2.3456)).abs() < 1e-3);
+        assert!((w1.z - (base_z + 3.4567)).abs() < 1e-3);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn header_bounds_offset_by_1e6_rebases_for_submm_precision() {
+        let path = temp_e57_path("hdr_offset_1e6");
+        let mut writer = E57Writer::from_file(&path, "root-guid-rebase").unwrap();
+        let proto = vec![
+            Record::CARTESIAN_X_F64,
+            Record::CARTESIAN_Y_F64,
+            Record::CARTESIAN_Z_F64,
+        ];
+        let mut pc = writer.add_pointcloud("scan-rebase", proto).unwrap();
+        let pts = [(10.1234, 20.5678, 5.25), (12.8765, 22.3456, 6.75)];
+        for (x, y, z) in pts {
+            pc.add_point(vec![
+                RecordValue::Double(x),
+                RecordValue::Double(y),
+                RecordValue::Double(z),
+            ])
+            .unwrap();
+        }
+        // Offset header bounds by 1e6 m so single-pass triggers precision re-basing.
+        pc.set_cartesian_bounds(Some(e57::CartesianBounds {
+            x_min: Some(1_000_010.0),
+            x_max: Some(1_000_013.0),
+            y_min: Some(1_000_020.0),
+            y_max: Some(1_000_023.0),
+            z_min: Some(5.0),
+            z_max: Some(7.0),
+        }));
+        pc.finalize().unwrap();
+        writer.finalize().unwrap();
+
+        let opened = open_e57_file(&path).unwrap();
+        assert!(estimate_header_bounds(&opened.pointclouds).is_some());
+        drop(opened);
+
+        let cloud = load_e57_path(&path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(cloud.points.len(), 2);
+        assert!(cloud.origin_world.x < 100.0);
+        assert!(cloud.origin_world.y < 100.0);
+        for (i, &(ex, ey, ez)) in pts.iter().enumerate() {
+            let w = cloud.local_to_world(glam::Vec3::from_array(cloud.points[i].pos));
+            assert!(
+                (w.x - ex).abs() < 1e-3,
+                "x err at {}: {}",
+                i,
+                (w.x - ex).abs()
+            );
+            assert!(
+                (w.y - ey).abs() < 1e-3,
+                "y err at {}: {}",
+                i,
+                (w.y - ey).abs()
+            );
+            assert!(
+                (w.z - ez).abs() < 1e-3,
+                "z err at {}: {}",
+                i,
+                (w.z - ez).abs()
+            );
+        }
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn all_black_rgb_scan_reports_has_rgb_true() {
+        let path = temp_e57_path("all_black_rgb");
+        let mut writer = E57Writer::from_file(&path, "root-guid-black").unwrap();
+        let proto = vec![
+            Record::CARTESIAN_X_F64,
+            Record::CARTESIAN_Y_F64,
+            Record::CARTESIAN_Z_F64,
+            Record::COLOR_RED_U8,
+            Record::COLOR_GREEN_U8,
+            Record::COLOR_BLUE_U8,
+        ];
+        let mut pc = writer.add_pointcloud("scan-black", proto).unwrap();
+        for i in 0..4 {
+            pc.add_point(vec![
+                RecordValue::Double(i as f64),
+                RecordValue::Double(0.0),
+                RecordValue::Double(0.0),
+                RecordValue::Integer(0),
+                RecordValue::Integer(0),
+                RecordValue::Integer(0),
+            ])
+            .unwrap();
+        }
+        pc.finalize().unwrap();
+        writer.finalize().unwrap();
+
+        let cloud = load_e57_path(&path, &AtomicBool::new(false)).unwrap();
+        assert!(cloud.has_rgb);
+        assert_eq!(cloud.points.len(), 4);
+        assert!(cloud.points.iter().all(|p| p.rgba == [0, 0, 0, 255]));
+
+        let (tx, rx) = mpsc::channel();
+        stream_from_e57_path(&path, &AtomicBool::new(false), &tx);
+        let mut chunk_has_rgb = None;
+        let mut finished_has_rgb = None;
+        for ev in rx.try_iter() {
+            match ev {
+                LoadStreamEvent::Chunk { has_rgb, .. } => chunk_has_rgb = Some(has_rgb),
+                LoadStreamEvent::Finished { has_rgb, .. } => finished_has_rgb = Some(has_rgb),
+                LoadStreamEvent::Error(e) => panic!("unexpected stream error: {}", e),
+                LoadStreamEvent::Header { .. } => {}
+            }
+        }
+        assert_eq!(chunk_has_rgb, Some(true));
+        assert_eq!(finished_has_rgb, Some(true));
 
         std::fs::remove_file(&path).ok();
     }
