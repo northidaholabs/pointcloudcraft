@@ -701,4 +701,51 @@ mod tests {
         assert_eq!(loaded.points.len(), 1);
         let _ = std::fs::remove_file(&out);
     }
+
+    #[test]
+    fn dxf_r12_closed_and_open_polyline_flags_roundtrip() {
+        let mut doc = DxfDocument::default();
+        doc.add_polyline(
+            "BUILDING_PAD",
+            vec![[10.0, 20.0, 1.0], [20.0, 20.0, 1.0], [20.0, 30.0, 1.0]],
+            true,
+        )
+        .unwrap();
+        doc.add_polyline(
+            "CURB_OPEN",
+            vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.1], [10.0, 1.0, 0.2]],
+            false,
+        )
+        .unwrap();
+
+        let out =
+            std::env::temp_dir().join(format!("pcc_dxf_closed_open_rt_{}.dxf", std::process::id()));
+        doc.write_dxf(&out).unwrap();
+        let raw = std::fs::read_to_string(&out).unwrap();
+        assert!(raw.contains("0\nPOLYLINE\n8\nBUILDING_PAD\n66\n1\n70\n9\n"));
+        assert!(raw.contains("0\nPOLYLINE\n8\nCURB_OPEN\n66\n1\n70\n8\n"));
+
+        let loaded = DxfDocument::from_dxf_path(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(loaded.polylines.len(), 2);
+        assert_eq!(loaded.polylines[0].layer, "BUILDING_PAD");
+        assert!(loaded.polylines[0].closed);
+        assert_eq!(loaded.polylines[0].vertices.len(), 3);
+        assert_eq!(loaded.polylines[1].layer, "CURB_OPEN");
+        assert!(!loaded.polylines[1].closed);
+        assert_eq!(loaded.polylines[1].vertices.len(), 3);
+    }
+
+    #[test]
+    fn validate_layer_name_enforces_r12_rules() {
+        assert!(validate_layer_name("MY_CUSTOM-LAYER$1").is_ok());
+        assert!(validate_layer_name(&"A".repeat(31)).is_ok());
+        assert!(validate_layer_name("").is_err());
+        assert!(validate_layer_name("HAS SPACE").is_err());
+        assert!(validate_layer_name(&"A".repeat(32)).is_err());
+        assert!(validate_layer_name("BAD.DOT").is_err());
+        assert!(validate_layer_name("BAD/SLASH").is_err());
+        assert!(validate_layer_name("BAD@SYMBOL").is_err());
+        assert!(validate_layer_name("BAD\nINJECT").is_err());
+    }
 }

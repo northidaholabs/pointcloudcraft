@@ -124,6 +124,7 @@ pub(crate) fn build_scene_lines(
     feature_reviews: &BTreeMap<String, FeatureReviewStatus>,
     status_filter: QaStatusFilter,
     draft_active: &[[f64; 3]],
+    draft_closed: bool,
     measure_points: &[PointMeasurement],
     active_feature_id: Option<&str>,
 ) -> Arc<[LineVertexGpu]> {
@@ -293,6 +294,21 @@ pub(crate) fn build_scene_lines(
                 (seg[1][2] - o.z) as f32 + 0.05,
             ];
             push_segment_lines(&mut lines, a, b, [0.18, 0.92, 0.98, 1.0], false);
+        }
+        if draft_closed && draft_active.len() >= 3 {
+            if let (Some(last), Some(first)) = (draft_active.last(), draft_active.first()) {
+                let a = [
+                    (last[0] - o.x) as f32,
+                    (last[1] - o.y) as f32,
+                    (last[2] - o.z) as f32 + 0.05,
+                ];
+                let b = [
+                    (first[0] - o.x) as f32,
+                    (first[1] - o.y) as f32,
+                    (first[2] - o.z) as f32 + 0.05,
+                ];
+                push_segment_lines(&mut lines, a, b, [0.18, 0.92, 0.98, 1.0], true);
+            }
         }
     }
 
@@ -707,6 +723,7 @@ mod tests {
             &BTreeMap::new(),
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             None,
         );
@@ -722,6 +739,7 @@ mod tests {
             &BTreeMap::new(),
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             Some(fid.as_str()),
         );
@@ -732,5 +750,138 @@ mod tests {
         assert!(hi
             .iter()
             .any(|v| (v.color[0] - 0.20).abs() < 0.01 && (v.color[1] - 0.96).abs() < 0.01));
+    }
+
+    #[test]
+    fn scene_lines_draw_closing_segment_for_closed_polylines_and_active_draft() {
+        let cloud = PointCloud::demo_corridor();
+        let o = cloud.origin_world;
+        let qa = QaQueue::default();
+        let slice = SliceBox::default();
+        let tri = vec![
+            [o.x, o.y, o.z],
+            [o.x + 5.0, o.y, o.z],
+            [o.x + 5.0, o.y + 5.0, o.z],
+        ];
+
+        let open_active = build_scene_lines(
+            &cloud,
+            &qa,
+            &slice,
+            None,
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &tri,
+            false,
+            &[],
+            None,
+        );
+        let closed_active = build_scene_lines(
+            &cloud,
+            &qa,
+            &slice,
+            None,
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &tri,
+            true,
+            &[],
+            None,
+        );
+        assert!(closed_active.len() > open_active.len());
+
+        let open_draft = vec![DxfPolyline3d {
+            layer: "BUILDING".into(),
+            vertices: tri.clone(),
+            closed: false,
+        }];
+        let closed_draft = vec![DxfPolyline3d {
+            layer: "BUILDING".into(),
+            vertices: tri.clone(),
+            closed: true,
+        }];
+        let lines_open_d = build_scene_lines(
+            &cloud,
+            &qa,
+            &slice,
+            None,
+            &BTreeSet::new(),
+            false,
+            &open_draft,
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            false,
+            &[],
+            None,
+        );
+        let lines_closed_d = build_scene_lines(
+            &cloud,
+            &qa,
+            &slice,
+            None,
+            &BTreeSet::new(),
+            false,
+            &closed_draft,
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            false,
+            &[],
+            None,
+        );
+        assert!(lines_closed_d.len() > lines_open_d.len());
+
+        let ov_open = DxfDocument {
+            polylines: open_draft,
+            ..DxfDocument::default()
+        };
+        let ov_closed = DxfDocument {
+            polylines: closed_draft,
+            ..DxfDocument::default()
+        };
+        let lines_ov_open = build_scene_lines(
+            &cloud,
+            &qa,
+            &slice,
+            Some(&ov_open),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            false,
+            &[],
+            None,
+        );
+        let lines_ov_closed = build_scene_lines(
+            &cloud,
+            &qa,
+            &slice,
+            Some(&ov_closed),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            false,
+            &[],
+            None,
+        );
+        assert!(lines_ov_closed.len() > lines_ov_open.len());
     }
 }

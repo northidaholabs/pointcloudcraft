@@ -65,8 +65,9 @@ pub use copilot::{
     PROFILE_DEPTH_MIN,
 };
 pub use dxf::{
-    feature_id_for_point, feature_id_for_polyline, DxfDocument, DxfPoint3d, DxfPolyline3d,
-    FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, DXF_ACADVER, DXF_FORMAT_LABEL,
+    feature_id_for_point, feature_id_for_polyline, validate_layer_name, DxfDocument, DxfPoint3d,
+    DxfPolyline3d, FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, DXF_ACADVER,
+    DXF_FORMAT_LABEL,
 };
 pub use e57_io::{load_e57_path, stream_from_e57_path, E57_DEFAULT_CRS_LABEL};
 pub use edit::{

@@ -559,6 +559,24 @@ impl PccApp {
         }
     }
 
+    pub(crate) fn draw_draft_hud(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        if !self.draft_mode {
+            return;
+        }
+        let pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 62.0);
+        let area_opt = (self.draft_closed && self.draft_active.len() >= 3)
+            .then(|| polygon_area_2d(&self.draft_active));
+        egui::Area::new(egui::Id::new("pcc_draft_hud"))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos)
+            .order(theme::HUD_OVERLAY_ORDER)
+            .show(ctx, |ui| {
+                theme::glass_frame()
+                    .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_CYAN))
+                    .show(ui, |ui| self.draw_draft_hud_body(ui, area_opt));
+            });
+    }
+
     /// Floating Bottom-Center Dock Pill over the 3D viewport:
     /// Segmented Terrain Lens switcher (RGB · Int · Elev · ASPRS) + compact mode pills
     /// (Measure, Draft, Slice, Cmd+K) + quick camera presets (Top, Iso, Front, Fit).

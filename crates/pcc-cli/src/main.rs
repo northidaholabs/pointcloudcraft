@@ -401,7 +401,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "layer": { "type": "string", "description": "R12 DXF layer name (e.g. CURB, EDGE_OF_PAVEMENT)" },
                                 "vertices": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
-                                "closed": { "type": "boolean" },
+                                "closed": { "type": "boolean", "description": "Close polygon (requires >= 3 vertices; exports DXF R12 flag 70=9)" },
                                 "undo": { "type": "boolean" },
                                 "redo": { "type": "boolean" },
                                 "clear": { "type": "boolean" }

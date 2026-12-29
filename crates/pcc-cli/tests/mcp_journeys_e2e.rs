@@ -718,3 +718,139 @@ fn mcp_append_clouds_e2e_wire_parity_and_error_constant() {
 
     let _ = std::fs::remove_dir_all(&runtime_dir);
 }
+
+#[test]
+fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
+    use std::io::BufRead;
+    use std::net::TcpListener;
+
+    let runtime_dir = std::env::temp_dir().join(format!(
+        "pcc_mcp_draft_closed_rt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    let token = "test-draft-closed-token-0123456789abcdef";
+    std::fs::write(runtime_dir.join("pointcloudcraft.token"), token).expect("write token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control socket");
+    let port = listener.local_addr().expect("local addr").port();
+    let server = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().expect("accept control conn");
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc req");
+            assert_eq!(req["token"], token);
+            assert_eq!(req["method"], "pcc.draft");
+            let params = req["params"].clone();
+            let closed = params["closed"].as_bool().unwrap_or(false);
+            let verts = params["vertices"].as_array().cloned().unwrap_or_default();
+            let resp = if closed && verts.len() < 3 {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32602, "message": "closed polygon requires at least 3 vertices" }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "added": true,
+                        "layer": params["layer"],
+                        "closed": closed,
+                        "vertex_count": verts.len(),
+                        "drafted_count": 1
+                    }
+                })
+            };
+            captured.push(params);
+            writeln!(writer, "{}", resp).expect("write rpc resp");
+            writer.flush().expect("flush rpc resp");
+        }
+        captured
+    });
+
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("PCC_CONTROL_PORT", port.to_string());
+    let mut child = cmd.spawn().expect("spawn pcc mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("mcp stdin");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "pcc_draft_polyline",
+                    "arguments": {
+                        "layer": "BUILDING_PAD",
+                        "vertices": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+                        "closed": true
+                    }
+                }
+            })
+        )
+        .expect("write short closed req");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "pcc_draft_polyline",
+                    "arguments": {
+                        "layer": "BUILDING_PAD",
+                        "vertices": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0]],
+                        "closed": true
+                    }
+                }
+            })
+        )
+        .expect("write valid closed req");
+        stdin.flush().expect("flush mcp stdin");
+    }
+
+    let out = child.wait_with_output().expect("wait pcc mcp");
+    let captured = server.join().expect("mock server thread");
+    std::fs::remove_dir_all(&runtime_dir).ok();
+    assert!(out.status.success());
+
+    let stdout_str = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let resps: Vec<Value> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse mcp resp"))
+        .collect();
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0]["result"]["isError"], json!(true));
+    assert!(resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("3 vertices"));
+
+    assert!(resps[1]["result"]["isError"].is_null());
+    let payload: Value =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["added"], true);
+    assert_eq!(payload["closed"], true);
+    assert_eq!(payload["layer"], "BUILDING_PAD");
+    assert_eq!(payload["vertex_count"], 3);
+    assert_eq!(captured[1]["closed"], true);
+}

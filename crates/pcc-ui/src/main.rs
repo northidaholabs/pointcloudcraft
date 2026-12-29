@@ -41,7 +41,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Instant;
-use viewport::{build_scene_lines, compute_class_counts, INTERACTIVE_REFINE_DELAY};
+use viewport::{compute_class_counts, INTERACTIVE_REFINE_DELAY};
 use workspace::{QaStatusFilter, ReviewTab, UndoSnapshot};
 
 struct PccApp {
@@ -64,9 +64,12 @@ struct PccApp {
     draft_mode: bool,
     draft_layer: String,
     draft_active: Vec<[f64; 3]>,
+    draft_closed: bool,
     drafted_polylines: Vec<DxfPolyline3d>,
     drop_point_mode: bool,
     drop_point_layer: String,
+    custom_layers: Vec<String>,
+    custom_layer_input: String,
     added_points: Vec<DxfPoint3d>,
     feature_reviews: BTreeMap<String, FeatureReviewStatus>,
     review_tab: ReviewTab,
@@ -207,25 +210,7 @@ impl PccApp {
             .then(QaQueue::demo_corridor_flags)
             .unwrap_or_default();
         let pending_gpu_upload = (!has_initial).then(|| Arc::clone(&cloud.points));
-        let pending_lines_upload = if has_initial {
-            Some(Arc::from(Vec::new()))
-        } else {
-            Some(build_scene_lines(
-                &cloud,
-                &qa_queue,
-                &slice,
-                None,
-                &BTreeSet::new(),
-                true,
-                &[],
-                &[],
-                &BTreeMap::new(),
-                QaStatusFilter::All,
-                &[],
-                &[],
-                None,
-            ))
-        };
+        let pending_lines_upload = has_initial.then(|| Arc::from(Vec::new()));
 
         let (control_port, control_rx) =
             spawn_control_server(control_port_from_env(), cc.egui_ctx.clone()).unzip();
@@ -255,9 +240,12 @@ impl PccApp {
             draft_mode: false,
             draft_layer: "CURB".to_string(),
             draft_active: Vec::new(),
+            draft_closed: false,
             drafted_polylines: Vec::new(),
             drop_point_mode: false,
             drop_point_layer: "POLE".to_string(),
+            custom_layers: Vec::new(),
+            custom_layer_input: String::new(),
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             review_tab: ReviewTab::QaFlags,
@@ -359,6 +347,9 @@ impl PccApp {
             last_camera_interaction: None,
             fps_ema: 60.0,
         };
+        if !has_initial {
+            app.refresh_lines();
+        }
         app.local_adapt.detected_launcher = pcc_core::detect_local_engine_launcher();
         app.refresh_inventory();
         if let Some(path) = initial_path {
@@ -491,6 +482,7 @@ impl eframe::App for PccApp {
                     egui::Key::O,
                     egui::Key::M,
                     egui::Key::D,
+                    egui::Key::C,
                     egui::Key::P,
                     egui::Key::Enter,
                     egui::Key::Escape,
@@ -617,9 +609,12 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         draft_mode: false,
         draft_layer: "CURB".into(),
         draft_active: Vec::new(),
+        draft_closed: false,
         drafted_polylines: Vec::new(),
         drop_point_mode: false,
         drop_point_layer: "POLE".into(),
+        custom_layers: Vec::new(),
+        custom_layer_input: String::new(),
         added_points: Vec::new(),
         feature_reviews: BTreeMap::new(),
         review_tab: ReviewTab::QaFlags,

@@ -571,6 +571,17 @@ impl PccApp {
                 "Invalid params: polyline requires at least 2 vertices",
             );
         }
+        let closed = match params.get("closed") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err(-32602, "Invalid closed: expected boolean"),
+        };
+        if closed && verts_arr.len() < 3 {
+            return err(
+                -32602,
+                "Invalid params: closed polygon requires at least 3 vertices",
+            );
+        }
         let mut vertices = Vec::with_capacity(verts_arr.len());
         for v in verts_arr {
             let Some(a) = v.as_array() else {
@@ -587,10 +598,7 @@ impl PccApp {
             }
             vertices.push([x, y, z]);
         }
-        let closed = params
-            .get("closed")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let area_2d = closed.then(|| pcc_core::polygon_area_2d(&vertices));
         let mut check = DxfDocument::default();
         if let Err(e) = check.add_polyline(layer, vertices, closed) {
             return err(-32602, &e.to_string());
@@ -599,16 +607,22 @@ impl PccApp {
         let vcount = check.polylines[0].vertices.len();
         self.drafted_polylines.extend(check.polylines);
         self.refresh_lines();
+        let label = if closed { "closed" } else { "open" };
         self.agent_toast = Some((
-            format!("Drafted {} ({} pts)", layer, vcount),
+            format!("Drafted {} ({}, {} pts)", layer, label, vcount),
             Instant::now(),
         ));
-        ok(json!({
+        let mut result = json!({
             "added": true,
             "layer": layer,
+            "closed": closed,
             "vertex_count": vcount,
             "drafted_count": self.drafted_polylines.len(),
-        }))
+        });
+        if let Some(area) = area_2d {
+            result["area_2d"] = json!(area);
+        }
+        ok(result)
     }
 
     pub(crate) fn handle_rpc_review(&mut self, id: Value, params: &Value) -> Option<Value> {

@@ -25,6 +25,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "color:asprs",
     "measure",
     "draft",
+    "draft:close",
     "undo",
     "redo",
     "grid",
@@ -143,12 +144,21 @@ impl PccApp {
                     self.drop_point_mode = false;
                     self.inline_edit.clear_active_tools();
                     self.status_msg = format!(
-                        "Draft mode ON ({}) · Left-click points, Enter to finish polyline",
+                        "Draft mode ON ({}) · Left-click points, C Close Polygon, Enter to finish",
                         self.draft_layer
                     );
                 } else {
                     self.status_msg = "Draft mode OFF".into();
                 }
+            }
+            egui::Key::C if self.draft_mode => {
+                self.draft_closed = !self.draft_closed;
+                self.refresh_lines();
+                self.status_msg = if self.draft_closed {
+                    "Closed polygon mode ON (requires >= 3 vertices)".into()
+                } else {
+                    "Open polyline mode ON (requires >= 2 vertices)".into()
+                };
             }
             egui::Key::P => {
                 self.drop_point_mode = !self.drop_point_mode;
@@ -298,6 +308,18 @@ impl PccApp {
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
             }
+        } else if c == "draft:close" {
+            self.draft_mode = true;
+            self.measure_mode = false;
+            self.drop_point_mode = false;
+            self.inline_edit.clear_active_tools();
+            self.draft_closed = !self.draft_closed;
+            self.refresh_lines();
+            self.status_msg = if self.draft_closed {
+                "Closed polygon mode ON (requires >= 3 vertices)".into()
+            } else {
+                "Open polyline mode ON (requires >= 2 vertices)".into()
+            };
         } else if c == "undo" {
             self.undo();
         } else if c == "redo" {

@@ -97,6 +97,8 @@ pub(crate) struct WorkspaceState {
     pub(crate) added_points: Vec<DxfPoint3d>,
     #[serde(default)]
     pub(crate) feature_reviews: BTreeMap<String, FeatureReviewStatus>,
+    #[serde(default)]
+    pub(crate) custom_layers: Vec<String>,
 }
 
 impl PccApp {
@@ -113,6 +115,7 @@ impl PccApp {
             &self.feature_reviews,
             self.qa_status_filter,
             &self.draft_active,
+            self.draft_closed,
             &self.measure_points,
             self.active_feature_id.as_deref(),
         ));
@@ -620,31 +623,6 @@ impl PccApp {
         true
     }
 
-    pub(crate) fn finish_active_draft(&mut self) -> bool {
-        if self.draft_active.len() < 2 {
-            return false;
-        }
-        let mut check_doc = DxfDocument::default();
-        if let Err(e) =
-            check_doc.add_polyline(self.draft_layer.clone(), self.draft_active.clone(), false)
-        {
-            self.status_msg = format!("Draft error: {}", e);
-            return false;
-        }
-        self.push_undo_snapshot();
-        self.drafted_polylines.extend(check_doc.polylines);
-        let n_verts = self.draft_active.len();
-        self.draft_active.clear();
-        self.refresh_lines();
-        self.status_msg = format!(
-            "Finished {} polyline ({} vertices; {} total drafted)",
-            self.draft_layer,
-            n_verts,
-            self.drafted_polylines.len()
-        );
-        true
-    }
-
     pub(crate) fn validate_workspace_path(path: &std::path::Path) -> Result<(), String> {
         let s = path.to_string_lossy();
         if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
@@ -678,6 +656,7 @@ impl PccApp {
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             feature_reviews: self.feature_reviews.clone(),
+            custom_layers: self.custom_layers.clone(),
         };
         let body = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
         std::fs::write(path, body).map_err(|e| format!("Failed to write workspace: {}", e))
@@ -746,6 +725,8 @@ impl PccApp {
                 ));
             }
         }
+        let validated_custom_layers =
+            crate::panels::draft_controls::validate_custom_layers(&ws.custom_layers)?;
         // Loading a workspace replaces the session cleanly; clear undo/redo so undo never
         // produces a mixed camera/polyline state, and invalidate in-flight tile appends.
         self.tiles.bump_generation();
@@ -762,6 +743,7 @@ impl PccApp {
         self.drafted_polylines = validated_drafts.polylines;
         self.added_points = validated_drafts.points;
         self.feature_reviews = ws.feature_reviews.clone();
+        self.custom_layers = validated_custom_layers;
         self.active_feature_id = None;
         self.draft_active.clear();
         self.inline_edit.clear_active_tools();
@@ -822,6 +804,7 @@ mod tests {
             }],
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
+            custom_layers: Vec::new(),
         };
         assert!(app.apply_workspace_state(ws_bad_layer).is_err());
 
@@ -843,6 +826,7 @@ mod tests {
             }],
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
+            custom_layers: Vec::new(),
         };
         assert!(app.apply_workspace_state(ws_short_verts).is_err());
 
@@ -872,6 +856,7 @@ mod tests {
             drafted_polylines: Vec::new(),
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
+            custom_layers: Vec::new(),
         };
         assert!(app.apply_workspace_state(ws_bad_qa_layer).is_err());
     }
@@ -923,6 +908,7 @@ mod tests {
             &BTreeMap::new(),
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             None,
         );
@@ -951,6 +937,7 @@ mod tests {
             &BTreeMap::new(),
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             None,
         );
@@ -1058,6 +1045,7 @@ mod tests {
             &app.feature_reviews,
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             None,
         );
@@ -1073,6 +1061,7 @@ mod tests {
             &app.feature_reviews,
             QaStatusFilter::Rejected,
             &[],
+            false,
             &[],
             None,
         );
@@ -1192,6 +1181,7 @@ mod tests {
             }],
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
+            custom_layers: Vec::new(),
         };
         app.apply_workspace_state(ws).unwrap();
         // Undo immediately after workspace load must be a no-op (never leaves mixed camera/draft state).
@@ -1225,5 +1215,64 @@ mod tests {
         app.focus_review_feature(&item);
         assert!((app.camera.pitch - 0.45).abs() < 1e-4);
         assert!(app.pending_lines_upload.is_some());
+    }
+
+    #[test]
+    fn workspace_custom_layers_roundtrip_and_rejects_invalid() {
+        let mut app = test_app(false);
+        app.custom_layers = vec!["BUILDING_PAD".into(), "EDGE_GRAVEL".into()];
+        let ws_path = std::env::temp_dir().join(format!(
+            "pcc_custom_layers_ws_{}.pcc.json",
+            std::process::id()
+        ));
+        app.save_workspace_to_path(&ws_path).unwrap();
+
+        let mut app2 = test_app(false);
+        let loaded = app2.load_workspace_from_path(&ws_path).unwrap();
+        assert_eq!(loaded.custom_layers, vec!["BUILDING_PAD", "EDGE_GRAVEL"]);
+        assert_eq!(app2.custom_layers, vec!["BUILDING_PAD", "EDGE_GRAVEL"]);
+        let _ = std::fs::remove_file(&ws_path);
+
+        // Invalid custom layer name must be rejected on load.
+        let ws_bad = WorkspaceState {
+            version: 1,
+            source_path: None,
+            camera_target: [0.0, 0.0, 0.0],
+            camera_distance: 50.0,
+            camera_yaw: 0.0,
+            camera_pitch: 0.5,
+            class_mask: u32::MAX,
+            show_grid: true,
+            overlay_hidden_layers: BTreeSet::new(),
+            qa_queue: QaQueue::default(),
+            drafted_polylines: Vec::new(),
+            added_points: Vec::new(),
+            feature_reviews: BTreeMap::new(),
+            custom_layers: vec!["BAD LAYER".into()],
+        };
+        assert!(app2.apply_workspace_state(ws_bad).is_err());
+    }
+
+    #[test]
+    fn workspace_legacy_json_without_custom_layers_loads_cleanly() {
+        let legacy_json = r#"{
+            "version": 1,
+            "source_path": null,
+            "camera_target": [0.0, 0.0, 0.0],
+            "camera_distance": 50.0,
+            "camera_yaw": -0.75,
+            "camera_pitch": 0.5,
+            "class_mask": 4294967295,
+            "show_grid": true,
+            "overlay_hidden_layers": [],
+            "qa_queue": { "flags": [], "active_index": 0 },
+            "drafted_polylines": []
+        }"#;
+        let ws: WorkspaceState = serde_json::from_str(legacy_json).unwrap();
+        assert!(ws.custom_layers.is_empty());
+        let mut app = test_app(false);
+        app.custom_layers = vec!["OLD".into()];
+        app.apply_workspace_state(ws).unwrap();
+        assert!(app.custom_layers.is_empty());
     }
 }
