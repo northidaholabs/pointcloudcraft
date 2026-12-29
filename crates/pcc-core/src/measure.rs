@@ -119,23 +119,54 @@ pub fn pick_nearest_point_to_ray(
     class_mask: u32,
     slice_bounds: Option<([f32; 3], [f32; 3])>,
 ) -> Option<(usize, CloudPointGpu)> {
+    pick_nearest_point_to_ray_ex(
+        points,
+        ray_origin,
+        ray_dir,
+        max_tan_angle,
+        class_mask,
+        slice_bounds,
+        None,
+        false,
+    )
+}
+
+/// Extended ray picker supporting orthographic world-space cylinder picking (`ortho_radius: Some(r)`)
+/// and skipping GPU-hidden SOR outliers (`hide_sor_outliers: true`).
+#[allow(clippy::too_many_arguments)]
+pub fn pick_nearest_point_to_ray_ex(
+    points: &[CloudPointGpu],
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    max_tan_angle: f32,
+    class_mask: u32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+    ortho_radius: Option<f32>,
+    hide_sor_outliers: bool,
+) -> Option<(usize, CloudPointGpu)> {
     let o = Vec3::from_array(ray_origin);
     let d = Vec3::from_array(ray_dir).normalize_or_zero();
     if d.length_squared() < 0.5 || points.is_empty() {
         return None;
     }
     let max_tan2 = max_tan_angle.max(1e-4) * max_tan_angle.max(1e-4);
+    let max_ortho_r2 = ortho_radius.map(|r| {
+        let clamped = r.max(1e-4);
+        clamped * clamped
+    });
 
-    // Parallel reduction across chunks so picking on 10M-80M points stays interactive (<15 ms).
     let best = points
         .par_chunks(65_536)
         .enumerate()
         .filter_map(|(chunk_idx, chunk)| {
             let base = chunk_idx * 65_536;
-            let mut local_best: Option<(usize, f32, f32)> = None; // (idx, t, tan2)
+            let mut local_best: Option<(usize, f32, f32)> = None;
             for (i, pt) in chunk.iter().enumerate() {
                 let cls_bit = 1u32 << (pt.classification().min(31));
                 if (class_mask & cls_bit) == 0 {
+                    continue;
+                }
+                if hide_sor_outliers && pt.is_sor_outlier() {
                     continue;
                 }
                 if let Some((smin, smax)) = slice_bounds {
@@ -155,18 +186,22 @@ pub fn pick_nearest_point_to_ray(
                     continue;
                 }
                 let perp_sq = (v - d * t).length_squared();
-                let tan2 = perp_sq / (t * t);
-                if tan2 <= max_tan2 {
+                let (metric_sq, hit) = match max_ortho_r2 {
+                    Some(r2) => (perp_sq, perp_sq <= r2),
+                    None => {
+                        let tan2 = perp_sq / (t * t);
+                        (tan2, tan2 <= max_tan2)
+                    }
+                };
+                if hit {
                     let better = match local_best {
                         None => true,
-                        Some((best_idx, best_t, best_tan2)) => {
-                            // Strict total order: front-most visible surface wins deterministically
-                            // regardless of rayon chunk split shape.
-                            (t, tan2, base + i) < (best_t, best_tan2, best_idx)
+                        Some((best_idx, best_t, best_metric)) => {
+                            (t, metric_sq, base + i) < (best_t, best_metric, best_idx)
                         }
                     };
                     if better {
-                        local_best = Some((base + i, t, tan2));
+                        local_best = Some((base + i, t, metric_sq));
                     }
                 }
             }
@@ -269,14 +304,39 @@ pub fn pick_nearest_dxf_to_ray(
     max_tan_angle: f32,
     slice_bounds: Option<([f32; 3], [f32; 3])>,
 ) -> Option<DxfRayHit> {
+    pick_nearest_dxf_to_ray_ex(
+        polylines,
+        points,
+        origin_world,
+        ray_origin,
+        ray_dir,
+        max_tan_angle,
+        slice_bounds,
+        None,
+    )
+}
+
+/// Extended DXF ray picker supporting orthographic world-space cylinder snapping (`ortho_radius: Some(r)`).
+#[allow(clippy::too_many_arguments)]
+pub fn pick_nearest_dxf_to_ray_ex(
+    polylines: &[DxfPolyline3d],
+    points: &[DxfPoint3d],
+    origin_world: DVec3,
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    max_tan_angle: f32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+    ortho_radius: Option<f32>,
+) -> Option<DxfRayHit> {
     let o = Vec3::from_array(ray_origin);
     let d = Vec3::from_array(ray_dir).normalize_or_zero();
     if d.length_squared() < 0.5 || (polylines.is_empty() && points.is_empty()) {
         return None;
     }
-    let max_tan = max_tan_angle.max(1e-4);
-    let max_tan2 = max_tan * max_tan;
-    let vertex_tan2 = (max_tan * 0.65) * (max_tan * 0.65);
+    let max_limit = ortho_radius.unwrap_or(max_tan_angle).max(1e-4);
+    let max_limit2 = max_limit * max_limit;
+    let vertex_limit2 = (max_limit * 0.65) * (max_limit * 0.65);
+    let use_ortho = ortho_radius.is_some();
 
     let to_local = |w: [f64; 3]| -> Vec3 {
         Vec3::new(
@@ -286,8 +346,8 @@ pub fn pick_nearest_dxf_to_ray(
         )
     };
 
-    let mut best_vertex: Option<(f32, f32, [f64; 3], &str, &str)> = None; // (tan_sq, t, world, kind, layer)
-    let mut best_seg: Option<(f32, f32, [f64; 3], &str)> = None; // (tan_sq, t, world, layer)
+    let mut best_vertex: Option<(f32, f32, [f64; 3], &str, &str)> = None;
+    let mut best_seg: Option<(f32, f32, [f64; 3], &str)> = None;
 
     for pt in points {
         let local = to_local(pt.pos);
@@ -299,11 +359,16 @@ pub fn pick_nearest_dxf_to_ray(
         if t <= 0.05 {
             continue;
         }
-        let tan_sq = (v - d * t).length_squared() / (t * t);
-        if tan_sq <= max_tan2
-            && best_vertex.is_none_or(|(bts, bt, _, _, _)| (tan_sq, t) < (bts, bt))
+        let perp_sq = (v - d * t).length_squared();
+        let metric_sq = if use_ortho {
+            perp_sq
+        } else {
+            perp_sq / (t * t)
+        };
+        if metric_sq <= max_limit2
+            && best_vertex.is_none_or(|(bts, bt, _, _, _)| (metric_sq, t) < (bts, bt))
         {
-            best_vertex = Some((tan_sq, t, pt.pos, "dxf_point", pt.layer.as_str()));
+            best_vertex = Some((metric_sq, t, pt.pos, "dxf_point", pt.layer.as_str()));
         }
     }
 
@@ -322,11 +387,16 @@ pub fn pick_nearest_dxf_to_ray(
             if t <= 0.05 {
                 continue;
             }
-            let tan_sq = (v - d * t).length_squared() / (t * t);
-            if tan_sq <= max_tan2
-                && best_vertex.is_none_or(|(bts, bt, _, _, _)| (tan_sq, t) < (bts, bt))
+            let perp_sq = (v - d * t).length_squared();
+            let metric_sq = if use_ortho {
+                perp_sq
+            } else {
+                perp_sq / (t * t)
+            };
+            if metric_sq <= max_limit2
+                && best_vertex.is_none_or(|(bts, bt, _, _, _)| (metric_sq, t) < (bts, bt))
             {
-                best_vertex = Some((tan_sq, t, w, "dxf_vertex", pl.layer.as_str()));
+                best_vertex = Some((metric_sq, t, w, "dxf_vertex", pl.layer.as_str()));
             }
         }
         let seg_count = if pl.closed && n >= 2 {
@@ -340,7 +410,8 @@ pub fn pick_nearest_dxf_to_ray(
             let la = to_local(wa);
             let lb = to_local(wb);
             if let Some((s, t, tan_sq)) = closest_ray_to_segment(o, d, la, lb) {
-                if tan_sq <= max_tan2 {
+                let metric_sq = if use_ortho { tan_sq * (t * t) } else { tan_sq };
+                if metric_sq <= max_limit2 {
                     let s64 = s as f64;
                     let w_hit = [
                         wa[0] + s64 * (wb[0] - wa[0]),
@@ -350,8 +421,8 @@ pub fn pick_nearest_dxf_to_ray(
                     if !in_slice_bounds(to_local(w_hit), slice_bounds) {
                         continue;
                     }
-                    if best_seg.is_none_or(|(bts, bt, _, _)| (tan_sq, t) < (bts, bt)) {
-                        best_seg = Some((tan_sq, t, w_hit, pl.layer.as_str()));
+                    if best_seg.is_none_or(|(bts, bt, _, _)| (metric_sq, t) < (bts, bt)) {
+                        best_seg = Some((metric_sq, t, w_hit, pl.layer.as_str()));
                     }
                 }
             }
@@ -359,7 +430,7 @@ pub fn pick_nearest_dxf_to_ray(
     }
 
     if let Some((v_ts, v_t, v_w, kind, layer)) = best_vertex {
-        if v_ts <= vertex_tan2 || best_seg.is_none() {
+        if v_ts <= vertex_limit2 || best_seg.is_none() {
             return Some(DxfRayHit {
                 measurement: PointMeasurement::from_dxf_snap(v_w, origin_world, kind, layer),
                 ray_t: v_t,
@@ -894,5 +965,63 @@ mod tests {
         let roundtrip = serde_json::to_string(&parsed).unwrap();
         assert!(!roundtrip.contains("snap_kind"));
         assert!(!roundtrip.contains("snap_layer"));
+    }
+
+    #[test]
+    fn ortho_cylinder_pick_and_sor_hidden_outlier_exclusion() {
+        let mut outlier = CloudPointGpu::new([0.0, 0.0, 5.0], 0.9, [255, 0, 0, 255], 2);
+        outlier.set_sor_outlier(true);
+        let inlier = CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [180, 180, 180, 255], 2);
+        let off_axis = CloudPointGpu::new([2.0, 0.0, 8.0], 0.5, [180, 180, 180, 255], 2);
+        let pts = [outlier, inlier, off_axis];
+
+        // Ortho ray origin 2500m above target: angular cone would grab off_axis (2m away),
+        // but ortho cylinder radius 0.5m must reject off_axis cleanly.
+        let orig = [0.0, 0.0, 2500.0];
+        let dir = [0.0, 0.0, -1.0];
+        let (idx_all, _) =
+            pick_nearest_point_to_ray_ex(&pts, orig, dir, 0.015, u32::MAX, None, Some(0.5), false)
+                .unwrap();
+        assert_eq!(idx_all, 0, "visible outlier is closest when not hidden");
+
+        let (idx_sor, _) =
+            pick_nearest_point_to_ray_ex(&pts, orig, dir, 0.015, u32::MAX, None, Some(0.5), true)
+                .unwrap();
+        assert_eq!(idx_sor, 1, "hidden SOR outlier must be skipped");
+
+        // DXF ortho snapping rejects line 2m away even when ray origin is 2500m out.
+        let origin = DVec3::ZERO;
+        let far_line = vec![DxfPolyline3d {
+            layer: "CURB".into(),
+            vertices: vec![[2.0, -5.0, 0.0], [2.0, 5.0, 0.0]],
+            closed: false,
+        }];
+        assert!(pick_nearest_dxf_to_ray_ex(
+            &far_line,
+            &[],
+            origin,
+            orig,
+            dir,
+            0.0085,
+            None,
+            Some(0.5)
+        )
+        .is_none());
+        let near_line = vec![DxfPolyline3d {
+            layer: "CURB".into(),
+            vertices: vec![[0.2, -5.0, 0.0], [0.2, 5.0, 0.0]],
+            closed: false,
+        }];
+        assert!(pick_nearest_dxf_to_ray_ex(
+            &near_line,
+            &[],
+            origin,
+            orig,
+            dir,
+            0.0085,
+            None,
+            Some(0.5)
+        )
+        .is_some());
     }
 }

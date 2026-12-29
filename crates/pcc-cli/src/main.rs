@@ -279,15 +279,20 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_live_view",
-                        "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], edl: bool, point_size: 1-8, auto_point_size: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera, focus_qa, sync_3d, step_profile).",
+                        "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], intensity_colormap: grayscale|paint|ironbow, edl: bool, point_size: 1-8, auto_point_size: bool, orthographic: bool, ground_road_preset: bool, hide_noise: bool, sor_filter: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera: top|top_ortho|iso|front|fit, focus_qa, sync_3d, step_profile).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "lens": { "type": "string" },
                                 "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min <= max - 0.02 and max <= 1.0" },
+                                "intensity_colormap": { "type": "string", "enum": ["grayscale", "paint", "ironbow"], "description": "GPU intensity colormap ramp ('paint' defaults intensity_range to [0.20, 0.72] and edl to false unless overridden)" },
                                 "edl": { "type": "boolean", "description": "Enable/disable Eye-Dome Lighting" },
                                 "point_size": { "type": "number", "description": "Manual point size in logical pixels (1.0-8.0)" },
                                 "auto_point_size": { "type": "boolean", "description": "Enable/disable zoom-adaptive point sizing" },
+                                "orthographic": { "type": "boolean", "description": "Toggle true Orthographic projection (zero perspective tilt)" },
+                                "ground_road_preset": { "type": "boolean", "description": "true: isolate ASPRS Ground (2) + Road (11); false: show all classes" },
+                                "hide_noise": { "type": "boolean", "description": "true: hide ASPRS Low/High Noise classes (7, 18); false: restore them" },
+                                "sor_filter": { "type": "boolean", "description": "true: run & hide Statistical Outlier Removal (k-NN spray/multipath filter); false: show all" },
                                 "slice_enabled": { "type": "boolean", "description": "Enable/disable 3D clip box" },
                                 "slice_z": { "type": "array", "items": { "type": "number" }, "description": "Z clip bounds [z_min, z_max] in local meters (resets X/Y to cloud bounds and clamps to Z bounds)" },
                                 "road_z_slab": { "type": "boolean", "description": "true: ground-anchored road elevation Z-slab (-0.45 m .. +0.65 m); false: disable clip box" },
@@ -296,7 +301,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
                                 "qa_status_filter": { "type": "string", "description": "Filter Glass-Box QA queue & 3D pins by status: all | pending | accepted | rejected" },
                                 "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
-                                "camera": { "type": "string" },
+                                "camera": { "type": "string", "description": "top | top_ortho | iso | front | fit" },
                                 "focus_qa": { "type": "string" },
                                 "sync_3d": { "type": "boolean" },
                                 "step_profile": { "type": "number" }
@@ -372,7 +377,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_measure",
-                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, and cloud-to-DXF offset (pass p1+p2, points array, nearest_dxf_from + optional layer, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
+                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, cloud-to-DXF offset, and 2D cross-section profile DXF overlay/measurement (pass p1+p2, points array, nearest_dxf_from + optional layer, profile_slice / profile_p1+profile_p2 / snap_dxf / clear_profile_measure, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -390,7 +395,12 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "show_in_ui": { "type": "boolean", "description": "Show nearest_dxf_from segment in the live UI (default true)" },
                                 "clear_first": { "type": "boolean", "description": "Clear existing measure points before adding nearest_dxf_from (default false)" },
                                 "set_ui_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
-                                "clear": { "type": "boolean" }
+                                "clear": { "type": "boolean" },
+                                "profile_slice": { "type": "boolean", "description": "Inspect/measure inside the active 2D cross-section profile DXF overlay" },
+                                "profile_p1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "First [cross, z] point in active 2D profile" },
+                                "profile_p2": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "Second [cross, z] point in active 2D profile" },
+                                "snap_dxf": { "type": "boolean", "description": "Snap profile_p1/profile_p2 to nearest DXF piercing/vertex marker within tight tolerance when DXF overlay is enabled (default true)" },
+                                "clear_profile_measure": { "type": "boolean", "description": "Clear 2D profile measurement points" }
                             }
                         }
                     },

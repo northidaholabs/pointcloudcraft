@@ -22,6 +22,7 @@ pub mod nilabs_extract;
 pub mod nilm;
 pub mod qa;
 pub mod sensor_profile;
+pub mod sor;
 pub mod topo_head;
 pub mod tzf;
 pub mod x9;
@@ -43,7 +44,9 @@ pub use bug_report::{
     BugSeverity, BugSource, BugSubmissionReceipt, BUG_REPORT_SCHEMA_V1, DEFAULT_BUG_REPORT_URL,
     ENV_BUG_REPORT_URL, GITHUB_NEW_ISSUE_URL,
 };
-pub use cloud::{CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud};
+pub use cloud::{
+    next_cloud_id, CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud,
+};
 pub use control::{
     control_port_from_env, create_and_write_control_token, normalize_control_method,
     parse_control_line, parse_ctl_params, send_control_request, send_control_request_with_token,
@@ -80,8 +83,9 @@ pub use license::{
 };
 pub use measure::{
     choose_measure_hit, measure_distance, nearest_dxf_point_to_world,
-    nearest_dxf_point_to_world_with_mode, pick_nearest_dxf_to_ray, pick_nearest_point_to_ray,
-    polygon_area_2d, DistanceMeasurement, DxfRayHit, PointMeasurement,
+    nearest_dxf_point_to_world_with_mode, pick_nearest_dxf_to_ray, pick_nearest_dxf_to_ray_ex,
+    pick_nearest_point_to_ray, pick_nearest_point_to_ray_ex, polygon_area_2d, DistanceMeasurement,
+    DxfRayHit, PointMeasurement,
 };
 pub use native_extract::{
     decrypt_verified_bundle_in_memory, discover_native_model_dir, discover_native_model_dir_exact,
@@ -116,6 +120,10 @@ pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
     detect_sensor_profile_scene, inspect_intensity_continuity, ResolvedProfile, SensorProfile,
     SensorProfileDecision, SensorProfileMetrics, MLS_MIN_DENSITY_PTS_PER_M2, MLS_MIN_OCC_10CM_PCT,
+};
+pub use sor::{
+    clear_sor_outliers, flag_statistical_outliers, SorStats, DEFAULT_SOR_K, DEFAULT_SOR_STD_RATIO,
+    SOR_OUTLIER_BIT,
 };
 pub use topo_head::{
     detect_scene_topo_assets, discover_topo_head_onnx, nms_topo_detections,

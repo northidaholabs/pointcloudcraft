@@ -200,7 +200,7 @@ impl PccApp {
                     }
 
                     // Plot sampled cross-section points
-                    for pt in sample.points {
+                    for pt in &sample.points {
                         let sp = to_screen(pt.cross, pt.z);
                         if canvas_rect.contains(sp) {
                             painter.circle_filled(
@@ -210,6 +210,15 @@ impl PccApp {
                             );
                         }
                     }
+
+                    // Overlay clipped DXF breaklines/piercings and interactive curb dZ measure.
+                    self.draw_profile_dxf_and_measure(
+                        &cols[0],
+                        &painter,
+                        canvas_rect,
+                        to_screen,
+                        &sample,
+                    );
 
                     // Highlight active QA flag or selected feature inside the 2D profile canvas
                     let dx = (self.slice.max[0] - self.slice.min[0]).abs();
@@ -314,7 +323,10 @@ impl PccApp {
                     }
                     ctrl.add(egui::Slider::new(&mut self.profile_step, 0.5..=25.0).text("Step"));
                     if ctrl
-                        .checkbox(&mut self.profile_sync_3d, "Sync 3D Cyan Slice")
+                        .checkbox(
+                            &mut self.profile_sync_3d,
+                            egui::RichText::new("Sync 3D Cyan Slice").color(theme::TEXT_PRIMARY),
+                        )
                         .changed()
                     {
                         if self.profile_sync_3d {
@@ -326,11 +338,46 @@ impl PccApp {
                     }
                     ctrl.add_space(4.0);
                     ctrl.horizontal(|ui| {
-                        if ui.button("< Previous ([)").clicked() {
+                        if ui.button("< Prev [").clicked() {
                             self.step_profile(-self.profile_step);
                         }
-                        if ui.button("Next (]) >").clicked() {
+                        if ui.button("Next ] >").clicked() {
                             self.step_profile(self.profile_step);
+                        }
+                    });
+                    ctrl.horizontal(|ui| {
+                        ui.checkbox(&mut self.profile_measure.show_dxf, "DXF Overlay")
+                            .on_hover_text(
+                                "Show clipped 3D DXF breaklines and center-plane piercing diamonds",
+                            );
+                        if self.profile_measure.show_dxf {
+                            let (dr, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                            let c = dr.center();
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![
+                                    egui::pos2(c.x, c.y - 3.5),
+                                    egui::pos2(c.x + 3.5, c.y),
+                                    egui::pos2(c.x, c.y + 3.5),
+                                    egui::pos2(c.x - 3.5, c.y),
+                                ],
+                                theme::ACCENT_CYAN,
+                                egui::Stroke::NONE,
+                            ));
+                            ui.label(
+                                egui::RichText::new("pierce")
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.profile_measure.points.is_empty(),
+                                egui::Button::new("Clear Meas").small(),
+                            )
+                            .clicked()
+                        {
+                            self.profile_measure.points.clear();
                         }
                     });
                 });

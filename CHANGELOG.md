@@ -6,6 +6,8 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ### Added
 - **Inline QA `Modify / Edit` (`E`), point-asset editing, 3D vertex drag, and Undo/Redo safety**: edit ~80%-right AI detections in place (move/nudge, Pick-on-Cloud, reclassify, and 3D vertex drag) across `QA Flags` and point assets (`POLE`, `SIGN`, `SIGNAL`) with full Undo/Redo snapshot support and `pcc.edit` / `pcc_edit_feature` RPC/MCP parity (#55).
+- **Practitioner quick wins**: 1-click `Ground+Road` (`2, 11`) preset, perceptual Intensity colormaps (`Grayscale / Paint / Ironbow`), deterministic Statistical Outlier Removal (SOR) + `Hide Noise` (`7, 18`), True Orthographic projection (`O` / `Top Ortho`) with ortho-aware EDL, and `pcc_live_view` schema parity (#56).
+- **2D Cross-Section DXF overlay & click-to-measure**: Liang-Barsky slab clipping and cyan piercing markers inside the 2D profile pane, click-to-measure `ΔZ / ΔCross / Slope Dist / grade%`, and `pcc.measure` validation (#57).
 - **Selected-feature 3D highlight & 2D profile marker**: highlights the active QA/feature item in 3D with a label pill, oblique tilt, and 2D profile marker (#52).
 - **Viewer practitioner controls**: GPU Intensity contrast stretch (`Min / Max` + `Paint` preset), 1-click `Road Z-Slab` clip-box preset, sibling `*-asprs-grid.bin` auto-load, and RPC/MCP controls (#48).
 - **DXF vertex/segment snapping in Measure (`M`)**: `-> Nearest DXF` offset readout directly on curbs and road markings (#47).
@@ -15,10 +17,6 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ### Fixed
 - **2D profile `class_mask` filtering**: respects active ASPRS class visibility mask in 2D cross-section sampling and cache keys (#53).
-
-### Queued in Open Practitioner PRs (not yet on `main`)
-- **PR #56 (`feat/practitioner-quick-wins`)**: 1-click `Ground+Road` (`2, 11`) preset, perceptual Intensity colormaps (`Grayscale / Paint / Ironbow`), deterministic Statistical Outlier Removal (SOR) + `Hide Noise` (`7, 18`), True Orthographic projection (`O` / `Top Ortho`) with ortho-aware EDL, and `pcc_live_view` schema parity.
-- **PR #57 (`feat/profile-dxf-overlay-measure`)**: 2D Cross-Section DXF overlay with Liang-Barsky slab clipping and cyan piercing markers, click-to-measure `ΔZ / ΔCross / Slope Dist / grade%`, and `pcc.measure` validation.
 
 ## [0.6.0] - 2026-12-27
 

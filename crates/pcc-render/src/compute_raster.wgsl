@@ -16,7 +16,7 @@ struct Uniforms {
     class_mask: u32,
     intensity_min: f32,
     intensity_max: f32,
-    _pad3: u32,
+    render_flags: u32,
 };
 
 struct ChunkMeta {
@@ -60,6 +60,30 @@ fn elevation_ramp(t: f32) -> vec3<f32> {
     return vec3<f32>(r, g, b);
 }
 
+fn intensity_ramp(t: f32, cmap: u32) -> vec3<f32> {
+    let x = clamp(t, 0.0, 1.0);
+    let v = mix(0.05, 1.0, x);
+    var col = vec3<f32>(v, v, v);
+    if (cmap == 1u) {
+        if (x < 0.25) {
+            col = mix(vec3<f32>(0.02, 0.03, 0.05), vec3<f32>(0.08, 0.14, 0.22), x / 0.25);
+        } else if (x < 0.65) {
+            col = mix(vec3<f32>(0.08, 0.52, 0.80), vec3<f32>(0.96, 0.98, 0.85), (x - 0.25) / 0.40);
+        } else {
+            col = mix(vec3<f32>(0.96, 0.98, 0.85), vec3<f32>(1.00, 0.72, 0.14), (x - 0.65) / 0.35);
+        }
+    } else if (cmap == 2u) {
+        if (x < 0.33) {
+            col = mix(vec3<f32>(0.06, 0.02, 0.18), vec3<f32>(0.48, 0.08, 0.52), x / 0.33);
+        } else if (x < 0.66) {
+            col = mix(vec3<f32>(0.48, 0.08, 0.52), vec3<f32>(0.94, 0.42, 0.12), (x - 0.33) / 0.33);
+        } else {
+            col = mix(vec3<f32>(0.94, 0.42, 0.12), vec3<f32>(1.00, 0.97, 0.76), (x - 0.66) / 0.34);
+        }
+    }
+    return col;
+}
+
 @compute @workgroup_size(256)
 fn cs_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -81,6 +105,9 @@ fn cs_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base = idx * 5u;
     let cls_check = points_raw[base + 4u] & 0xFFu;
     if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        return;
+    }
+    if ((u.render_flags & 0x100u) != 0u && (points_raw[base + 4u] & 0x100u) != 0u) {
         return;
     }
     let pos = vec3<f32>(
@@ -119,6 +146,9 @@ fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base = idx * 5u;
     let cls_check = points_raw[base + 4u] & 0xFFu;
     if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        return;
+    }
+    if ((u.render_flags & 0x100u) != 0u && (points_raw[base + 4u] & 0x100u) != 0u) {
         return;
     }
     let pos = vec3<f32>(
@@ -160,8 +190,7 @@ fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (u.color_mode == 1u) {
         let span = max(u.intensity_max - u.intensity_min, 0.001);
         let t = clamp((intensity - u.intensity_min) / span, 0.0, 1.0);
-        let v = mix(0.05, 1.0, t);
-        base_color = vec3<f32>(v, v, v);
+        base_color = intensity_ramp(t, u.render_flags & 0xFFu);
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
         base_color = elevation_ramp((pos.z - u.z_min) / denom);
