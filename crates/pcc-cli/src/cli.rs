@@ -1,4 +1,4 @@
-use crate::{bug_report, commands};
+use crate::{bug_report, commands, gcp_cmd};
 use clap::{Parser, Subcommand};
 use pcc_core::{
     audit_scan, control_port_from_env, normalize_control_method, parse_ctl_params,
@@ -97,6 +97,8 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         profile: String,
     },
+    /// Import GCP check-shots CSV and compute vertical residuals (RMSE_Z, NSSDA 95%)
+    GcpCheck(gcp_cmd::GcpCheckArgs),
     /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
     Export(commands::ExportArgs),
     /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
@@ -160,6 +162,7 @@ pub(crate) fn run(
             model_dir,
             profile,
         } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
+        Commands::GcpCheck(args) => gcp_cmd::run_gcp_check_cmd(args)?,
         Commands::Export(args) => commands::run_export_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
         Commands::Mcp => run_mcp_stdio()?,

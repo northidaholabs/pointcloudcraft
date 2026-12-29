@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 27, "expected exactly 27 MCP tools");
+    assert_eq!(tools.len(), 28, "expected exactly 28 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -175,6 +175,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_x9_status",
         "pcc_x9_sync",
         "pcc_export_survey",
+        "pcc_load_gcp",
         "pcc_report_bug",
     ]
     .into_iter()
@@ -1292,4 +1293,212 @@ fn mcp_profile_section_tool_routes_and_fails_closed_without_live_window() {
         .as_str()
         .unwrap_or("");
     assert!(!msg.trim().is_empty());
+}
+
+#[test]
+fn cli_gcp_check_computes_residuals_exports_reports_and_rejects_bad_paths() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_gcp_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let las_path = dir.join("site.las");
+    let (min_w, _max_w, _pts) = write_synthetic_epsg2243_usft_las(&las_path);
+
+    // At (min_w[0] + 2.0, min_w[1] + 2.0), synthetic surface z is min_w[2] + 4 * 0.02 = min_w[2] + 0.08.
+    // Putting GCP check-shot Z = min_w[2] + 0.03 yields exact dz = +0.05.
+    let gcp_csv = dir.join("checkshots.csv");
+    std::fs::write(
+        &gcp_csv,
+        format!(
+            "id,easting,northing,z,desc\nCS-1,{:.3},{:.3},{:.3},Check A\nCS-2,{:.3},{:.3},{:.3},Check B\n",
+            min_w[0] + 2.0,
+            min_w[1] + 2.0,
+            min_w[2] + 0.03,
+            min_w[0] + 2.0,
+            min_w[1] + 5.0,
+            min_w[2] + 0.03
+        ),
+    )
+    .unwrap();
+
+    let out_csv = dir.join("residuals_out");
+    let out_json = dir.join("residuals_out");
+    let out = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--order",
+            "auto",
+            "--radius",
+            "0.2",
+            "--tolerance",
+            "0.05",
+            "--out-csv",
+            &out_csv.to_string_lossy(),
+            "--out-json",
+            &out_json.to_string_lossy(),
+        ])
+        .output()
+        .expect("run pcc gcp-check");
+    assert!(
+        out.status.success(),
+        "pcc gcp-check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("parse gcp-check JSON");
+    assert_eq!(report["summary"]["count"], 2);
+    assert_eq!(report["summary"]["matched"], 2);
+    let mean_dz = report["summary"]["mean_dz"].as_f64().unwrap();
+    let std_dz = report["summary"]["std_dz"].as_f64().unwrap();
+    let rmse_z = report["summary"]["rmse_z"].as_f64().unwrap();
+    let nssda = report["summary"]["nssda_95_z"].as_f64().unwrap();
+    assert!((mean_dz - 0.05).abs() < 1e-3, "mean_dz={mean_dz}");
+    assert!(std_dz.abs() < 1e-3, "std_dz={std_dz}");
+    assert!((rmse_z - 0.05).abs() < 1e-3, "rmse_z={rmse_z}");
+    assert!((nssda - 0.098).abs() < 2e-3, "nssda={nssda}");
+    assert!(dir.join("residuals_out.csv").is_file());
+    assert!(dir.join("residuals_out.json").is_file());
+
+    // Invalid extension must fail cleanly with shared error constant.
+    let bad = Command::new(pcc_bin())
+        .args([
+            "gcp-check",
+            &las_path.to_string_lossy(),
+            "--gcp",
+            &dir.join("bad.json").to_string_lossy(),
+        ])
+        .output()
+        .expect("run bad gcp-check");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains(pcc_core::GCP_ERR_INPUT_EXT),
+        "expected shared error constant in stderr, got: {}",
+        stderr
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_load_gcp_wires_exact_rpc_method_params_and_shared_errors() {
+    use std::io::{BufRead, BufReader};
+    use std::net::{SocketAddr, TcpListener};
+
+    let rt_dir = std::env::temp_dir().join(format!("pcc_mcp_gcp_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rt_dir);
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let token_path = rt_dir.join("pointcloudcraft.token");
+    std::fs::write(&token_path, "gcp-wire-test-token").unwrap();
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "pcc.load_gcp");
+            assert_eq!(req["token"], "gcp-wire-test-token");
+            let path = req["params"]["path"].as_str().unwrap().to_string();
+            let resp = if path.ends_with(".csv") {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "loaded": true,
+                        "path": path,
+                        "summary": { "count": 1, "matched": 1, "mean_dz": 0.05, "rmse_z": 0.05, "nssda_95_z": 0.098 }
+                    }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32602, "message": pcc_core::GCP_ERR_INPUT_EXT }
+                })
+            };
+            seen.push(req);
+            writeln!(stream, "{}", resp).unwrap();
+            stream.flush().unwrap();
+        }
+        seen
+    });
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_load_gcp",
+                "arguments": {
+                    "path": "/tmp/checkshots.csv",
+                    "order": "penzd",
+                    "search_radius": 0.75,
+                    "tolerance": 0.04
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_load_gcp",
+                "arguments": { "path": "/tmp/checkshots.json" }
+            }
+        })
+        .to_string(),
+    ];
+
+    let port_str = port.to_string();
+    let rt_str = rt_dir.display().to_string();
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &rt_str)
+        .env("PCC_CONTROL_PORT", &port_str);
+    let mut child = cmd.spawn().unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for l in &reqs {
+            writeln!(stdin, "{}", l).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let seen = server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
+
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["params"]["order"], "penzd");
+    assert_eq!(seen[0]["params"]["search_radius"], 0.75);
+    assert_eq!(seen[0]["params"]["tolerance"], 0.04);
+
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 2);
+    assert!(resps[0]["result"]["isError"].is_null());
+    assert!(resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"nssda_95_z\": 0.098"));
+    assert_eq!(resps[1]["result"]["isError"], json!(true));
+    assert!(resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(pcc_core::GCP_ERR_INPUT_EXT));
 }

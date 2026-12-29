@@ -216,6 +216,8 @@ pub struct Receipt {
     pub overlay_source_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_summary: Option<crate::GcpSummary>,
 }
 
 /// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
@@ -325,6 +327,25 @@ impl Receipt {
         )
     }
 
+    pub fn build_and_write_with_gcp(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+        gcp_summary: Option<&crate::GcpSummary>,
+    ) -> Result<Self> {
+        let model = if cloud.is_demo {
+            "demo-synthetic"
+        } else {
+            "manual-local"
+        };
+        let mut receipt =
+            Self::build_from_cloud_with_tiles(cloud, output_dxf, qa, model, None, None, &[])?;
+        receipt.gcp_summary = gcp_summary.cloned();
+        receipt.write_json_atomic(receipt_path)?;
+        Ok(receipt)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_from_cloud_with_tiles(
         cloud: &PointCloud,
@@ -387,6 +408,7 @@ impl Receipt {
             class_mask: None,
             overlay_source_file: None,
             overlay_sha256: None,
+            gcp_summary: None,
         })
     }
 
@@ -574,5 +596,46 @@ mod tests {
         assert_eq!(qa.flags[0].layer, "POLE");
         assert_eq!(qa.flags[0].pos_local, [5.0, 10.0, 5.0]);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn receipt_gcp_summary_is_backward_compatible() {
+        let legacy_json = r#"{
+            "tool": "PointCloudCraft",
+            "version": "0.6.0",
+            "model_version": "demo-synthetic",
+            "source_file": "demo",
+            "input_sha256": null,
+            "crs": { "label": "Local", "units": "m", "wkt": null },
+            "origin_world": [0.0, 0.0, 0.0],
+            "parameters": { "dxf_format": "R12", "is_demo": true, "promote_suggest_layers": true },
+            "output_dxf": "out.dxf",
+            "output_sha256": "abc123",
+            "qa_pending": 0,
+            "qa_accepted": 0,
+            "qa_rejected": 0,
+            "qa_decisions": []
+        }"#;
+        let parsed: Receipt = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.gcp_summary.is_none());
+        let reencoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!reencoded.contains("gcp_summary"));
+
+        let mut with_gcp = parsed;
+        with_gcp.gcp_summary = Some(crate::GcpSummary {
+            count: 2,
+            matched: 2,
+            mean_dz: 0.05,
+            std_dz: 0.0,
+            rmse_z: 0.05,
+            nssda_95_z: 0.098,
+            max_abs_dz: 0.05,
+            tolerance: 0.05,
+            within_tolerance: 2,
+        });
+        let gcp_json = serde_json::to_string(&with_gcp).unwrap();
+        assert!(gcp_json.contains("gcp_summary"));
+        let roundtrip: Receipt = serde_json::from_str(&gcp_json).unwrap();
+        assert_eq!(roundtrip.gcp_summary, with_gcp.gcp_summary);
     }
 }

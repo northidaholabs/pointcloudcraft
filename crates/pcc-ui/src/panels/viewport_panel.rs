@@ -342,6 +342,7 @@ impl PccApp {
                             }
                         }
                     }
+                    self.draw_3d_gcp_pins(ui, rect);
                 }
 
                 if hovering_files {

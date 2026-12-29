@@ -3,6 +3,7 @@
 mod bug_report;
 mod cli;
 mod commands;
+mod gcp_cmd;
 
 use pcc_core::{audit_scan, control_port_from_env, send_control_request, PointCloud};
 #[cfg(test)]
@@ -416,6 +417,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         "inputSchema": commands::export_survey_mcp_schema()
                     },
                     {
+                        "name": "pcc_load_gcp",
+                        "description": "Import a GCP / check-shot CSV (.csv/.txt) into the live PointCloudCraft window, compute vertical residuals (bias, std_dz, RMSE_Z, NSSDA 95%), and display color-coded 3D pins.",
+                        "inputSchema": gcp_cmd::mcp_input_schema()
+                    },
+                    {
                         "name": "pcc_report_bug",
                         "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
                         "inputSchema": bug_report::mcp_input_schema()
@@ -579,6 +585,10 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     send_control_request(port, "pcc.export_survey", args_val)
                         .map_err(|e| e.to_string()),
                 ),
+                "pcc_load_gcp" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.load_gcp", args_val).map_err(|e| e.to_string()),
+                ),
                 "pcc_report_bug" => {
                     mcp_tool_result(id, bug_report::run_mcp_report_bug(&args_val, port))
                 }
@@ -694,6 +704,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_extract_native"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_sync"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_load_gcp"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_report_bug"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_profile_section"));
         assert!(tools.iter().any(|t| {
@@ -711,7 +722,7 @@ mod tests {
             t["name"] == "pcc_append_clouds" && t["inputSchema"]["properties"]["paths"].is_object()
         }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_survey"));
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 28);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

@@ -1,0 +1,166 @@
+//! Desktop Control Protocol handler for `pcc.load_gcp`.
+
+use crate::PccApp;
+use pcc_core::{
+    GcpCoordOrder, DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER,
+    GCP_ERR_EMPTY_PATH, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
+};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Instant;
+
+impl PccApp {
+    pub(crate) fn handle_rpc_load_gcp(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+
+        let Some(path_str) = params.get("path").and_then(|v| v.as_str()) else {
+            return err(-32602, "Invalid params: expected string 'path'");
+        };
+        if path_str.trim().is_empty() {
+            return err(-32602, GCP_ERR_EMPTY_PATH);
+        }
+
+        let order = match params.get("order") {
+            None | Some(Value::Null) => GcpCoordOrder::Auto,
+            Some(Value::String(s)) => match GcpCoordOrder::parse_loose(s) {
+                Ok(o) => o,
+                Err(e) => return err(-32602, &e.to_string()),
+            },
+            Some(_) => return err(-32602, "Invalid order: expected string (auto|pnezd|penzd)"),
+        };
+
+        let search_radius = match params.get("search_radius") {
+            None | Some(Value::Null) => DEFAULT_GCP_SEARCH_RADIUS,
+            Some(v) => match v.as_f64() {
+                Some(r) if r.is_finite() && r > 0.0 => r,
+                _ => return err(-32602, GCP_ERR_INVALID_RADIUS),
+            },
+        };
+
+        let tolerance = match params.get("tolerance") {
+            None | Some(Value::Null) => DEFAULT_GCP_TOLERANCE,
+            Some(v) => match v.as_f64() {
+                Some(t) if t.is_finite() && t > 0.0 => t,
+                _ => return err(-32602, GCP_ERR_INVALID_TOLERANCE),
+            },
+        };
+
+        match self.load_gcp_from_path(Path::new(path_str), order, search_radius, tolerance) {
+            Ok(report) => {
+                self.gcp.show_window = true;
+                self.agent_toast = Some((
+                    format!("Loaded {} GCP check-shots", report.summary.count),
+                    Instant::now(),
+                ));
+                ok(json!({
+                    "loaded": true,
+                    "path": path_str,
+                    "order": order.as_str(),
+                    "search_radius": search_radius,
+                    "tolerance": tolerance,
+                    "summary": report.summary,
+                    "residuals": report.residuals,
+                    "disclaimer": GCP_DISCLAIMER,
+                }))
+            }
+            Err(msg) => err(-32602, &msg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+    use pcc_core::{GCP_ERR_CONTROL_CHARS, GCP_ERR_INPUT_EXT};
+
+    #[test]
+    fn rpc_load_gcp_validates_paths_and_computes_residuals() {
+        let mut app = test_app(false);
+
+        let bad_ext = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.load_gcp",
+                &json!({ "path": "/tmp/bad.json" }),
+            )
+            .unwrap();
+        assert_eq!(bad_ext["error"]["code"], -32602);
+        assert!(bad_ext["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(GCP_ERR_INPUT_EXT));
+
+        let bad_ctrl = app
+            .handle_control_rpc(
+                json!(2),
+                "pcc.load_gcp",
+                &json!({ "path": "/tmp/bad\nfile.csv" }),
+            )
+            .unwrap();
+        assert_eq!(bad_ctrl["error"]["code"], -32602);
+        assert!(bad_ctrl["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(GCP_ERR_CONTROL_CHARS));
+
+        let bad_radius = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.load_gcp",
+                &json!({ "path": "/tmp/ok.csv", "search_radius": -1.0 }),
+            )
+            .unwrap();
+        assert_eq!(bad_radius["error"]["code"], -32602);
+        assert!(bad_radius["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(GCP_ERR_INVALID_RADIUS));
+
+        // Happy path against demo corridor origin.
+        let o = app.cloud.origin_world;
+        let dir = std::env::temp_dir().join(format!("pcc_rpc_gcp_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("checkshots.csv");
+        std::fs::write(
+            &csv_path,
+            format!(
+                "id,easting,northing,z,desc\nCS1,{},{},{},Center\n",
+                o.x, o.y, o.z
+            ),
+        )
+        .unwrap();
+
+        let resp = app
+            .handle_control_rpc(
+                json!(4),
+                "pcc.load_gcp",
+                &json!({
+                    "path": csv_path.display().to_string(),
+                    "order": "auto",
+                    "search_radius": 2.0,
+                    "tolerance": 0.5
+                }),
+            )
+            .unwrap();
+        assert!(resp["error"].is_null(), "unexpected error: {}", resp);
+        assert_eq!(resp["result"]["loaded"], true);
+        assert_eq!(resp["result"]["summary"]["count"], 1);
+        assert!(app.gcp.show_window);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

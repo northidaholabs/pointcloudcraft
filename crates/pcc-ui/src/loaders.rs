@@ -156,6 +156,7 @@ impl PccApp {
                 self.pending_gpu_upload = Some(Arc::clone(&c.points));
                 self.qa_queue = QaQueue::default();
                 self.local_adapt.reset_for_new_cloud();
+                self.gcp.reset_for_new_cloud();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
                 self.pending_prior_artifacts = None;
@@ -246,6 +247,7 @@ impl PccApp {
                     };
                     self.qa_queue = QaQueue::default();
                     self.local_adapt.reset_for_new_cloud();
+                    self.gcp.reset_for_new_cloud();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
                     self.pending_prior_artifacts = None;
@@ -445,6 +447,31 @@ impl PccApp {
         });
     }
 
+    pub(crate) fn has_background_work(&self) -> bool {
+        self.loading.is_some()
+            || self.tiles.has_bg_work()
+            || self.export_rx.is_some()
+            || self.pick_file_rx.is_some()
+            || self.save_file_rx.is_some()
+            || self.file_dialogs.has_bg_work()
+            || self.profile_inflight.is_some()
+            || self.copilot_rx.is_some()
+            || self.narrow_ai_rx.is_some()
+            || self.native_ai.pick_model_dir_rx.is_some()
+            || self.x9_scanner.has_bg_work()
+            || self.gcp.has_bg_work()
+            || self.narrow_ai_health_rx.is_some()
+            || self.local_adapt.in_flight.is_some()
+            || self.local_adapt.adapters_rx.is_some()
+            || self.local_adapt.starting_engine_since.is_some()
+            || self.cloud_otp_rx.is_some()
+            || self.batch_rx.is_some()
+            || self.pick_batch_files_rx.is_some()
+            || self.agent_toast.is_some()
+            || self.external_agent_activity.is_some()
+            || self.rpc_screenshot_reply.is_some()
+            || self.screenshot_out.is_some()
+    }
     pub(crate) fn poll_file_dialogs(&mut self) {
         match self.pick_file_rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(opt_path)) => {
@@ -487,29 +514,7 @@ impl PccApp {
     /// Idle-friendly repainting: keep polling only when background workers or screenshot
     /// capture are active; otherwise sleep at 0% GPU until the next user event.
     pub(crate) fn schedule_idle_repaint(&self, ctx: &egui::Context) {
-        let has_bg_work = self.loading.is_some()
-            || self.tiles.has_bg_work()
-            || self.export_rx.is_some()
-            || self.pick_file_rx.is_some()
-            || self.save_file_rx.is_some()
-            || self.file_dialogs.has_bg_work()
-            || self.profile_inflight.is_some()
-            || self.copilot_rx.is_some()
-            || self.narrow_ai_rx.is_some()
-            || self.native_ai.pick_model_dir_rx.is_some()
-            || self.x9_scanner.has_bg_work()
-            || self.narrow_ai_health_rx.is_some()
-            || self.local_adapt.in_flight.is_some()
-            || self.local_adapt.adapters_rx.is_some()
-            || self.local_adapt.starting_engine_since.is_some()
-            || self.cloud_otp_rx.is_some()
-            || self.batch_rx.is_some()
-            || self.pick_batch_files_rx.is_some()
-            || self.agent_toast.is_some()
-            || self.external_agent_activity.is_some()
-            || self.rpc_screenshot_reply.is_some()
-            || self.screenshot_out.is_some();
-        if has_bg_work {
+        if self.has_background_work() {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if let Some(t) = self.last_camera_interaction {
             let elapsed = Instant::now().saturating_duration_since(t);

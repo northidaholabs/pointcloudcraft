@@ -164,6 +164,15 @@ impl PccApp {
                                 }
                             }
                             if ui
+                                .add(theme::pill_button("GCP", self.gcp.show_window))
+                                .on_hover_text(
+                                    "GCP Check-Shots & Vertical Residuals (PNEZD / PENZD CSV)",
+                                )
+                                .clicked()
+                            {
+                                self.gcp.show_window = !self.gcp.show_window;
+                            }
+                            if ui
                                 .add(theme::pill_button("Copilot", self.show_copilot))
                                 .on_hover_text(
                                     "Toggle local-first Foundation LLM Copilot (Cmd/Ctrl+I)",
