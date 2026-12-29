@@ -195,7 +195,6 @@ impl DxfDocument {
         let mut lines = BufReader::new(file).lines();
         let mut doc = Self::default();
 
-        let mut seen_section = false;
         let mut in_entities = false;
         let mut cur_section = false;
         let mut mode: Option<&'static str> = None;
@@ -254,7 +253,6 @@ impl DxfDocument {
                 }
 
                 if val == "SECTION" {
-                    seen_section = true;
                     cur_section = true;
                     mode = None;
                 } else if val == "ENDSEC" {
@@ -310,10 +308,6 @@ impl DxfDocument {
                 continue;
             }
 
-            if !seen_section && code == 999 && doc.header_comment.is_none() && !val.is_empty() {
-                doc.header_comment = Some(val.to_string());
-                continue;
-            }
             if cur_section && code == 2 {
                 in_entities = val == "ENTITIES";
                 cur_section = false;
@@ -705,10 +699,6 @@ mod tests {
         );
         let loaded = DxfDocument::from_dxf_path(&out).unwrap();
         assert_eq!(loaded.points.len(), 1);
-        assert_eq!(
-            loaded.header_comment.as_deref(),
-            Some("Licensed to Acme Geo (LIC-1) — North Idaho Labs")
-        );
         let _ = std::fs::remove_file(&out);
     }
 }

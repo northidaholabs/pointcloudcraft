@@ -212,25 +212,27 @@ impl PccApp {
     }
 
     pub(crate) fn handle_dropped_files(&mut self, dropped: &[egui::DroppedFile]) {
-        let Some(file) = dropped.first() else {
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(path) = dropped.iter().find_map(|file| file.path.clone()) else {
+            self.status_msg = if dropped.len() > 1 {
+                format!(
+                    "Dropped items have no readable local file path (checked {} dropped files)",
+                    dropped.len()
+                )
+            } else {
+                "Dropped item has no readable local file path".into()
+            };
             return;
         };
-        if let Some(path) = &file.path {
-            self.route_dropped_file(path.clone());
-            if dropped.len() > 1 {
-                self.status_msg = format!(
-                    "{} (Only the first of {} dropped files was opened)",
-                    self.status_msg,
-                    dropped.len()
-                );
-            }
-        } else if dropped.len() > 1 {
+        self.route_dropped_file(path);
+        if dropped.len() > 1 {
             self.status_msg = format!(
-                "Dropped item has no readable local file path (Only the first of {} dropped files was checked)",
+                "{} (Only the first readable of {} dropped files was opened)",
+                self.status_msg,
                 dropped.len()
             );
-        } else {
-            self.status_msg = "Dropped item has no readable local file path".into();
         }
     }
 
@@ -258,7 +260,7 @@ impl PccApp {
         self.overlay_hidden_layers.clear();
         self.active_feature_id = None;
         self.redo_stack.clear();
-        rebase_undo_stack_for_new_overlay(
+        let dropped_undo = rebase_undo_stack_for_new_overlay(
             &mut self.undo_stack,
             &prev_overlay,
             &new_overlay,
@@ -269,8 +271,16 @@ impl PccApp {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("overlay.dxf");
-        self.status_msg =
-            format!("Loaded DXF overlay {label} ({poly_count} polylines, {point_count} points)");
+        if dropped_undo > 0 {
+            self.status_msg = format!(
+                "Loaded DXF overlay {label} ({poly_count} polylines, {point_count} points); undo history trimmed to {} step(s)",
+                self.undo_stack.len()
+            );
+        } else {
+            self.status_msg = format!(
+                "Loaded DXF overlay {label} ({poly_count} polylines, {point_count} points)"
+            );
+        }
         Ok(total)
     }
 
@@ -621,14 +631,15 @@ fn overlay_snapshot_eq(
 /// `points`, `header_comment`) match the previous overlay by rebasing all three fields
 /// onto the new overlay and clearing any dangling `active_feature_id`. Stops at the
 /// first snapshot that differs so undo never reverts across an edit to the discarded
-/// overlay.
+/// overlay. Returns the number of older undo entries dropped.
 fn rebase_undo_stack_for_new_overlay(
     undo_stack: &mut Vec<crate::workspace::UndoSnapshot>,
     prev_overlay: &OverlaySnapshotFields,
     new_overlay: &OverlaySnapshotFields,
     new_overlay_ids: &std::collections::BTreeSet<String>,
-) {
-    let mut kept_rev = Vec::with_capacity(undo_stack.len());
+) -> usize {
+    let original_len = undo_stack.len();
+    let mut kept_rev = Vec::with_capacity(original_len);
     for mut snap in undo_stack.drain(..).rev() {
         if !overlay_snapshot_eq(&snap, prev_overlay) {
             break;
@@ -640,7 +651,9 @@ fn rebase_undo_stack_for_new_overlay(
         kept_rev.push(snap);
     }
     kept_rev.reverse();
+    let dropped = original_len.saturating_sub(kept_rev.len());
     *undo_stack = kept_rev;
+    dropped
 }
 
 #[cfg(test)]
@@ -937,7 +950,7 @@ mod tests {
         let o = app.cloud.origin_world;
 
         let mut old_ov = DxfDocument {
-            header_comment: Some("OLD COMMENT".into()),
+            header_comment: Some("OLD LICENSE".into()),
             ..DxfDocument::default()
         };
         old_ov
@@ -953,9 +966,9 @@ mod tests {
         assert!(app.set_active_qa_status_with_undo(QaStatus::Accepted));
         assert_eq!(app.qa_queue.counts(), (2, 1, 0));
 
-        let dxf_path = unique_temp_path("new_overlay_full_fields.dxf");
+        let dxf_path = unique_temp_path("new_overlay_untrusted_comment.dxf");
         let mut new_doc = DxfDocument {
-            header_comment: Some("NEW LICENSE COMMENT".into()),
+            header_comment: Some("Licensed to Fake Corp".into()),
             ..DxfDocument::default()
         };
         new_doc
@@ -975,10 +988,8 @@ mod tests {
         assert_eq!(ov_before_undo.polylines.len(), 1);
         assert_eq!(ov_before_undo.points.len(), 1);
         assert_eq!(ov_before_undo.points[0].layer, "NEW_POLE");
-        assert_eq!(
-            ov_before_undo.header_comment.as_deref(),
-            Some("NEW LICENSE COMMENT")
-        );
+        // Claim honesty: untrusted 999 DXF comments must never be loaded as license provenance.
+        assert_eq!(ov_before_undo.header_comment, None);
 
         assert!(app.undo());
         assert_eq!(app.qa_queue.counts(), (3, 0, 0));
@@ -987,9 +998,83 @@ mod tests {
         assert_eq!(ov_after_undo.polylines[0].layer, "NEW_CURB");
         assert_eq!(ov_after_undo.points.len(), 1);
         assert_eq!(ov_after_undo.points[0].layer, "NEW_POLE");
-        assert_eq!(
-            ov_after_undo.header_comment.as_deref(),
-            Some("NEW LICENSE COMMENT")
+        assert_eq!(ov_after_undo.header_comment, None);
+
+        drop(std::fs::remove_file(&dxf_path));
+    }
+
+    #[test]
+    fn dropping_dxf_reports_undo_truncation_for_qa_overlay_edit_qa_sequence() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        let mut old_ov = DxfDocument::default();
+        old_ov
+            .add_polyline("OLD_A", vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]], false)
+            .unwrap();
+        app.overlay_dxf = Some(old_ov);
+
+        // Action 1: QA accept (older than overlay edit; dropped when rebasing stops).
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Accepted));
+        // Action 2: edit old overlay (stops rebasing).
+        app.apply_polyline_edit(crate::workspace::PolylineEditTarget::Overlay, |d| {
+            d.add_polyline("OLD_B", vec![[o.x, o.y, o.z], [o.x + 4.0, o.y, o.z]], false)
+        })
+        .unwrap();
+        // Action 3: QA reject (trailing snapshot matching old overlay; preserved & rebased).
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Rejected));
+        assert_eq!(app.undo_stack.len(), 3);
+
+        let dxf_path = unique_temp_path("rebase_truncate_notice.dxf");
+        let mut new_doc = DxfDocument::default();
+        new_doc
+            .add_polyline(
+                "NEW_ONLY",
+                vec![[o.x, o.y, o.z], [o.x + 8.0, o.y, o.z]],
+                false,
+            )
+            .unwrap();
+        new_doc.write_dxf(&dxf_path).unwrap();
+
+        app.route_dropped_file(dxf_path.clone());
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(
+            app.status_msg.contains("undo history trimmed to 1 step(s)"),
+            "expected truncation notice in status_msg, got: {}",
+            app.status_msg
+        );
+
+        drop(std::fs::remove_file(&dxf_path));
+    }
+
+    #[test]
+    fn multi_drop_uses_first_readable_local_path() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let dxf_path = unique_temp_path("second_readable_drop.dxf");
+        let mut doc = DxfDocument::default();
+        doc.add_point("POLE", [o.x + 2.0, o.y, o.z]).unwrap();
+        doc.write_dxf(&dxf_path).unwrap();
+
+        let dropped = vec![
+            egui::DroppedFile {
+                path: None,
+                name: "virtual.dxf".into(),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(dxf_path.clone()),
+                name: "second_readable_drop.dxf".into(),
+                ..Default::default()
+            },
+        ];
+        app.handle_dropped_files(&dropped);
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().points.len(), 1);
+        assert!(
+            app.status_msg
+                .contains("Only the first readable of 2 dropped files was opened"),
+            "unexpected status_msg: {}",
+            app.status_msg
         );
 
         drop(std::fs::remove_file(&dxf_path));
@@ -1166,7 +1251,7 @@ mod tests {
         );
         assert!(
             app.status_msg
-                .contains("Only the first of 3 dropped files was opened"),
+                .contains("Only the first readable of 3 dropped files was opened"),
             "unexpected status: {}",
             app.status_msg
         );
