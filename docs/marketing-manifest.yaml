@@ -132,3 +132,12 @@ features:
     required_terms:
       - "custom layer|R12"
       - "closed polygon|polygon"
+
+  - id: "survey_exports_laz_csv_geojson"
+    pr: "#63"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "PNEZD|PENZD"
+      - "GeoJSON"
