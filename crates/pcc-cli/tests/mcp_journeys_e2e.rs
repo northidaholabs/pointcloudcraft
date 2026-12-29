@@ -173,6 +173,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_live_ui",
         "pcc_x9_status",
         "pcc_x9_sync",
+        "pcc_export_survey",
         "pcc_report_bug",
     ]
     .into_iter()
@@ -877,4 +878,140 @@ fn mcp_draft_polyline_closed_short_surfaces_error() {
     assert_eq!(payload["vertex_count"], 3);
     assert_eq!(payload["drafted_count"], 1);
     assert!((payload["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+}
+
+#[test]
+fn cli_export_laz_csv_geojson_and_mcp_export_survey_e2e() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_export_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+
+    let las_in = dir.join("input_epsg2243.las");
+    let (_, _, expected_pts) = write_synthetic_epsg2243_usft_las(&las_in);
+
+    let dxf_in = dir.join("overlay.dxf");
+    let mut doc = pcc_core::DxfDocument::default();
+    doc.add_point("POLE", [2_450_125.0, 1_980_655.0, 2_150.5])
+        .expect("add point");
+    doc.add_polyline(
+        "BLDG",
+        vec![
+            [2_450_123.0, 1_980_654.0, 2_150.0],
+            [2_450_128.0, 1_980_654.0, 2_150.0],
+            [2_450_128.0, 1_980_659.0, 2_150.0],
+        ],
+        true,
+    )
+    .expect("add closed poly");
+    doc.write_dxf(&dxf_in).expect("write dxf");
+
+    // 1. CLI `pcc export` -> LAZ
+    let laz_out = dir.join("out.laz");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &laz_out.to_string_lossy(),
+            "--format",
+            "laz",
+        ])
+        .output()
+        .expect("pcc export laz");
+    assert!(
+        out.status.success(),
+        "pcc export laz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("laz summary json");
+    assert_eq!(summary["exported"], true);
+    assert_eq!(summary["format"], "laz");
+    assert_eq!(summary["count"].as_u64(), Some(expected_pts as u64));
+    assert!(laz_out.with_extension("receipt.json").is_file());
+    assert!(pcc_core::Receipt::verify_file_for_dxf(
+        &laz_out.with_extension("receipt.json"),
+        &laz_out
+    )
+    .is_ok());
+
+    // 2. CLI `pcc export` -> PNEZD CSV with polyline vertices
+    let csv_out = dir.join("out_pnezd.csv");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &csv_out.to_string_lossy(),
+            "--format",
+            "csv_pnezd",
+            "--dxf",
+            &dxf_in.to_string_lossy(),
+            "--include-polyline-vertices",
+        ])
+        .output()
+        .expect("pcc export csv_pnezd");
+    assert!(
+        out.status.success(),
+        "pcc export csv_pnezd failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv_txt = std::fs::read_to_string(&csv_out).expect("read csv");
+    let lines: Vec<&str> = csv_txt.lines().collect();
+    assert_eq!(lines[0], "Point,Northing,Easting,Elevation,Description");
+    assert_eq!(lines.len(), 5); // header + 1 point + 3 vertices
+
+    // 3. CLI `pcc export` -> GeoJSON with closed Polygon ring
+    let gj_out = dir.join("out.geojson");
+    let out = Command::new(pcc_bin())
+        .args([
+            "export",
+            &las_in.to_string_lossy(),
+            "--out",
+            &gj_out.to_string_lossy(),
+            "--format",
+            "geojson",
+            "--dxf",
+            &dxf_in.to_string_lossy(),
+        ])
+        .output()
+        .expect("pcc export geojson");
+    assert!(
+        out.status.success(),
+        "pcc export geojson failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gj: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gj_out).expect("read geojson")).unwrap();
+    assert_eq!(gj["type"], "FeatureCollection");
+    let feats = gj["features"].as_array().expect("features");
+    assert_eq!(feats.len(), 2);
+    assert_eq!(feats[1]["geometry"]["type"], "Polygon");
+    let ring = feats[1]["geometry"]["coordinates"][0]
+        .as_array()
+        .expect("ring");
+    assert_eq!(ring.len(), 4);
+    assert_eq!(ring[0], ring[3]);
+
+    // 4. MCP `pcc_export_survey` fails closed cleanly when no live window is running.
+    let resps = run_mcp_session(
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_export_survey",
+                "arguments": {
+                    "format": "laz",
+                    "path": laz_out.to_string_lossy()
+                }
+            }
+        })
+        .to_string()],
+        &[],
+    );
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0]["id"], 77);
+    assert_eq!(resps[0]["result"]["isError"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

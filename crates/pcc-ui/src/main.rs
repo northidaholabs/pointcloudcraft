@@ -10,6 +10,7 @@ mod panels;
 mod profile;
 mod profile_dxf;
 mod rpc_actions;
+mod rpc_export;
 mod rpc_handlers;
 mod rpc_tiles;
 mod rpc_ui;
@@ -166,7 +167,7 @@ struct PccApp {
     control_port: Option<u16>,
     control_rx: Option<Receiver<ControlEnvelope>>,
     pick_file_rx: Option<Receiver<Option<PathBuf>>>,
-    save_file_rx: Option<Receiver<Option<PathBuf>>>,
+    save_file_rx: Option<Receiver<Option<(pcc_core::SurveyExportFormat, PathBuf)>>>,
     file_dialogs: file_actions::FileDialogState,
     loading: Option<InFlightLoad>,
     tiles: loaders::MultiTileState,

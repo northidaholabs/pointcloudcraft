@@ -11,6 +11,7 @@ pub mod copilot;
 pub mod dxf;
 pub mod e57_io;
 pub mod edit;
+pub mod export;
 pub mod inventory;
 pub mod license;
 pub mod measure;
@@ -74,6 +75,10 @@ pub use edit::{
     delete_polyline_vertex, find_nearest_same_layer_polyline, join_polylines, move_point,
     move_polyline_vertex, move_qa_flag, move_qa_polyline_vertex, reassign_polyline_layer,
     reclassify_point, reclassify_qa_flag, split_polyline_at_vertex,
+};
+pub use export::{
+    export_cloud_las_laz, export_geojson, export_survey_csv, receipt_path_for_export,
+    write_export_receipt, CsvCoordOrder, SurveyExportFormat,
 };
 pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,

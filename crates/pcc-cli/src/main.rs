@@ -102,6 +102,8 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         profile: String,
     },
+    /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
+    Export(commands::ExportArgs),
     /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
     #[command(visible_alias = "bug-report")]
     ReportBug(bug_report::ReportBugArgs),
@@ -161,6 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model_dir,
             profile,
         } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
+        Commands::Export(args) => commands::run_export_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
         Commands::Mcp => commands::run_mcp_stdio(handle_mcp_line)?,
     }
@@ -546,6 +549,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "pcc_export_survey",
+                        "description": "Export survey deliverables (dxf, laz, las, csv_pnezd, csv_penzd, geojson) + SHA-256 receipt.json from the live PointCloudCraft window.",
+                        "inputSchema": commands::export_survey_mcp_schema()
+                    },
+                    {
                         "name": "pcc_report_bug",
                         "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
                         "inputSchema": bug_report::mcp_input_schema()
@@ -699,6 +707,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.adapt", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_export_survey" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.export_survey", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
                 "pcc_report_bug" => {
                     mcp_tool_result(id, bug_report::run_mcp_report_bug(&args_val, port))
                 }
@@ -829,7 +842,8 @@ mod tests {
         assert!(tools.iter().any(|t| {
             t["name"] == "pcc_append_clouds" && t["inputSchema"]["properties"]["paths"].is_object()
         }));
-        assert_eq!(tools.len(), 25);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_export_survey"));
+        assert_eq!(tools.len(), 26);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
