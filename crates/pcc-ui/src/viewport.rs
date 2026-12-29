@@ -110,9 +110,6 @@ pub(crate) fn default_color_mode_for_cloud(cloud: &PointCloud) -> ColorMode {
     }
 }
 
-/// Build 3D overlay line segments: optional ground reference grid + imported DXF overlay +
-/// manually drafted 3D polylines + active draft/measurement rubber-band lines +
-/// DXF baseline/accepted vectors + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
 /// Build the 12 cyan wireframe edges of an arbitrary-bearing section slice box,
 /// plus a centerline segment across the bottom plane to show bearing orientation.
 pub(crate) fn build_oriented_section_lines(
@@ -162,6 +159,9 @@ pub(crate) fn build_oriented_section_lines(
     out
 }
 
+/// Build 3D overlay line segments: optional ground reference grid + imported DXF overlay +
+/// manually drafted 3D polylines + active draft/measurement rubber-band lines +
+/// DXF baseline/accepted vectors + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_scene_lines(
     cloud: &PointCloud,

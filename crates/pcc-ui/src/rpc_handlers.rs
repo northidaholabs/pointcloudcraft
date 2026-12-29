@@ -2133,6 +2133,40 @@ mod tests {
             .unwrap();
         assert_eq!(resp["result"]["active"], true);
         assert_eq!(resp["result"]["coord_space"], "world");
+        assert_eq!(
+            resp["result"]["origin_xy_world"],
+            json!([500_005.0, 4_500_005.0])
+        );
+        assert_eq!(resp["result"]["origin_xy_local"], json!([5.0, 5.0]));
+        assert_eq!(
+            resp["result"]["alignment"]["origin_xy"],
+            json!([500_005.0, 4_500_005.0])
+        );
+        assert_eq!(
+            resp["result"]["alignment"]["origin_xy_world"],
+            json!([500_005.0, 4_500_005.0])
+        );
+        assert_eq!(
+            resp["result"]["alignment"]["origin_xy_local"],
+            json!([5.0, 5.0])
+        );
+        // Active read-only query in world space returns f64 world origin without mutating state.
+        let active_q = app
+            .handle_control_rpc(
+                json!(9011),
+                "pcc.profile_section",
+                &json!({ "coord_space": "world" }),
+            )
+            .unwrap();
+        assert_eq!(active_q["result"]["active"], true);
+        assert_eq!(
+            active_q["result"]["origin_xy_world"],
+            json!([500_005.0, 4_500_005.0])
+        );
+        assert_eq!(
+            active_q["result"]["alignment"]["origin_xy"],
+            json!([500_005.0, 4_500_005.0])
+        );
         let align = app.section.alignment.unwrap();
         assert!((align.origin_xy[0] - 5.0).abs() < 1e-4);
         assert!((align.origin_xy[1] - 5.0).abs() < 1e-4);
@@ -2166,12 +2200,69 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rpc_two_pt["result"]["active"], true);
+        assert_eq!(
+            rpc_two_pt["result"]["origin_xy_world"],
+            json!([
+                500_000.0 + p1_local[0] as f64,
+                4_500_000.0 + p1_local[1] as f64
+            ])
+        );
+        assert_eq!(
+            rpc_two_pt["result"]["alignment"]["origin_xy"],
+            json!([
+                500_000.0 + p1_local[0] as f64,
+                4_500_000.0 + p1_local[1] as f64
+            ])
+        );
+        assert_eq!(
+            rpc_two_pt["result"]["origin_xy_local"],
+            json!([p1_local[0], p1_local[1]])
+        );
         let rpc_center = app.section.alignment.unwrap().center_xy();
         assert!(
             (gui_center[0] - rpc_center[0]).abs() < 1e-4
                 && (gui_center[1] - rpc_center[1]).abs() < 1e-4,
             "gui_center={gui_center:?} vs rpc_center={rpc_center:?}"
         );
+
+        // Local-space query returns local origin in alignment.origin_xy while preserving origin_xy_world.
+        let local_q = app
+            .handle_control_rpc(
+                json!(903),
+                "pcc.profile_section",
+                &json!({ "coord_space": "local" }),
+            )
+            .unwrap();
+        assert_eq!(local_q["result"]["coord_space"], "local");
+        assert_eq!(
+            local_q["result"]["alignment"]["origin_xy"],
+            json!([p1_local[0], p1_local[1]])
+        );
+        assert_eq!(
+            local_q["result"]["origin_xy_world"],
+            json!([
+                500_000.0 + p1_local[0] as f64,
+                4_500_000.0 + p1_local[1] as f64
+            ])
+        );
+    }
+
+    #[test]
+    fn rpc_profile_section_read_only_queries_leave_alignment_none() {
+        let mut app = test_app(false);
+        for (id, params) in [
+            (920, json!({ "coord_space": "world" })),
+            (921, json!({ "reset": false })),
+            (922, Value::Null),
+            (923, json!({ "half_width": null })),
+        ] {
+            let resp = app
+                .handle_control_rpc(json!(id), "pcc.profile_section", &params)
+                .unwrap();
+            assert_eq!(resp["result"]["active"], false, "params={params}");
+            assert!(resp["result"]["alignment"].is_null(), "params={params}");
+            assert!(app.section.alignment.is_none(), "params={params}");
+        }
     }
 
     #[test]
