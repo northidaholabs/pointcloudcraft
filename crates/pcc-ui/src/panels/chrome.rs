@@ -2,7 +2,7 @@ use crate::palette::{filtered_palette_commands, resolve_palette_enter};
 use crate::theme;
 use crate::viewport::{
     asprs_class_name, cloud_is_unclassified_only, format_compact_count, format_grouped_count,
-    format_top_bar_cloud_badge, DRAFT_LAYERS, DROP_POINT_LAYERS,
+    format_top_bar_cloud_badge,
 };
 use crate::PccApp;
 use eframe::egui;
@@ -349,32 +349,7 @@ impl PccApp {
                     ui.separator();
 
                     if self.draft_mode {
-                        egui::ComboBox::from_id_salt("pcc_draft_layer_combo")
-                            .selected_text(&self.draft_layer)
-                            .width(116.0)
-                            .show_ui(ui, |ui| {
-                                for &layer in DRAFT_LAYERS {
-                                    ui.selectable_value(
-                                        &mut self.draft_layer,
-                                        layer.to_string(),
-                                        layer,
-                                    );
-                                }
-                            });
-                        if ui
-                            .add_enabled(
-                                self.draft_active.len() >= 2,
-                                theme::accent_button(
-                                    "Finish",
-                                    theme::EMERALD_SOLID,
-                                    theme::TEXT_PRIMARY,
-                                ),
-                            )
-                            .on_hover_text("Finish current polyline (Enter)")
-                            .clicked()
-                        {
-                            self.finish_active_draft();
-                        }
+                        self.draw_draft_toolbar_controls(ui);
                     }
 
                     if ui
@@ -392,18 +367,7 @@ impl PccApp {
                         }
                     }
                     if self.drop_point_mode {
-                        egui::ComboBox::from_id_salt("pcc_drop_point_layer_combo")
-                            .selected_text(&self.drop_point_layer)
-                            .width(80.0)
-                            .show_ui(ui, |ui| {
-                                for &layer in DROP_POINT_LAYERS {
-                                    ui.selectable_value(
-                                        &mut self.drop_point_layer,
-                                        layer.to_string(),
-                                        layer,
-                                    );
-                                }
-                            });
+                        self.draw_drop_point_toolbar_controls(ui);
                     }
 
                     if ui

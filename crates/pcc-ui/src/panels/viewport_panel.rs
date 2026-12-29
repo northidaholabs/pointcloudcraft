@@ -329,6 +329,7 @@ impl PccApp {
                 self.draw_ai_activity_overlay(ctx, rect);
                 self.draw_prior_results_banner(ctx, rect);
                 self.draw_measure_hud(ctx, rect);
+                self.draw_draft_hud(ctx, rect);
                 if self.loading.is_none()
                     && !self.cloud.points.is_empty()
                     && visible_points_for_mask(&self.class_counts, self.class_mask) == 0

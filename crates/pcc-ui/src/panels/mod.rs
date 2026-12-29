@@ -1,4 +1,5 @@
 mod chrome;
+pub(crate) mod draft_controls;
 mod dxf_geometry;
 pub(crate) mod extract;
 mod hud;

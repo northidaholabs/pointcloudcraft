@@ -971,6 +971,7 @@ mod tests {
             &BTreeMap::new(),
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             None,
         );
@@ -988,6 +989,7 @@ mod tests {
             &BTreeMap::new(),
             QaStatusFilter::All,
             &[],
+            false,
             &[],
             None,
         );
@@ -1168,6 +1170,53 @@ mod tests {
             .unwrap();
         assert_eq!(r_res["result"]["redone"], true);
         assert_eq!(app.drafted_polylines.len(), 1);
+
+        // Closed polygon drafting: < 3 verts rejected, non-bool rejected, >= 3 verts accepted with area_2d.
+        let c_short = app
+            .handle_control_rpc(
+                json!(1081),
+                "pcc.draft",
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z]],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(c_short["error"]["code"], -32602);
+        assert_eq!(app.drafted_polylines.len(), 1);
+
+        let c_bad_bool = app
+            .handle_control_rpc(
+                json!(1082),
+                "pcc.draft",
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z], [o.x + 10.0, o.y + 4.0, o.z]],
+                    "closed": "yes"
+                }),
+            )
+            .unwrap();
+        assert_eq!(c_bad_bool["error"]["code"], -32602);
+
+        let c_ok = app
+            .handle_control_rpc(
+                json!(1083),
+                "pcc.draft",
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z], [o.x + 10.0, o.y + 4.0, o.z]],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(c_ok["result"]["added"], true);
+        assert_eq!(c_ok["result"]["closed"], true);
+        assert!((c_ok["result"]["area_2d"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert!(app.drafted_polylines.last().unwrap().closed);
+        // Undo closed polygon so subsequent count assertion remains 1.
+        app.handle_control_rpc(json!(1084), "pcc.draft", &json!({"undo": true}))
+            .unwrap();
 
         // 4. Workspace save/load round-trip (.pcc.json).
         let ws_path =

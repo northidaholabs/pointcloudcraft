@@ -25,6 +25,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "color:asprs",
     "measure",
     "draft",
+    "draft:close",
     "undo",
     "redo",
     "grid",
@@ -84,6 +85,29 @@ pub(crate) fn resolve_palette_enter(query: &str) -> String {
 }
 
 impl PccApp {
+    /// Dispatch frame-level shortcuts while respecting command palette focus and
+    /// `ctx.wants_keyboard_input()` so typing inside a `TextEdit` never triggers hotkeys.
+    pub(crate) fn dispatch_global_shortcuts(
+        &mut self,
+        wants_keyboard_input: bool,
+        do_undo: bool,
+        do_redo: bool,
+        pressed_keys: &[egui::Key],
+        modifiers: egui::Modifiers,
+    ) {
+        if self.show_palette || wants_keyboard_input {
+            return;
+        }
+        if do_undo {
+            self.undo();
+        } else if do_redo {
+            self.redo();
+        }
+        for &k in pressed_keys {
+            self.handle_unmodified_key(k, modifiers);
+        }
+    }
+
     /// Pure single-key shortcut handler (only fires when no modifier keys are held,
     /// so reflexive Cmd/Ctrl+A or Cmd/Ctrl+R can NEVER silently record QA decisions).
     pub(crate) fn handle_unmodified_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
@@ -143,12 +167,22 @@ impl PccApp {
                     self.drop_point_mode = false;
                     self.inline_edit.clear_active_tools();
                     self.status_msg = format!(
-                        "Draft mode ON ({}) · Left-click points, Enter to finish polyline",
+                        "Draft mode ON ({}) · Left-click points, C Close Polygon, Enter to finish",
                         self.draft_layer
                     );
                 } else {
+                    self.draft_closed = false;
                     self.status_msg = "Draft mode OFF".into();
                 }
+            }
+            egui::Key::C if self.draft_mode => {
+                self.draft_closed = !self.draft_closed;
+                self.refresh_lines();
+                self.status_msg = if self.draft_closed {
+                    "Closed polygon mode ON (requires >= 3 vertices)".into()
+                } else {
+                    "Open polyline mode ON (requires >= 2 vertices)".into()
+                };
             }
             egui::Key::P => {
                 self.drop_point_mode = !self.drop_point_mode;
@@ -297,7 +331,17 @@ impl PccApp {
                 self.measure_mode = false;
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
+            } else {
+                self.draft_closed = false;
             }
+        } else if c == "draft:close" {
+            self.draft_mode = true;
+            self.measure_mode = false;
+            self.drop_point_mode = false;
+            self.inline_edit.clear_active_tools();
+            self.draft_closed = true;
+            self.refresh_lines();
+            self.status_msg = "Closed polygon mode ON (requires >= 3 vertices)".into();
         } else if c == "undo" {
             self.undo();
         } else if c == "redo" {
@@ -507,5 +551,77 @@ mod tests {
 
         app.file_dialogs.open_dxf_rx = None;
         app.file_dialogs.dialog_opener = None;
+    }
+
+    #[test]
+    fn shortcuts_suppressed_while_text_edit_wants_keyboard_input() {
+        let mut app = test_app(false);
+        app.draft_mode = true;
+        app.draft_closed = false;
+        app.draft_active = vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0]];
+
+        // Simulate typing "CURB_C" / pressing D, P, or Enter while custom layer TextEdit has focus.
+        app.dispatch_global_shortcuts(
+            true,
+            false,
+            false,
+            &[egui::Key::C, egui::Key::D, egui::Key::P, egui::Key::Enter],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.draft_mode);
+        assert!(!app.drop_point_mode);
+        assert!(!app.draft_closed);
+        assert_eq!(app.draft_active.len(), 3);
+        assert!(app.drafted_polylines.is_empty());
+
+        // When keyboard focus leaves the TextEdit, C toggles draft_closed and Enter finishes the polygon.
+        app.dispatch_global_shortcuts(false, false, false, &[egui::Key::C], egui::Modifiers::NONE);
+        assert!(app.draft_closed);
+        app.dispatch_global_shortcuts(
+            false,
+            false,
+            false,
+            &[egui::Key::Enter],
+            egui::Modifiers::NONE,
+        );
+        assert!(app.draft_active.is_empty());
+        assert_eq!(app.drafted_polylines.len(), 1);
+        assert!(app.drafted_polylines[0].closed);
+    }
+
+    #[test]
+    fn palette_draft_close_is_idempotent() {
+        let mut app = test_app(false);
+        app.draft_mode = false;
+        app.draft_closed = false;
+
+        app.execute_command("draft:close");
+        assert!(app.draft_mode);
+        assert!(app.draft_closed);
+
+        app.execute_command("draft:close");
+        assert!(app.draft_mode);
+        assert!(app.draft_closed);
+    }
+
+    #[test]
+    fn exiting_draft_mode_resets_draft_closed() {
+        let mut app = test_app(false);
+        app.draft_mode = true;
+        app.draft_closed = false;
+
+        app.handle_unmodified_key(egui::Key::C, egui::Modifiers::NONE);
+        assert!(app.draft_closed);
+        app.handle_unmodified_key(egui::Key::D, egui::Modifiers::NONE);
+        assert!(!app.draft_mode);
+        assert!(!app.draft_closed);
+        app.handle_unmodified_key(egui::Key::D, egui::Modifiers::NONE);
+        assert!(app.draft_mode);
+        assert!(!app.draft_closed);
+
+        app.draft_closed = true;
+        app.execute_command("draft");
+        assert!(!app.draft_mode);
+        assert!(!app.draft_closed);
     }
 }

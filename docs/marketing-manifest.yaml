@@ -123,3 +123,12 @@ features:
     required_terms:
       - "\\.pcc\\.json|workspace"
       - "drag-and-drop|DXF overlay"
+
+  - id: "draft_custom_layers_polygons"
+    pr: "#62"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "custom layer|R12"
+      - "closed polygon|polygon"
