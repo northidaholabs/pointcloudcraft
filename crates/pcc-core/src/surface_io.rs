@@ -2,7 +2,7 @@ use crate::surface::{
     BareEarthSurface, SURFACE_DISCLAIMER, SURFACE_ERR_EMPTY_SURFACE, SURFACE_ERR_INVALID_OUT_PATH,
 };
 use crate::{CrsInfo, PccError, Result};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -300,6 +300,15 @@ pub fn write_landxml_1_2(surface: &BareEarthSurface, crs: &CrsInfo, out_path: &P
     atomic_write_bytes(out_path, xml.as_bytes())
 }
 
+/// Open `path` with write access (without truncating) and flush to disk.
+/// Windows `FlushFileBuffers` (`File::sync_all`) requires `GENERIC_WRITE`
+/// and fails with `ERROR_ACCESS_DENIED` (os error 5) on a read-only `File::open` handle.
+fn sync_file_writable(path: &Path) -> Result<()> {
+    let f = OpenOptions::new().write(true).open(path)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// Write extracted 3D contour polylines to an R12 DXF atomically via temp file + rename.
 pub fn write_contours_dxf(surface: &BareEarthSurface, out_path: &Path) -> Result<()> {
     let doc = surface.to_contours_dxf()?;
@@ -310,9 +319,7 @@ pub fn write_contours_dxf(surface: &BareEarthSurface, out_path: &Path) -> Result
     let tmp_path = unique_temp_path(out_path);
     let write_res = (|| -> Result<()> {
         doc.write_dxf(&tmp_path)?;
-        let f = File::open(&tmp_path)?;
-        f.sync_all()?;
-        drop(f);
+        sync_file_writable(&tmp_path)?;
         check_not_symlink_or_dir(out_path)?;
         std::fs::rename(&tmp_path, out_path)?;
         Ok(())
@@ -341,5 +348,40 @@ mod tests {
             format_utc_datetime(1_767_225_600),
             ("2026-01-01".into(), "00:00:00".into())
         );
+    }
+
+    #[test]
+    fn sync_file_writable_requires_write_access_and_preserves_bytes() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "pcc_sync_writable_test_{}_{}.tmp",
+            std::process::id(),
+            TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let payload = b"contour-test-payload";
+        std::fs::write(&path, payload).expect("write test payload");
+
+        let orig_perms = std::fs::metadata(&path).expect("metadata").permissions();
+        let mut perms = orig_perms.clone();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("set readonly");
+
+        let ro_res = sync_file_writable(&path);
+        let ro_enforced = OpenOptions::new().write(true).open(&path).is_err();
+
+        std::fs::set_permissions(&path, orig_perms).expect("restore writable");
+
+        if ro_enforced {
+            assert!(
+                matches!(&ro_res, Err(PccError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied when syncing read-only file via write handle, got {ro_res:?}"
+            );
+        }
+
+        sync_file_writable(&path).expect("sync writable file");
+        let after = std::fs::read(&path).expect("read back payload");
+        assert_eq!(after.as_slice(), payload);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
