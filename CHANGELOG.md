@@ -4,7 +4,11 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-29
+
 ### Added
+- **Unified `.e57` and multi-tile drag-and-drop routing**: routes `.e57` drops straight to the pure-Rust ASTM E57 reader and unifies multi-file cloud drops through `file_actions.rs` with loading guards, pathless-entry skip notices, and failure-safe queue cleanup (#73).
+- **Top-bar v1.0.0 spacing polish**: shortened `+ Tiles` and `Export` stepper pills for clean breathing room at 1440x900 and 1280x720.
 - **Pure-Rust ASTM `.e57` multi-scan point cloud import**: direct `.e57` import with `f64` pose transforms and RGB support (#65).
 - **Multi-tile point cloud loader**: append multiple `.las`/`.laz`/`.ply`/`.tzf` tiles into a shared `f64` `origin_world` frame with CRS/unit mismatch and duplicate-tile guards, a `Loaded Tiles` popover, composite `Receipt.input_tiles` provenance, and `pcc.append_clouds` / `pcc_append_clouds` RPC/MCP parity (#71).
 - **GUI `File` menu, workspace Save/Load, and DXF/workspace drag-and-drop**: `File` menu, `Cmd/Ctrl+S/O` shortcuts, async Save/Load `.pcc.json` workspace and Open DXF overlay dialogs, and extension-routed drag-and-drop (#64).

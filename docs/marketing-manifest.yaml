@@ -39,10 +39,10 @@ features:
       - "pcc mcp"
       - "pcc batch"
 
-  # --- Queued practitioner features (flip to 0.7.0 on release tag) ---
+  # --- Shipped in v1.0.0 ---
   - id: "inline_qa_modify_edit"
     pr: "#55"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
       - "cad/laz-to-civil3d-without-sbet/index.html"
@@ -52,7 +52,7 @@ features:
 
   - id: "true_orthographic_view"
     pr: "#56"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
       - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
@@ -61,7 +61,7 @@ features:
 
   - id: "sor_hide_noise"
     pr: "#56"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
       - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
@@ -71,7 +71,7 @@ features:
 
   - id: "intensity_colormaps"
     pr: "#56"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -80,7 +80,7 @@ features:
 
   - id: "ground_road_preset"
     pr: "#56"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -88,7 +88,7 @@ features:
 
   - id: "profile_dxf_overlay_measure"
     pr: "#57"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
       - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
@@ -99,7 +99,7 @@ features:
 
   - id: "multi_tile_cloud_loader"
     pr: "#71"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -108,7 +108,7 @@ features:
 
   - id: "e57_point_cloud_import"
     pr: "#65"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -117,7 +117,7 @@ features:
 
   - id: "gui_workspace_dxf_drop"
     pr: "#64"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -126,7 +126,7 @@ features:
 
   - id: "draft_custom_layers_polygons"
     pr: "#62"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -135,7 +135,7 @@ features:
 
   - id: "survey_exports_laz_csv_geojson"
     pr: "#63"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -144,7 +144,7 @@ features:
 
   - id: "arbitrary_bearing_profile"
     pr: "#66"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -153,7 +153,7 @@ features:
 
   - id: "gcp_checkshots_residuals"
     pr: "#68"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -162,7 +162,7 @@ features:
 
   - id: "crs_units_override"
     pr: "#69"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
       - "cad/laz-to-civil3d-without-sbet/index.html"
@@ -172,7 +172,7 @@ features:
 
   - id: "fence_crop_reclassify"
     pr: "#70"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -181,7 +181,7 @@ features:
 
   - id: "dtm_contours_landxml"
     pr: "#72"
-    since: "unreleased"
+    since: "1.0.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:

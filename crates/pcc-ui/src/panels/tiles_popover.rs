@@ -8,8 +8,10 @@ impl PccApp {
     pub(crate) fn draw_tile_controls(&mut self, ui: &mut egui::Ui) {
         let busy = self.loading.is_some() || self.tiles.append_rx.is_some();
         if ui
-            .add_enabled(!busy, theme::pill_button("Append Tile(s)", false))
-            .on_hover_text("Append one or more .las/.laz/.ply/.tzf tiles into shared f64 origin")
+            .add_enabled(!busy, theme::pill_button("+ Tiles", false))
+            .on_hover_text(
+                "Append one or more .las/.laz/.ply/.tzf/.e57 tiles into shared f64 origin",
+            )
             .clicked()
         {
             self.open_append_tiles_dialog_async();
