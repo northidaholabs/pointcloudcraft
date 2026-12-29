@@ -133,12 +133,9 @@ impl PccApp {
             self.cloud.bounds.max_local[2],
             self.cloud.origin_world.z,
         );
-        self.pending_lines_upload = Some(build_scene_lines_with_fence(
-            base,
-            &self.fence.polygon_xy,
-            z,
-            self.cloud.origin_world,
-        ));
+        let with_fence =
+            build_scene_lines_with_fence(base, &self.fence.polygon_xy, z, self.cloud.origin_world);
+        self.pending_lines_upload = Some(self.with_surface_contours(with_fence));
     }
 
     pub(crate) fn all_review_features(&self) -> Vec<ReviewFeatureItem> {
@@ -736,6 +733,7 @@ impl PccApp {
         self.inline_edit.clear_active_tools();
         self.draft_closed = false;
         self.fence.reset();
+        self.surface.reset_for_new_cloud();
         self.apply_unit_settings(ws.unit_override, ws.export_unit, validated_crs_label);
         self.refresh_lines();
         Ok(ws)

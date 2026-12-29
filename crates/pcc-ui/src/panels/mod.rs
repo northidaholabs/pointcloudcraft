@@ -15,6 +15,7 @@ mod profile_pane;
 pub(crate) mod quick_controls;
 mod review;
 mod scanner;
+pub(crate) mod surface_panel;
 mod tiles_popover;
 pub(crate) mod units_popover;
 mod viewport_panel;

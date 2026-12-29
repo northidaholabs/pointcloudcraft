@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 30, "expected exactly 30 MCP tools");
+    assert_eq!(tools.len(), 31, "expected exactly 31 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -177,6 +177,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_x9_sync",
         "pcc_export_survey",
         "pcc_load_gcp",
+        "pcc_build_surface",
         "pcc_report_bug",
         "pcc_set_units",
     ]
@@ -1995,4 +1996,243 @@ fn mcp_fence_edit_forwards_rpc_and_surfaces_shared_validation_errors() {
         .as_str()
         .expect("over-cap err text")
         .contains(pcc_core::ERR_TOO_MANY_FENCE_VERTICES));
+}
+
+#[test]
+fn cli_surface_exports_landxml_and_dxf_and_rejects_bad_params() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_surface_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+
+    // Write a sloped-plane LAS file spanning z in [100.0, 101.9] (10x20 grid, 1.0 m spacing).
+    let las_path = dir.join("slope.las");
+    let mut builder = las::Builder::from((1, 2));
+    builder.point_format = las::point::Format::new(0).expect("LAS point format 0");
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: 500_000.0,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: 4_500_000.0,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: 100.0,
+        },
+    };
+    let mut writer =
+        las::Writer::from_path(&las_path, builder.into_header().expect("header")).expect("writer");
+    for ix in 0..20 {
+        for iy in 0..10 {
+            writer
+                .write_point(las::Point {
+                    x: 500_000.0 + ix as f64,
+                    y: 4_500_000.0 + iy as f64,
+                    z: 100.0 + ix as f64 * 0.1,
+                    intensity: 150,
+                    classification: las::point::Classification::Ground,
+                    ..Default::default()
+                })
+                .expect("write point");
+        }
+    }
+    writer.close().expect("close LAS");
+
+    let out_xml = dir.join("dtm.xml");
+    let out_dxf = dir.join("contours.dxf");
+    let out = Command::new(pcc_bin())
+        .args([
+            "surface",
+            &las_path.to_string_lossy(),
+            "--cell-size",
+            "1.0",
+            "--contour-interval",
+            "0.5",
+            "--major-every",
+            "2",
+            "--ground-only",
+            "--out-landxml",
+            &out_xml.to_string_lossy(),
+            "--out-dxf",
+            &out_dxf.to_string_lossy(),
+        ])
+        .output()
+        .expect("run pcc surface");
+    assert!(
+        out.status.success(),
+        "pcc surface failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("surface summary JSON");
+    assert_eq!(summary["node_count"], 200);
+    assert_eq!(summary["face_count"], 19 * 9 * 2);
+    assert_eq!(summary["contour_count"], 3);
+
+    let xml = std::fs::read_to_string(&out_xml).expect("read LandXML");
+    assert!(xml.contains("version=\"1.2\""));
+    assert!(xml.contains("<Surface name=\"PCC_DTM\">"));
+    assert!(xml.contains("<P id=\"1\">"));
+    assert!(xml.contains("<F>"));
+    let dxf = std::fs::read_to_string(&out_dxf).expect("read DXF");
+    assert!(dxf.contains("CONTOUR_MAJOR"));
+    assert!(dxf.contains("CONTOUR_MINOR"));
+
+    // Invalid cell_size / zero contour_interval / mismatched extension must fail cleanly.
+    let bad_cell = Command::new(pcc_bin())
+        .args(["surface", &las_path.to_string_lossy(), "--cell-size", "0"])
+        .output()
+        .expect("run bad cell");
+    assert!(!bad_cell.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_cell.stderr).contains(pcc_core::SURFACE_ERR_INVALID_CELL_SIZE)
+    );
+
+    let bad_int = Command::new(pcc_bin())
+        .args([
+            "surface",
+            &las_path.to_string_lossy(),
+            "--contour-interval",
+            "0",
+        ])
+        .output()
+        .expect("run bad interval");
+    assert!(!bad_int.status.success());
+    assert!(String::from_utf8_lossy(&bad_int.stderr)
+        .contains(pcc_core::SURFACE_ERR_INVALID_CONTOUR_INTERVAL));
+
+    let bad_ext = Command::new(pcc_bin())
+        .args([
+            "surface",
+            &las_path.to_string_lossy(),
+            "--out-landxml",
+            &dir.join("wrong.txt").to_string_lossy(),
+        ])
+        .output()
+        .expect("run bad ext");
+    assert!(!bad_ext.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_ext.stderr).contains(pcc_core::SURFACE_ERR_INVALID_OUT_PATH)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_build_surface_proxies_to_pcc_build_surface_rpc() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let isolated_runtime =
+        std::env::temp_dir().join(format!("pcc_mcp_surface_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&isolated_runtime);
+    std::fs::create_dir_all(&isolated_runtime).expect("create runtime dir");
+    let token_path = isolated_runtime.join("pointcloudcraft.token");
+    let token = pcc_core::write_control_token_to_path(&token_path).expect("write token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let token_srv = token.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read rpc line");
+            let (id, method, params) =
+                pcc_core::parse_control_line(&line, &token_srv).expect("parse rpc line");
+            assert_eq!(method, "pcc.build_surface");
+            let resp = if params.get("cell_size").and_then(|v| v.as_f64()) == Some(0.0) {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": pcc_core::SURFACE_ERR_INVALID_CELL_SIZE }
+                })
+            } else {
+                assert_eq!(params["cell_size"], 2.0);
+                assert_eq!(params["contour_interval"], 0.5);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "node_count": 42,
+                        "face_count": 60,
+                        "contour_count": 3,
+                        "show_overlay": true
+                    }
+                })
+            };
+            writeln!(stream, "{}", resp).expect("write rpc resp");
+            stream.flush().expect("flush rpc resp");
+        }
+    });
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_build_surface",
+                "arguments": { "cell_size": 2.0, "contour_interval": 0.5 }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_build_surface",
+                "arguments": { "cell_size": 0.0, "contour_interval": 0.5 }
+            }
+        })
+        .to_string(),
+    ];
+
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &isolated_runtime)
+        .env("PCC_CONTROL_PORT", port.to_string());
+    let mut child = cmd.spawn().expect("spawn pcc mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for l in &reqs {
+            writeln!(stdin, "{}", l).expect("write");
+        }
+        stdin.flush().expect("flush");
+    }
+    let out = child.wait_with_output().expect("wait");
+    server.join().expect("server thread");
+    let _ = std::fs::remove_dir_all(&isolated_runtime);
+    assert!(out.status.success());
+
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(resps.len(), 2);
+    assert!(resps[0]["result"]["isError"].is_null());
+    let body: Value = serde_json::from_str(
+        resps[0]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("result json");
+    assert_eq!(body["face_count"], 60);
+    assert_eq!(resps[1]["result"]["isError"], json!(true));
+    assert_eq!(
+        resps[1]["result"]["content"][0]["text"],
+        format!(
+            "Invalid spatial data: {}",
+            pcc_core::SURFACE_ERR_INVALID_CELL_SIZE
+        )
+    );
 }

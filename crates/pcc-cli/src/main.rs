@@ -435,6 +435,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         "inputSchema": gcp_cmd::mcp_input_schema()
                     },
                     {
+                        "name": "pcc_build_surface",
+                        "description": "Build a bare-earth favor-low-points TIN surface and marching-squares contours on the live PointCloudCraft window, with optional LandXML 1.2 (.xml) and 3D DXF (.dxf) export.",
+                        "inputSchema": commands::build_surface_mcp_schema()
+                    },
+                    {
                         "name": "pcc_report_bug",
                         "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
                         "inputSchema": bug_report::mcp_input_schema()
@@ -620,6 +625,11 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.load_gcp", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_build_surface" => mcp_tool_result(
+                    id,
+                    send_control_request(port, "pcc.build_surface", args_val)
+                        .map_err(|e| e.to_string()),
+                ),
                 "pcc_report_bug" => {
                     mcp_tool_result(id, bug_report::run_mcp_report_bug(&args_val, port))
                 }
@@ -742,6 +752,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_sync"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_gcp"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_build_surface"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_report_bug"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_profile_section"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_set_units"));
@@ -761,7 +772,7 @@ mod tests {
         }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_survey"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_fence_edit"));
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 31);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

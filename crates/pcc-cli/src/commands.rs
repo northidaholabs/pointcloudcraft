@@ -1,11 +1,12 @@
 use pcc_core::{
-    adapt_local, build_batch_items, default_inventory_path, export_cloud_las_laz, export_geojson,
-    export_scope_for_cloud, export_survey_csv, load_and_verify_manifest, qa::sha256_file,
-    receipt_path_for_export, run_batch_fifo, run_native_extraction_path_with_profile,
-    validate_export_path, write_export_receipt_with_meta, AdaptOutcome, AdaptRequest,
-    BatchItemState, CsvCoordOrder, DxfDocument, ExportReceiptMeta, NarrowAiConfig, NarrowAiTarget,
-    NarrowAiWorkflow, PointCloud, ProcessedInventory, QaQueue, SensorProfile, SurveyExportFormat,
-    DEFAULT_INCLUDE_POLYLINE_VERTICES,
+    adapt_local, build_bare_earth_surface, build_batch_items, default_inventory_path,
+    export_cloud_las_laz, export_geojson, export_scope_for_cloud, export_survey_csv,
+    load_and_verify_manifest, qa::sha256_file, receipt_path_for_export, run_batch_fifo,
+    run_native_extraction_path_with_profile, validate_export_path, validate_surface_output_path,
+    write_contours_dxf, write_export_receipt_with_meta, write_landxml_1_2, AdaptOutcome,
+    AdaptRequest, BatchItemState, CsvCoordOrder, DxfDocument, ExportReceiptMeta, NarrowAiConfig,
+    NarrowAiTarget, NarrowAiWorkflow, PointCloud, ProcessedInventory, QaQueue, SensorProfile,
+    SurfaceParams, SurveyExportFormat, DEFAULT_INCLUDE_POLYLINE_VERTICES, SURFACE_DISCLAIMER,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -471,6 +472,79 @@ pub(crate) fn run_export_cmd(args: ExportArgs) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[derive(clap::Args)]
+pub(crate) struct SurfaceArgs {
+    /// Input .las/.laz/.tzf/.ply point cloud file
+    cloud: PathBuf,
+    /// Horizontal grid spacing in cloud linear units (must be finite and > 0)
+    #[arg(long, default_value_t = 1.0)]
+    cell_size: f64,
+    /// Vertical elevation spacing between contours (must be finite and > 0)
+    #[arg(long, default_value_t = 0.5)]
+    contour_interval: f64,
+    /// Emit CONTOUR_MAJOR every Nth multiple of contour_interval
+    #[arg(long, default_value_t = 5)]
+    major_every: usize,
+    /// Use only ASPRS class 2 (Ground) points
+    #[arg(long)]
+    ground_only: bool,
+    /// Optional output LandXML 1.2 (.xml) path
+    #[arg(long)]
+    out_landxml: Option<String>,
+    /// Optional output 3D contours R12 DXF (.dxf) path
+    #[arg(long)]
+    out_dxf: Option<String>,
+}
+
+pub(crate) fn run_surface_cmd(args: SurfaceArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let out_xml = match args.out_landxml.as_deref() {
+        Some(raw) => Some(validate_surface_output_path(raw, "xml")?),
+        None => None,
+    };
+    let out_dxf = match args.out_dxf.as_deref() {
+        Some(raw) => Some(validate_surface_output_path(raw, "dxf")?),
+        None => None,
+    };
+    let cloud = PointCloud::from_las_path(&args.cloud)?;
+    let params = SurfaceParams {
+        cell_size: args.cell_size,
+        low_percentile: 0.10,
+        ground_classes: if args.ground_only {
+            vec![2]
+        } else {
+            Vec::new()
+        },
+        class_mask: u32::MAX,
+        contour_interval: args.contour_interval,
+        major_every: args.major_every,
+    };
+    let surface = build_bare_earth_surface(&cloud, &params, None)?;
+    if let Some(ref path) = out_xml {
+        write_landxml_1_2(&surface, &cloud.crs, path)?;
+    }
+    if let Some(ref path) = out_dxf {
+        write_contours_dxf(&surface, path)?;
+    }
+    let summary = surface.summary();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "origin_world": summary.origin_world,
+            "node_count": summary.node_count,
+            "face_count": summary.face_count,
+            "contour_count": summary.contour_count,
+            "major_contour_count": summary.major_contour_count,
+            "minor_contour_count": summary.minor_contour_count,
+            "z_min": summary.z_min,
+            "z_max": summary.z_max,
+            "out_landxml": out_xml.map(|p| p.display().to_string()),
+            "out_dxf": out_dxf.map(|p| p.display().to_string()),
+            "disclaimer": SURFACE_DISCLAIMER,
+        }))?
+    );
+    Ok(())
+}
+
 pub(crate) fn export_survey_mcp_schema() -> Value {
     json!({
         "type": "object",
@@ -481,6 +555,23 @@ pub(crate) fn export_survey_mcp_schema() -> Value {
             "apply_slice": { "type": "boolean", "description": "Apply active 3D slice box filter to LAS/LAZ export" },
             "apply_class_mask": { "type": "boolean", "description": "Apply active ASPRS class visibility mask to LAS/LAZ export" },
             "include_polyline_vertices": { "type": "boolean", "description": "Include 3D polyline vertices as rows in CSV exports (default: true)" }
+        }
+    })
+}
+
+pub(crate) fn build_surface_mcp_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "cell_size": { "type": "number", "description": "Horizontal grid spacing (> 0, default 1.0)" },
+            "contour_interval": { "type": "number", "description": "Contour vertical spacing (> 0, default 0.5)" },
+            "major_every": { "type": "integer", "description": "Major contour cadence (default 5)" },
+            "low_percentile": { "type": "number", "description": "Favor-low-points quantile in [0, 1] (default 0.10)" },
+            "ground_only": { "type": "boolean", "description": "Use only ASPRS class 2 (Ground) points" },
+            "use_slice": { "type": "boolean", "description": "Restrict surface to active 3D slice box (default true)" },
+            "show_overlay": { "type": "boolean", "description": "Toggle live 3D contour overlay (default true)" },
+            "out_landxml": { "type": "string", "description": "Optional LandXML 1.2 (.xml) export path" },
+            "out_dxf": { "type": "string", "description": "Optional 3D contours R12 DXF (.dxf) export path" }
         }
     })
 }

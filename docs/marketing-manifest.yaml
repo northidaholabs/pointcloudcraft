@@ -178,3 +178,12 @@ features:
     required_terms:
       - "fence"
       - "reclassify|crop"
+
+  - id: "dtm_contours_landxml"
+    pr: "#72"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "LandXML"
+      - "TIN|DTM|contour"
