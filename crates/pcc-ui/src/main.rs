@@ -405,17 +405,7 @@ impl eframe::App for PccApp {
         let (dropped, hovering_files) =
             ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
         if !dropped.is_empty() {
-            let readable_paths: Vec<_> = dropped.iter().filter_map(|f| f.path.as_ref()).collect();
-            if readable_paths.len() > 1
-                && readable_paths.iter().all(|p| {
-                    file_actions::classify_dropped_path(p)
-                        == file_actions::DroppedFileKind::PointCloud
-                })
-            {
-                self.handle_dropped_cloud_files(&dropped);
-            } else {
-                self.handle_dropped_files(&dropped);
-            }
+            self.handle_dropped_files(&dropped);
         }
         self.handle_file_shortcuts(ctx);
 
