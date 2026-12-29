@@ -465,6 +465,54 @@ pub(crate) fn build_scene_lines(
     Arc::from(lines)
 }
 
+/// Append a 3D preview overlay for the active `Fence (X)` 2D world-XY polygon.
+pub(crate) fn build_scene_lines_with_fence(
+    lines_base: Arc<[LineVertexGpu]>,
+    fence_polygon_xy: &[[f64; 2]],
+    preview_z_local: f32,
+    origin_world: glam::DVec3,
+) -> Arc<[LineVertexGpu]> {
+    if fence_polygon_xy.is_empty() {
+        return lines_base;
+    }
+    let mut lines = lines_base.to_vec();
+    let col = [1.0, 0.56, 0.14, 1.0];
+    let tick = 0.25f32;
+    let to_local = |xy: [f64; 2]| -> [f32; 3] {
+        [
+            (xy[0] - origin_world.x) as f32,
+            (xy[1] - origin_world.y) as f32,
+            preview_z_local,
+        ]
+    };
+    for &xy in fence_polygon_xy {
+        let p = to_local(xy);
+        push_segment_lines(
+            &mut lines,
+            [p[0] - tick, p[1], p[2]],
+            [p[0] + tick, p[1], p[2]],
+            col,
+            false,
+        );
+        push_segment_lines(
+            &mut lines,
+            [p[0], p[1] - tick, p[2]],
+            [p[0], p[1] + tick, p[2]],
+            col,
+            false,
+        );
+    }
+    for seg in fence_polygon_xy.windows(2) {
+        push_segment_lines(&mut lines, to_local(seg[0]), to_local(seg[1]), col, false);
+    }
+    if fence_polygon_xy.len() >= 3 {
+        let first = to_local(fence_polygon_xy[0]);
+        let last = to_local(fence_polygon_xy[fence_polygon_xy.len() - 1]);
+        push_segment_lines(&mut lines, last, first, col, true);
+    }
+    Arc::from(lines)
+}
+
 pub(crate) fn compute_class_counts(points: &[CloudPointGpu]) -> [usize; 32] {
     let mut counts = [0usize; 32];
     for p in points {

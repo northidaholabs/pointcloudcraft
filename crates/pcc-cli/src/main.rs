@@ -340,6 +340,19 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         }
                     },
                     {
+                        "name": "pcc_fence_edit",
+                        "description": "Apply a 2D world-XY polygon fence edit to visible cloud points (respecting class_mask and slice box) with exact reversible Undo/Redo. hide_inside performs Hide Inside (→ Class 7 Noise) and hide_outside performs Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked) rather than permanently deleting points.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["action"],
+                            "properties": {
+                                "action": { "type": "string", "enum": ["reclassify", "hide_inside", "hide_outside", "undo"], "description": "Fence edit action" },
+                                "polygon_xy": { "type": "array", "maxItems": pcc_core::MAX_FENCE_VERTICES, "items": { "type": "array", "items": { "type": "number" } }, "description": "2D world-XY polygon vertices [[x, y], ...] (3..=10000 finite vertices; omitted for undo)" },
+                                "target_class": { "type": "integer", "minimum": 0, "maximum": 31, "description": "Target ASPRS classification (0..=31) for action 'reclassify'" }
+                            }
+                        }
+                    },
+                    {
                         "name": "pcc_adapt_local",
                         "description": "Fine-tune a local site adapter from the current cloud's reviewed QA pins (zero cloud upload) via POST /api/corridor/adapt.",
                         "inputSchema": {
@@ -581,6 +594,19 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     id,
                     send_control_request(port, "pcc.edit", args_val).map_err(|e| e.to_string()),
                 ),
+                "pcc_fence_edit" => {
+                    let too_many = args_val
+                        .get("polygon_xy")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.len() > pcc_core::MAX_FENCE_VERTICES);
+                    let res = if too_many {
+                        Err(pcc_core::ERR_TOO_MANY_FENCE_VERTICES.to_string())
+                    } else {
+                        send_control_request(port, "pcc.fence_edit", args_val)
+                            .map_err(|e| e.to_string())
+                    };
+                    mcp_tool_result(id, res)
+                }
                 "pcc_adapt_local" => mcp_tool_result(
                     id,
                     send_control_request(port, "pcc.adapt", args_val).map_err(|e| e.to_string()),
@@ -710,6 +736,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_workspace"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_review_feature"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_edit_feature"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_fence_edit"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_adapt_local"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_extract_native"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_x9_status"));
@@ -733,7 +760,8 @@ mod tests {
             t["name"] == "pcc_append_clouds" && t["inputSchema"]["properties"]["paths"].is_object()
         }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_survey"));
-        assert_eq!(tools.len(), 29);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_fence_edit"));
+        assert_eq!(tools.len(), 30);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

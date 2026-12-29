@@ -352,6 +352,7 @@ impl PccApp {
                             self.measure_mode = false;
                             self.draft_mode = false;
                             self.inline_edit.clear_active_tools();
+                            self.deactivate_fence();
                         }
                     }
                     if self.drop_point_mode {

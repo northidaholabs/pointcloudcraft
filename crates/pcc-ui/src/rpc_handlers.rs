@@ -405,6 +405,7 @@ impl PccApp {
             "pcc.edit" => self.handle_rpc_edit(id, params),
             "pcc.adapt" => self.handle_rpc_adapt(id, params),
             "pcc.extract_native" => self.handle_rpc_extract_native(id, params),
+            "pcc.fence_edit" => self.handle_rpc_fence(id, params),
             "pcc.ui" => self.handle_rpc_ui(id, params, None),
             _ => err(-32601, "Method not found"),
         }
@@ -1805,6 +1806,7 @@ mod tests {
             feature_reviews: BTreeMap::new(),
             qa_flags: app.qa_queue.flags.clone(),
             active_feature_id: None,
+            fence_undo: None,
         });
         let bad_load = app
             .handle_control_rpc(

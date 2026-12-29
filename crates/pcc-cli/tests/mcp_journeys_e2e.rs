@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 29, "expected exactly 29 MCP tools");
+    assert_eq!(tools.len(), 30, "expected exactly 30 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -169,6 +169,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_load_workspace",
         "pcc_review_feature",
         "pcc_edit_feature",
+        "pcc_fence_edit",
         "pcc_adapt_local",
         "pcc_extract_native",
         "pcc_live_ui",
@@ -1832,4 +1833,166 @@ fn mcp_set_units_schema_keys_match_handler_contract() {
         schema_keys, expected_keys,
         "pcc_set_units schema keys must match handle_rpc_set_units keys"
     );
+}
+
+#[test]
+fn mcp_fence_edit_forwards_rpc_and_surfaces_shared_validation_errors() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let rt_dir = std::env::temp_dir().join(format!(
+        "pcc_mcp_fence_rt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&rt_dir).expect("create isolated runtime dir");
+    let token_path = rt_dir.join("pointcloudcraft.token");
+    let token = pcc_core::write_control_token_to_path(&token_path).expect("write control token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control server");
+    let port = listener.local_addr().expect("mock addr").port();
+    let token_expected = token.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().expect("accept control conn");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read rpc line");
+            let req: Value = serde_json::from_str(&line).expect("parse rpc req");
+            assert_eq!(req["token"].as_str(), Some(token_expected.as_str()));
+            assert_eq!(req["method"].as_str(), Some("pcc.fence_edit"));
+            let params = req["params"].clone();
+            let id = req["id"].clone();
+            let resp = if params["polygon_xy"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0)
+                < 3
+            {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": pcc_core::ERR_FENCE_TOO_FEW_VERTICES }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "action": params["action"],
+                        "target_class": params["target_class"],
+                        "affected_count": 4,
+                        "undo_depth": 1
+                    }
+                })
+            };
+            seen.push(params);
+            writeln!(writer, "{}", resp).expect("write rpc resp");
+            writer.flush().expect("flush rpc resp");
+        }
+        seen
+    });
+
+    let mut cmd = Command::new(pcc_bin());
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .env("PCC_CONTROL_PORT", port.to_string());
+    let mut child = cmd.spawn().expect("spawn pcc mcp");
+    let over_cap_poly: Vec<[f64; 2]> = (0..=pcc_core::MAX_FENCE_VERTICES)
+        .map(|i| [i as f64 * 0.01, (i % 2) as f64])
+        .collect();
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_fence_edit",
+                "arguments": {
+                    "action": "reclassify",
+                    "target_class": 11,
+                    "polygon_xy": [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_fence_edit",
+                "arguments": {
+                    "action": "hide_inside",
+                    "polygon_xy": [[0.0, 0.0], [1.0, 0.0]]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_fence_edit",
+                "arguments": {
+                    "action": "hide_inside",
+                    "polygon_xy": over_cap_poly
+                }
+            }
+        }),
+    ];
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for r in &reqs {
+            writeln!(stdin, "{}", r).expect("write mcp line");
+        }
+        stdin.flush().expect("flush stdin");
+    }
+    let out = child.wait_with_output().expect("wait pcc mcp");
+    let seen = server_thread.join().expect("server thread join");
+    let _ = std::fs::remove_dir_all(&rt_dir);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .expect("utf8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json resp"))
+        .collect();
+    assert_eq!(resps.len(), 3);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["action"], "reclassify");
+    assert_eq!(seen[0]["target_class"], 11);
+    assert!(resps[0]["result"]["isError"].is_null());
+    let ok_payload: Value = serde_json::from_str(
+        resps[0]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(ok_payload["affected_count"], 4);
+
+    assert_eq!(resps[1]["result"]["isError"], json!(true));
+    assert!(resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("err text")
+        .contains(pcc_core::ERR_FENCE_TOO_FEW_VERTICES));
+
+    assert_eq!(resps[2]["result"]["isError"], json!(true));
+    assert!(resps[2]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("over-cap err text")
+        .contains(pcc_core::ERR_TOO_MANY_FENCE_VERTICES));
 }
