@@ -430,6 +430,7 @@ impl PccApp {
                 theme::glass_frame()
                     .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_AMBER))
                     .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -465,16 +466,21 @@ impl PccApp {
                         if let Some(last) = self.measure_points.last() {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "E {:.3} · N {:.3} · Z {:.3}{} [{}]",
+                                    "E {:.3} · N {:.3} · Z {:.3}{}",
                                     last.world_xyz[0],
                                     last.world_xyz[1],
                                     last.world_xyz[2],
                                     unit_suffix,
-                                    format_source(last)
                                 ))
                                 .small()
                                 .monospace()
                                 .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("[{}]", format_source(last)))
+                                    .small()
+                                    .monospace()
+                                    .color(theme::TEXT_SECONDARY),
                             );
                         } else {
                             ui.label(
@@ -784,5 +790,156 @@ impl PccApp {
         } else if dismiss_clicked {
             self.pending_prior_artifacts = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcc_core::PointMeasurement;
+
+    fn collect_text_galleys(
+        shapes: &[egui::epaint::ClippedShape],
+        out: &mut Vec<(String, usize, egui::Rect)>,
+    ) {
+        for clipped in shapes {
+            collect_shape_galleys(&clipped.shape, out);
+        }
+    }
+
+    fn collect_shape_galleys(
+        shape: &egui::epaint::Shape,
+        out: &mut Vec<(String, usize, egui::Rect)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rows.len(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                ));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape_galleys(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_measure_hud_frames(
+        app: &mut PccApp,
+        ctx: &egui::Context,
+        screen_size: [f32; 2],
+        viewport_rect: egui::Rect,
+        frames: usize,
+    ) -> Vec<(String, usize, egui::Rect)> {
+        let mut galleys = Vec::new();
+        for _ in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(screen_size[0], screen_size[1]),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                app.draw_measure_hud(ctx, viewport_rect);
+            });
+            galleys.clear();
+            collect_text_galleys(&out.shapes, &mut galleys);
+        }
+        galleys
+    }
+
+    #[test]
+    fn measure_hud_dxf_snap_readout_renders_clean_two_lines_without_mid_token_wrap() {
+        let mut app = crate::test_app(false);
+        app.measure_mode = true;
+        app.measure_dxf_snap = true;
+        app.measure_points.clear();
+        app.cloud.crs.units.clear();
+
+        let ctx = egui::Context::default();
+        theme::apply_spatial_studio_theme(&ctx);
+
+        let vp_1600 = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1260.0, 820.0));
+        // Warm frame with 0 points so egui::Area caches the narrow empty-state width.
+        let _ = run_measure_hud_frames(&mut app, &ctx, [1600.0, 900.0], vp_1600, 1);
+
+        app.measure_points.push(PointMeasurement {
+            world_xyz: [-60.862, 85.336, -1.784],
+            local_xyz: [-60.862, 85.336, -1.784],
+            classification: 11,
+            intensity: 0.5,
+            snap_kind: None,
+            snap_layer: None,
+        });
+        app.measure_points.push(PointMeasurement {
+            world_xyz: [-60.808, 85.336, -1.797],
+            local_xyz: [-60.808, 85.336, -1.797],
+            classification: 0,
+            intensity: 0.0,
+            snap_kind: Some("dxf_vertex".into()),
+            snap_layer: Some("PAVEMENT_EDGE".into()),
+        });
+
+        let galleys = run_measure_hud_frames(&mut app, &ctx, [1600.0, 900.0], vp_1600, 2);
+        let coord = galleys
+            .iter()
+            .find(|(text, _, _)| text == "E -60.808 · N 85.336 · Z -1.797")
+            .unwrap_or_else(|| {
+                panic!("expected clean coordinate line without [DXF tag; got {galleys:#?}")
+            });
+        assert_eq!(coord.1, 1, "coordinate line wrapped: {coord:?}");
+        assert!(!coord.0.contains("[DXF"));
+
+        let snap = galleys
+            .iter()
+            .find(|(text, _, _)| text == "[DXF PAVEMENT_EDGE · vtx]")
+            .unwrap_or_else(|| panic!("expected clean DXF snap source line; got {galleys:#?}"));
+        assert_eq!(snap.1, 1, "DXF snap source line wrapped: {snap:?}");
+        assert!(
+            snap.2.min.y >= coord.2.max.y - 1.0,
+            "snap line ({:?}) should appear below coordinate line ({:?})",
+            snap.2,
+            coord.2
+        );
+
+        let dist = galleys
+            .iter()
+            .find(|(text, _, _)| text.contains("Horiz") && text.contains("Grade"))
+            .unwrap_or_else(|| panic!("expected distance line; got {galleys:#?}"));
+        assert_eq!(dist.1, 1, "distance line wrapped: {dist:?}");
+
+        for (text, rows, rect) in &galleys {
+            assert_eq!(*rows, 1, "HUD line wrapped unexpectedly: {text:?}");
+            assert!(
+                rect.max.x <= vp_1600.max.x,
+                "HUD text {text:?} ({rect:?}) overflowed viewport {vp_1600:?}"
+            );
+        }
+
+        // Also check compact 1280x720 with large UTM coordinates and explicit unit suffix.
+        let vp_1280 = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(920.0, 640.0));
+        app.cloud.crs.units = "m".into();
+        if let Some(last) = app.measure_points.last_mut() {
+            last.world_xyz = [512345.678, 5289012.345, 678.901];
+        }
+        let compact = run_measure_hud_frames(&mut app, &ctx, [1280.0, 720.0], vp_1280, 2);
+        let utm_coord = compact
+            .iter()
+            .find(|(text, _, _)| text == "E 512345.678 · N 5289012.345 · Z 678.901 m")
+            .unwrap_or_else(|| panic!("expected clean UTM coordinate line; got {compact:#?}"));
+        assert_eq!(utm_coord.1, 1, "UTM coordinate line wrapped: {utm_coord:?}");
+        assert!(utm_coord.2.max.x <= vp_1280.max.x);
+
+        let utm_snap = compact
+            .iter()
+            .find(|(text, _, _)| text == "[DXF PAVEMENT_EDGE · vtx]")
+            .unwrap_or_else(|| panic!("expected clean UTM DXF snap line; got {compact:#?}"));
+        assert_eq!(utm_snap.1, 1, "UTM DXF snap line wrapped: {utm_snap:?}");
+        assert!(utm_snap.2.max.x <= vp_1280.max.x);
     }
 }
