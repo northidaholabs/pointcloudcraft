@@ -169,3 +169,12 @@ features:
     required_terms:
       - "US Survey Feet|us-ft"
       - "CRS|units override"
+
+  - id: "fence_crop_reclassify"
+    pr: "#70"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "fence"
+      - "reclassify|crop"
