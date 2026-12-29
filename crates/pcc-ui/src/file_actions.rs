@@ -251,8 +251,8 @@ impl PccApp {
         let poly_count = doc.polylines.len();
         let point_count = doc.points.len();
         let total = poly_count + point_count;
-        let prev_overlay_polylines = self.overlay_dxf.as_ref().map(|d| d.polylines.clone());
-        let new_overlay_polylines = Some(doc.polylines.clone());
+        let prev_overlay = capture_overlay_snapshot(self.overlay_dxf.as_ref());
+        let new_overlay = capture_overlay_snapshot(Some(&doc));
         let new_feature_ids = collect_doc_feature_ids(&doc);
         self.overlay_dxf = Some(doc);
         self.overlay_hidden_layers.clear();
@@ -260,8 +260,8 @@ impl PccApp {
         self.redo_stack.clear();
         rebase_undo_stack_for_new_overlay(
             &mut self.undo_stack,
-            prev_overlay_polylines.as_deref(),
-            &new_overlay_polylines,
+            &prev_overlay,
+            &new_overlay,
             &new_feature_ids,
         );
         self.refresh_lines();
@@ -560,6 +560,20 @@ fn sanitize_snapshot_active_feature(
     }
 }
 
+struct OverlaySnapshotFields {
+    polylines: Option<Vec<pcc_core::DxfPolyline3d>>,
+    points: Option<Vec<pcc_core::DxfPoint3d>>,
+    header_comment: Option<String>,
+}
+
+fn capture_overlay_snapshot(doc: Option<&DxfDocument>) -> OverlaySnapshotFields {
+    OverlaySnapshotFields {
+        polylines: doc.map(|d| d.polylines.clone()),
+        points: doc.map(|d| d.points.clone()),
+        header_comment: doc.and_then(|d| d.header_comment.clone()),
+    }
+}
+
 fn overlay_polylines_eq(
     a: Option<&[pcc_core::DxfPolyline3d]>,
     b: Option<&[pcc_core::DxfPolyline3d]>,
@@ -576,22 +590,52 @@ fn overlay_polylines_eq(
     }
 }
 
-/// Preserve trailing QA/draft/point undo entries whose `overlay_polylines` match the
-/// previous overlay by rebasing them onto the new overlay and clearing any dangling
-/// `active_feature_id`. Stops at the first snapshot that differs so undo never reverts
-/// across an edit to the discarded overlay.
+fn overlay_points_eq(
+    a: Option<&[pcc_core::DxfPoint3d]>,
+    b: Option<&[pcc_core::DxfPoint3d]>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.layer == y.layer && x.pos == y.pos)
+        }
+        _ => false,
+    }
+}
+
+fn overlay_snapshot_eq(
+    snap: &crate::workspace::UndoSnapshot,
+    expected: &OverlaySnapshotFields,
+) -> bool {
+    overlay_polylines_eq(
+        snap.overlay_polylines.as_deref(),
+        expected.polylines.as_deref(),
+    ) && overlay_points_eq(snap.overlay_points.as_deref(), expected.points.as_deref())
+        && snap.overlay_header_comment == expected.header_comment
+}
+
+/// Preserve trailing QA/draft/point undo entries whose overlay fields (`polylines`,
+/// `points`, `header_comment`) match the previous overlay by rebasing all three fields
+/// onto the new overlay and clearing any dangling `active_feature_id`. Stops at the
+/// first snapshot that differs so undo never reverts across an edit to the discarded
+/// overlay.
 fn rebase_undo_stack_for_new_overlay(
     undo_stack: &mut Vec<crate::workspace::UndoSnapshot>,
-    prev_overlay_polylines: Option<&[pcc_core::DxfPolyline3d]>,
-    new_overlay_polylines: &Option<Vec<pcc_core::DxfPolyline3d>>,
+    prev_overlay: &OverlaySnapshotFields,
+    new_overlay: &OverlaySnapshotFields,
     new_overlay_ids: &std::collections::BTreeSet<String>,
 ) {
     let mut kept_rev = Vec::with_capacity(undo_stack.len());
     for mut snap in undo_stack.drain(..).rev() {
-        if !overlay_polylines_eq(snap.overlay_polylines.as_deref(), prev_overlay_polylines) {
+        if !overlay_snapshot_eq(&snap, prev_overlay) {
             break;
         }
-        snap.overlay_polylines = new_overlay_polylines.clone();
+        snap.overlay_polylines = new_overlay.polylines.clone();
+        snap.overlay_points = new_overlay.points.clone();
+        snap.overlay_header_comment = new_overlay.header_comment.clone();
         sanitize_snapshot_active_feature(&mut snap, new_overlay_ids);
         kept_rev.push(snap);
     }
@@ -882,6 +926,117 @@ mod tests {
             app.overlay_dxf.as_ref().unwrap().polylines[0].layer,
             "NEW_ONLY"
         );
+        assert!(!app.undo());
+
+        drop(std::fs::remove_file(&dxf_path));
+    }
+
+    #[test]
+    fn dropping_dxf_with_points_and_header_comment_preserves_overlay_on_undo() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        let mut old_ov = DxfDocument {
+            header_comment: Some("OLD COMMENT".into()),
+            ..DxfDocument::default()
+        };
+        old_ov
+            .add_polyline(
+                "OLD_LAYER",
+                vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]],
+                false,
+            )
+            .unwrap();
+        old_ov.add_point("OLD_POLE", [o.x + 1.0, o.y, o.z]).unwrap();
+        app.overlay_dxf = Some(old_ov);
+
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Accepted));
+        assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+
+        let dxf_path = unique_temp_path("new_overlay_full_fields.dxf");
+        let mut new_doc = DxfDocument {
+            header_comment: Some("NEW LICENSE COMMENT".into()),
+            ..DxfDocument::default()
+        };
+        new_doc
+            .add_polyline(
+                "NEW_CURB",
+                vec![[o.x + 1.0, o.y, o.z], [o.x + 12.0, o.y, o.z]],
+                false,
+            )
+            .unwrap();
+        new_doc
+            .add_point("NEW_POLE", [o.x + 6.0, o.y + 1.0, o.z])
+            .unwrap();
+        new_doc.write_dxf(&dxf_path).unwrap();
+
+        app.route_dropped_file(dxf_path.clone());
+        let ov_before_undo = app.overlay_dxf.as_ref().unwrap();
+        assert_eq!(ov_before_undo.polylines.len(), 1);
+        assert_eq!(ov_before_undo.points.len(), 1);
+        assert_eq!(ov_before_undo.points[0].layer, "NEW_POLE");
+        assert_eq!(
+            ov_before_undo.header_comment.as_deref(),
+            Some("NEW LICENSE COMMENT")
+        );
+
+        assert!(app.undo());
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        let ov_after_undo = app.overlay_dxf.as_ref().unwrap();
+        assert_eq!(ov_after_undo.polylines.len(), 1);
+        assert_eq!(ov_after_undo.polylines[0].layer, "NEW_CURB");
+        assert_eq!(ov_after_undo.points.len(), 1);
+        assert_eq!(ov_after_undo.points[0].layer, "NEW_POLE");
+        assert_eq!(
+            ov_after_undo.header_comment.as_deref(),
+            Some("NEW LICENSE COMMENT")
+        );
+
+        drop(std::fs::remove_file(&dxf_path));
+    }
+
+    #[test]
+    fn dropping_dxf_stops_rebasing_at_old_overlay_point_edit() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        let mut old_ov = DxfDocument::default();
+        old_ov
+            .add_polyline("OLD_A", vec![[o.x, o.y, o.z], [o.x + 2.0, o.y, o.z]], false)
+            .unwrap();
+        old_ov.add_point("OLD_PT", [o.x + 1.0, o.y, o.z]).unwrap();
+        app.overlay_dxf = Some(old_ov);
+
+        // Action 1: edit an old overlay point (must stop rebasing when swapping DXF).
+        app.apply_point_edit(true, |d| d.add_point("OLD_PT_2", [o.x + 3.0, o.y, o.z]))
+            .unwrap();
+        // Action 2: accept active QA flag (must be preserved & rebased).
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Accepted));
+        assert_eq!(app.undo_stack.len(), 2);
+
+        let dxf_path = unique_temp_path("rebase_drop_old_pt_edit.dxf");
+        let mut new_doc = DxfDocument::default();
+        new_doc
+            .add_polyline(
+                "NEW_ONLY",
+                vec![[o.x, o.y, o.z], [o.x + 8.0, o.y, o.z]],
+                false,
+            )
+            .unwrap();
+        new_doc
+            .add_point("NEW_PT", [o.x + 4.0, o.y + 1.0, o.z])
+            .unwrap();
+        new_doc.write_dxf(&dxf_path).unwrap();
+
+        app.route_dropped_file(dxf_path.clone());
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.undo());
+        assert_eq!(app.qa_queue.counts(), (3, 0, 0));
+        let ov = app.overlay_dxf.as_ref().unwrap();
+        assert_eq!(ov.polylines.len(), 1);
+        assert_eq!(ov.polylines[0].layer, "NEW_ONLY");
+        assert_eq!(ov.points.len(), 1);
+        assert_eq!(ov.points[0].layer, "NEW_PT");
         assert!(!app.undo());
 
         drop(std::fs::remove_file(&dxf_path));
