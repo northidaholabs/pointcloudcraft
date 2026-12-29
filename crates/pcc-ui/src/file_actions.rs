@@ -58,8 +58,8 @@ impl FileDialogState {
 /// Classify a dropped or picked path without touching the filesystem.
 ///
 /// Handles `.pcc.json` (case-insensitive) as `Workspace`, `.dxf` as `DxfOverlay`,
-/// and `.las`, `.laz`, `.ply`, and `.tzf` as `PointCloud`.
-/// `.e57`, plain `.json`, and all other extensions are classified as `Unsupported`.
+/// and `.las`, `.laz`, `.ply`, `.tzf`, and `.e57` as `PointCloud`.
+/// Plain `.json` and all other extensions are classified as `Unsupported`.
 pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return DroppedFileKind::Unsupported;
@@ -75,7 +75,7 @@ pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
         .as_deref()
     {
         Some("dxf") => DroppedFileKind::DxfOverlay,
-        Some("las" | "laz" | "ply" | "tzf") => DroppedFileKind::PointCloud,
+        Some("las" | "laz" | "ply" | "tzf" | "e57") => DroppedFileKind::PointCloud,
         _ => DroppedFileKind::Unsupported,
     }
 }
@@ -150,7 +150,7 @@ impl PccApp {
         ui.menu_button("File", |ui| {
             if ui
                 .button(format!("Open Cloud… ({m}+O)"))
-                .on_hover_text("Open a .laz, .las, .tzf, or .ply point cloud")
+                .on_hover_text("Open a .laz, .las, .tzf, .ply, or .e57 point cloud")
                 .clicked()
             {
                 self.open_file_dialog_async();
@@ -213,6 +213,15 @@ impl PccApp {
 
     pub(crate) fn handle_dropped_files(&mut self, dropped: &[egui::DroppedFile]) {
         if dropped.is_empty() {
+            return;
+        }
+        let readable_paths: Vec<_> = dropped.iter().filter_map(|f| f.path.as_ref()).collect();
+        if readable_paths.len() > 1
+            && readable_paths
+                .iter()
+                .all(|p| classify_dropped_path(p) == DroppedFileKind::PointCloud)
+        {
+            self.handle_dropped_cloud_files(dropped);
             return;
         }
         let Some(path) = dropped.iter().find_map(|file| file.path.clone()) else {
@@ -323,19 +332,10 @@ impl PccApp {
                 }
             }
             DroppedFileKind::Unsupported => {
-                let is_e57 = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("e57"));
-                if is_e57 {
-                    self.status_msg =
-                        "Unsupported file format (.e57 import is not yet installed)".into();
-                } else {
-                    let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                    self.status_msg = format!(
-                        "Unsupported file type: {label} (expected .las, .laz, .ply, .tzf, .dxf, or .pcc.json)"
-                    );
-                }
+                let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                self.status_msg = format!(
+                    "Unsupported file type: {label} (expected .las, .laz, .ply, .tzf, .e57, .dxf, or .pcc.json)"
+                );
             }
         }
     }
@@ -685,6 +685,9 @@ mod tests {
             "cloud.PLY",
             "station.tzf",
             "STATION.TZF",
+            "site.e57",
+            "Site.E57",
+            "/data/scan.E57",
             "/data/sub/cloud.LaZ",
         ];
         for p in clouds {
@@ -712,9 +715,6 @@ mod tests {
         }
 
         for p in [
-            "site.e57",
-            "Site.E57",
-            "/data/scan.E57",
             "notes.txt",
             "data.foo",
             "plain.json",
@@ -1257,7 +1257,7 @@ mod tests {
         );
         assert!(
             app.status_msg
-                .contains("expected .las, .laz, .ply, .tzf, .dxf, or .pcc.json"),
+                .contains("expected .las, .laz, .ply, .tzf, .e57, .dxf, or .pcc.json"),
             "unexpected status: {}",
             app.status_msg
         );
@@ -1477,31 +1477,46 @@ mod tests {
     }
 
     #[test]
-    fn dropping_e57_before_loader_sets_clear_error_and_preserves_cloud_overlay_qa() {
+    fn dropping_e57_routes_to_point_cloud_loader_and_multi_drop_queues_tiles() {
         let mut app = test_app(false);
-        let orig_name = app.cloud.name.clone();
-        let orig_pts = app.cloud.points.len();
-        let mut ov = DxfDocument::default();
-        ov.add_point("POLE", [1.0, 2.0, 3.0]).unwrap();
-        app.overlay_dxf = Some(ov);
-        app.set_active_qa_status_with_undo(QaStatus::Accepted);
-        let orig_counts = app.qa_queue.counts();
-        let orig_undo = app.undo_stack.len();
+        app.route_dropped_file(PathBuf::from("/tmp/pcc_nonexistent_drop_single.e57"));
+        assert!(
+            app.loading.is_some(),
+            "expected .e57 drop to start async cloud load, got status: {}",
+            app.status_msg
+        );
+        if let Some(load) = app.loading.take() {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
 
-        for path in ["site.e57", "SITE.E57", "/tmp/scan.E57"] {
-            app.status_msg.clear();
-            app.route_dropped_file(PathBuf::from(path));
-            assert_eq!(
-                app.status_msg, "Unsupported file format (.e57 import is not yet installed)",
-                "unexpected status for {path}"
-            );
-            assert!(!app.status_msg.contains("PR "));
-            assert!(app.loading.is_none());
-            assert_eq!(app.cloud.name, orig_name);
-            assert_eq!(app.cloud.points.len(), orig_pts);
-            assert_eq!(app.overlay_dxf.as_ref().unwrap().points.len(), 1);
-            assert_eq!(app.qa_queue.counts(), orig_counts);
-            assert_eq!(app.undo_stack.len(), orig_undo);
+        let mut app_multi = test_app(false);
+        let dropped = vec![
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_nonexistent_tile_1.e57")),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_nonexistent_tile_2.laz")),
+                ..Default::default()
+            },
+        ];
+        app_multi.handle_dropped_files(&dropped);
+        assert!(
+            app_multi.loading.is_some(),
+            "expected multi-cloud drop to start loading first tile, got status: {}",
+            app_multi.status_msg
+        );
+        assert_eq!(
+            app_multi.tiles.pending_append_paths,
+            vec![PathBuf::from("/tmp/pcc_nonexistent_tile_2.laz")]
+        );
+        assert!(
+            app_multi.status_msg.contains("queued to append"),
+            "expected queued append message, got: {}",
+            app_multi.status_msg
+        );
+        if let Some(load) = app_multi.loading.take() {
+            load.cancel.store(true, Ordering::Relaxed);
         }
     }
 
