@@ -2,11 +2,6 @@
 
 All notable changes to PointCloudCraft are documented in this file.
 
-## [Unreleased]
-
-### Fixed
-- **GUI CLI flags (`--version`/`-V`, `--help`/`-h`, unknown flags)**: `pointcloudcraft --version`/`-V`, `--help`/`-h`, and invalid CLI flags now print version/usage or a usage error and exit cleanly (0 for version/help, 2 for invalid flags) instead of launching the GUI window.
-
 ## [1.0.0] - 2026-12-29
 
 ### Added
@@ -33,6 +28,10 @@ All notable changes to PointCloudCraft are documented in this file.
 - **Packaging & registry distribution**: WinGet 1.6.0 manifests (`v0.6.0`), MCP `server.json`, `smithery.yaml`, GHCR Dockerfile (`ubuntu:26.04`), and Official MCP Registry publish workflow (#44, #49, #50, #51).
 
 ### Fixed
+- **Windows contour DXF export (`os error 5` / `Access is denied`)**: open the staged contour DXF temp file with write access (`OpenOptions::new().write(true)`) before `sync_all()` so Windows `FlushFileBuffers` succeeds during `pcc surface` / LandXML+DXF export.
+- **Measure (`M`) DXF-snap readout wrapping**: prevent the Measure (`M`) DXF-snap readout from wrapping mid-token (#77).
+- **QA flag card reason on reclassify**: update the QA flag card reason when `reclassify_qa_flag` changes a flag's classification (#76).
+- **GUI CLI flags (`--version`/`-V`, `--help`/`-h`, unknown flags)**: `pointcloudcraft --version`/`-V`, `--help`/`-h`, and invalid CLI flags now print version/usage or a usage error and exit cleanly (0 for version/help, 2 for invalid flags) instead of launching the GUI window (#75).
 - **2D profile `class_mask` filtering**: respects active ASPRS class visibility mask in 2D cross-section sampling and cache keys (#53).
 
 ## [0.6.0] - 2026-12-27
