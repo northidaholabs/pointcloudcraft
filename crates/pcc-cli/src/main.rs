@@ -377,7 +377,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_measure",
-                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, and cloud-to-DXF offset (pass p1+p2, points array, nearest_dxf_from + optional layer, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
+                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, cloud-to-DXF offset, and 2D cross-section profile DXF overlay/measurement (pass p1+p2, points array, nearest_dxf_from + optional layer, profile_slice / profile_p1+profile_p2 / snap_dxf / clear_profile_measure, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -395,7 +395,12 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "show_in_ui": { "type": "boolean", "description": "Show nearest_dxf_from segment in the live UI (default true)" },
                                 "clear_first": { "type": "boolean", "description": "Clear existing measure points before adding nearest_dxf_from (default false)" },
                                 "set_ui_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
-                                "clear": { "type": "boolean" }
+                                "clear": { "type": "boolean" },
+                                "profile_slice": { "type": "boolean", "description": "Inspect/measure inside the active 2D cross-section profile DXF overlay" },
+                                "profile_p1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "First [cross, z] point in active 2D profile" },
+                                "profile_p2": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "Second [cross, z] point in active 2D profile" },
+                                "snap_dxf": { "type": "boolean", "description": "Snap profile_p1/profile_p2 to nearest DXF piercing/vertex marker within tight tolerance when DXF overlay is enabled (default true)" },
+                                "clear_profile_measure": { "type": "boolean", "description": "Clear 2D profile measurement points" }
                             }
                         }
                     },

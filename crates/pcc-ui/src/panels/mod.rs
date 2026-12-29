@@ -6,6 +6,7 @@ pub(crate) mod inline_edit;
 pub(crate) mod inline_edit_rpc;
 mod lens;
 pub(crate) mod mcp_connect;
+mod profile_dxf_panel;
 mod profile_pane;
 pub(crate) mod quick_controls;
 mod review;

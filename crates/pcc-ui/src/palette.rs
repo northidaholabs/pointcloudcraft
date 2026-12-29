@@ -227,6 +227,7 @@ impl PccApp {
             self.camera
                 .fit_bounds(demo.bounds.min_local, demo.bounds.max_local);
             self.profile_center_x = 0.0;
+            self.profile_measure.clear_for_new_cloud();
             self.profile_sync_3d = false;
             self.slice = SliceBox {
                 enabled: self.show_slicer,

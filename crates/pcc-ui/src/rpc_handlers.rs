@@ -97,6 +97,11 @@ impl PccApp {
                     "qa_flags": self.qa_queue.flags,
                 });
                 if let Some(m) = state.as_object_mut() {
+                    m.insert("slice_min".into(), json!(self.slice.min));
+                    m.insert("slice_max".into(), json!(self.slice.max));
+                    let hc = self.cloud.has_classifications;
+                    m.insert("has_classifications".into(), json!(hc));
+                    self.extend_state_with_profile_measure(m);
                     self.extend_state_with_practitioner_fx(m);
                 }
                 ok(state)
