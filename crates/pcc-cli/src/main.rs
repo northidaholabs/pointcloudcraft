@@ -285,7 +285,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "properties": {
                                 "lens": { "type": "string" },
                                 "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min <= max - 0.02 and max <= 1.0" },
-                                "intensity_colormap": { "type": "string", "enum": ["grayscale", "paint", "ironbow"], "description": "GPU intensity colormap ramp" },
+                                "intensity_colormap": { "type": "string", "enum": ["grayscale", "paint", "ironbow"], "description": "GPU intensity colormap ramp ('paint' defaults intensity_range to [0.20, 0.72] and edl to false unless overridden)" },
                                 "edl": { "type": "boolean", "description": "Enable/disable Eye-Dome Lighting" },
                                 "point_size": { "type": "number", "description": "Manual point size in logical pixels (1.0-8.0)" },
                                 "auto_point_size": { "type": "boolean", "description": "Enable/disable zoom-adaptive point sizing" },

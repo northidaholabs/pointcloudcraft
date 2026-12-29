@@ -232,6 +232,9 @@ impl PccApp {
             self.undo_stack.clear();
             self.redo_stack.clear();
             self.camera.orthographic = false;
+            self.highlight_class = None;
+            self.intensity_range = [0.0, 1.0];
+            self.edl_enabled = true;
             self.practitioner_fx = Default::default();
             self.class_counts = compute_class_counts(&demo.points);
             self.cloud = demo;
@@ -384,6 +387,9 @@ mod tests {
         });
         app.push_undo_snapshot();
         app.camera.orthographic = true;
+        app.highlight_class = Some(15);
+        app.intensity_range = [0.2, 0.72];
+        app.edl_enabled = false;
         app.practitioner_fx.intensity_colormap = pcc_render::IntensityColormap::Ironbow;
         app.practitioner_fx.hide_sor_outliers = true;
 
@@ -394,6 +400,9 @@ mod tests {
         assert!(app.undo_stack.is_empty());
         assert!(app.redo_stack.is_empty());
         assert!(!app.camera.orthographic);
+        assert!(app.highlight_class.is_none());
+        assert_eq!(app.intensity_range, [0.0, 1.0]);
+        assert!(app.edl_enabled);
         assert_eq!(
             app.practitioner_fx.intensity_colormap,
             pcc_render::IntensityColormap::Grayscale

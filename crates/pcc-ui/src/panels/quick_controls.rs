@@ -151,7 +151,7 @@ impl PccApp {
                 .range(0.0..=min_cap)
                 .speed(0.01)
                 .fixed_decimals(2)
-                .prefix("Int "),
+                .prefix("Min "),
         )
         .on_hover_text("Clip low intensity floor to suppress dark asphalt noise");
         let max_floor = (self.intensity_range[0] + 0.02).min(1.0);
@@ -160,7 +160,7 @@ impl PccApp {
                 .range(max_floor..=1.0)
                 .speed(0.01)
                 .fixed_decimals(2)
-                .prefix("–"),
+                .prefix("Max "),
         )
         .on_hover_text("Upper intensity ceiling for contrast stretch");
 

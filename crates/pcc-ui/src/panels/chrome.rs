@@ -573,6 +573,18 @@ impl PccApp {
                             .small()
                             .color(theme::TEXT_MUTED),
                         );
+                        if let Some(hash) =
+                            self.cloud.input_sha256.as_deref().filter(|s| !s.is_empty())
+                        {
+                            ui.separator();
+                            let short: String = hash.chars().take(8).collect();
+                            ui.label(
+                                egui::RichText::new(format!("SHA256: {short}"))
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .on_hover_text(format!("Input file SHA-256: {hash}"));
+                        }
                     });
                 });
             });

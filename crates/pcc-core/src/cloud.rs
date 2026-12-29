@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 static NEXT_CLOUD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -13,7 +14,6 @@ static NEXT_CLOUD_ID: AtomicU64 = AtomicU64::new(1);
 pub fn next_cloud_id() -> u64 {
     NEXT_CLOUD_ID.fetch_add(1, Ordering::Relaxed)
 }
-use std::sync::Arc;
 
 /// GPU-ready packed point vertex (20 bytes, 17% smaller than 24 B with zero precision loss).
 /// Coordinates are camera-relative f32 shifted by `PointCloud::origin_world` (f64)
