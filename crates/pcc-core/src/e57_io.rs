@@ -619,6 +619,7 @@ pub fn load_e57_path(path: &Path, cancel: &AtomicBool) -> Result<PointCloud> {
             return Err(PccError::InvalidData(ERR_ZERO_VALID_POINTS.into()));
         }
         Ok(PointCloud {
+            id: crate::next_cloud_id(),
             source_path: Some(path.to_path_buf()),
             input_sha256: None,
             name: opened.name,
