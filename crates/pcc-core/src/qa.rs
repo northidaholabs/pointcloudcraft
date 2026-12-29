@@ -204,6 +204,18 @@ pub struct Receipt {
     pub license_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_tiles: Vec<ReceiptTileInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_point_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_mask: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_sha256: Option<String>,
 }
 
 /// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
@@ -281,32 +293,31 @@ impl Receipt {
         } else {
             "manual-local"
         };
-        Self::build_and_write_inner(
+        let receipt = Self::build_from_cloud_inner(
             cloud,
             output_dxf,
             qa,
-            receipt_path,
             model,
             None,
             None,
             input_tiles,
-        )
+        )?;
+        receipt.write_json_atomic(receipt_path)?;
+        Ok(receipt)
     }
 
-    pub fn build_and_write_with_model_and_license(
+    pub(crate) fn build_from_cloud(
         cloud: &PointCloud,
         output_dxf: &Path,
         qa: &QaQueue,
-        receipt_path: &Path,
         model_version: &str,
         licensed_to: Option<&str>,
         license_id: Option<&str>,
     ) -> Result<Self> {
-        Self::build_and_write_inner(
+        Self::build_from_cloud_inner(
             cloud,
             output_dxf,
             qa,
-            receipt_path,
             model_version,
             licensed_to,
             license_id,
@@ -315,11 +326,10 @@ impl Receipt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_and_write_inner(
+    fn build_from_cloud_inner(
         cloud: &PointCloud,
         output_dxf: &Path,
         qa: &QaQueue,
-        receipt_path: &Path,
         model_version: &str,
         licensed_to: Option<&str>,
         license_id: Option<&str>,
@@ -345,7 +355,7 @@ impl Receipt {
             })
             .collect();
 
-        let receipt = Self {
+        Ok(Self {
             tool: "PointCloudCraft".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             model_version: model_version.to_string(),
@@ -371,9 +381,38 @@ impl Receipt {
             licensed_to: licensed_to.map(str::to_string),
             license_id: license_id.map(str::to_string),
             input_tiles: input_tiles.to_vec(),
-        };
-        let json = serde_json::to_string_pretty(&receipt)?;
-        crate::write_bytes_atomic(receipt_path, json.as_bytes())?;
+            export_format: None,
+            exported_point_count: None,
+            export_scope: None,
+            class_mask: None,
+            overlay_source_file: None,
+            overlay_sha256: None,
+        })
+    }
+
+    pub(crate) fn write_json_atomic(&self, receipt_path: &Path) -> Result<()> {
+        let json = serde_json::to_string_pretty(self)?;
+        crate::write_bytes_atomic(receipt_path, json.as_bytes())
+    }
+
+    pub fn build_and_write_with_model_and_license(
+        cloud: &PointCloud,
+        output_dxf: &Path,
+        qa: &QaQueue,
+        receipt_path: &Path,
+        model_version: &str,
+        licensed_to: Option<&str>,
+        license_id: Option<&str>,
+    ) -> Result<Self> {
+        let receipt = Self::build_from_cloud(
+            cloud,
+            output_dxf,
+            qa,
+            model_version,
+            licensed_to,
+            license_id,
+        )?;
+        receipt.write_json_atomic(receipt_path)?;
         Ok(receipt)
     }
 

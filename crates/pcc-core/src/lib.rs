@@ -77,8 +77,10 @@ pub use edit::{
     reclassify_point, reclassify_qa_flag, split_polyline_at_vertex,
 };
 pub use export::{
-    export_cloud_las_laz, export_geojson, export_survey_csv, receipt_path_for_export,
-    write_export_receipt, CsvCoordOrder, SurveyExportFormat,
+    export_cloud_las_laz, export_geojson, export_scope_for_cloud, export_survey_csv,
+    receipt_path_for_export, validate_export_path, write_export_receipt,
+    write_export_receipt_with_meta, CsvCoordOrder, ExportReceiptMeta, SurveyExportFormat,
+    DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
 pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,

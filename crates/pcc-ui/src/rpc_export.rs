@@ -1,6 +1,9 @@
 use crate::PccApp;
 use eframe::egui;
-use pcc_core::{receipt_path_for_export, Receipt, SurveyExportFormat};
+use pcc_core::{
+    validate_export_path as core_validate_export_path, Receipt, SurveyExportFormat,
+    DEFAULT_INCLUDE_POLYLINE_VERTICES,
+};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -15,44 +18,9 @@ struct PreparedRpcExport {
     include_polyline_vertices: bool,
 }
 
-fn is_symlink_path(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-}
-
-/// Validate an RPC/MCP `pcc.export_survey` destination path before any disk write:
-/// - rejects empty/whitespace-only paths and control characters (`\n`, `\r`, `\0`, etc.),
-/// - rejects mismatched file extensions for the requested format (case-insensitive),
-/// - rejects symlinks at the target path, companion receipt path, or immediate parent dir.
 fn validate_export_path(path_str: &str, fmt: SurveyExportFormat) -> Result<PathBuf, String> {
-    if path_str.trim().is_empty() {
-        return Err("Invalid params: 'path' cannot be empty".into());
-    }
-    if path_str.chars().any(|c| c.is_control()) {
-        return Err("Invalid params: 'path' must not contain control characters".into());
-    }
-    let out_path = PathBuf::from(path_str);
-    if !fmt.matches_extension(&out_path) {
-        return Err(format!(
-            "Invalid params: format '{}' requires file extension {}",
-            fmt.as_str(),
-            fmt.expected_extensions()
-        ));
-    }
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() && is_symlink_path(parent) {
-            return Err(
-                "Invalid params: refusing to export through a symlink parent directory".into(),
-            );
-        }
-    }
-    if is_symlink_path(&out_path) {
-        return Err("Invalid params: refusing to overwrite a symlink target".into());
-    }
-    let rec_path = receipt_path_for_export(&out_path);
-    if is_symlink_path(&rec_path) {
-        return Err("Invalid params: refusing to write receipt through a symlink".into());
-    }
-    Ok(out_path)
+    core_validate_export_path(Path::new(path_str), fmt)
+        .map_err(|e| format!("Invalid params: {}", e))
 }
 
 fn rpc_err_json(id: Value, code: i32, msg: &str) -> Value {
@@ -133,9 +101,12 @@ impl PccApp {
             .map_err(|e| rpc_err_json(id.clone(), -32602, &e))?;
         let apply_class_mask = parse_opt_bool("apply_class_mask", true)
             .map_err(|e| rpc_err_json(id.clone(), -32602, &e))?;
-        // Default matches GUI export (`true`) so polyline vertices are included unless opted out.
-        let include_polyline_vertices = parse_opt_bool("include_polyline_vertices", true)
-            .map_err(|e| rpc_err_json(id.clone(), -32602, &e))?;
+        // Default matches GUI and CLI export (`true`) so polyline vertices are included unless opted out.
+        let include_polyline_vertices = parse_opt_bool(
+            "include_polyline_vertices",
+            DEFAULT_INCLUDE_POLYLINE_VERTICES,
+        )
+        .map_err(|e| rpc_err_json(id.clone(), -32602, &e))?;
 
         let class_mask = if apply_class_mask {
             self.class_mask
@@ -298,7 +269,7 @@ impl PccApp {
 mod tests {
     use super::*;
     use crate::test_app;
-    use pcc_core::{DxfDocument, PointCloud};
+    use pcc_core::{receipt_path_for_export, DxfDocument, PointCloud};
 
     fn tmp_out(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -594,5 +565,77 @@ mod tests {
 
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&rec);
+    }
+
+    #[test]
+    fn rpc_export_default_csv_matches_cli_default_and_masked_laz_receipt() {
+        let mut app = test_app(false);
+        app.cloud = PointCloud::demo_corridor();
+        app.cloud.is_demo = false;
+        app.qa_queue = pcc_core::QaQueue::default();
+
+        // Same overlay as CLI E2E test: 1 point + 1 closed 3-vertex polyline => 4 CSV rows by default.
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [2_450_125.0, 1_980_655.0, 2_150.5])
+            .unwrap();
+        ov.add_polyline(
+            "BLDG",
+            vec![
+                [2_450_123.0, 1_980_654.0, 2_150.0],
+                [2_450_128.0, 1_980_654.0, 2_150.0],
+                [2_450_128.0, 1_980_659.0, 2_150.0],
+            ],
+            true,
+        )
+        .unwrap();
+        app.overlay_dxf = Some(ov);
+
+        let csv_out = tmp_out("cli_parity.csv");
+        let csv_resp = app
+            .handle_control_rpc(
+                json!(201),
+                "pcc.export_survey",
+                &json!({"format": "csv_pnezd", "path": csv_out.to_string_lossy()}),
+            )
+            .unwrap();
+        assert_eq!(csv_resp["result"]["exported"], true);
+        let ref_csv = tmp_out("ref_parity.csv");
+        let expected_cli_default_rows = pcc_core::export_survey_csv(
+            app.overlay_dxf.as_ref().unwrap(),
+            &ref_csv,
+            pcc_core::CsvCoordOrder::Pnezd,
+            DEFAULT_INCLUDE_POLYLINE_VERTICES,
+        )
+        .unwrap();
+        assert_eq!(expected_cli_default_rows, 4);
+        assert_eq!(
+            csv_resp["result"]["count"].as_u64(),
+            Some(expected_cli_default_rows as u64)
+        );
+        let _ = std::fs::remove_file(&ref_csv);
+        let _ = std::fs::remove_file(&csv_out);
+        let _ = std::fs::remove_file(receipt_path_for_export(&csv_out));
+
+        // Class-masked LAZ receipt must record actual exported count, not full cloud count.
+        let full_count = app.cloud.points.len();
+        app.class_mask = 1u32 << 2; // Ground only
+        let laz_out = tmp_out("masked_rpc.laz");
+        let laz_resp = app
+            .handle_control_rpc(
+                json!(202),
+                "pcc.export_survey",
+                &json!({"format": "laz", "path": laz_out.to_string_lossy(), "apply_class_mask": true}),
+            )
+            .unwrap();
+        assert_eq!(laz_resp["result"]["exported"], true);
+        let exported = laz_resp["result"]["count"].as_u64().unwrap() as usize;
+        assert!(exported > 0 && exported < full_count);
+        let rec_path = PathBuf::from(laz_resp["result"]["receipt_path"].as_str().unwrap());
+        let rec = Receipt::verify_file_for_dxf(&rec_path, &laz_out).unwrap();
+        assert_eq!(rec.exported_point_count, Some(exported));
+        assert_eq!(rec.export_scope.as_deref(), Some("class_masked"));
+        assert_eq!(rec.class_mask, Some(1u32 << 2));
+        let _ = std::fs::remove_file(&laz_out);
+        let _ = std::fs::remove_file(&rec_path);
     }
 }

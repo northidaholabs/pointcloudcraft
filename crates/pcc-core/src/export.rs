@@ -1,9 +1,15 @@
 use crate::{CrsInfo, DxfDocument, PccError, PointCloud, QaQueue, Receipt, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Default for CSV `include_polyline_vertices` across CLI, RPC, GUI, and MCP.
+pub const DEFAULT_INCLUDE_POLYLINE_VERTICES: bool = true;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Coordinate column order for survey point CSV exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +147,59 @@ pub fn receipt_path_for_export(out_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<()> {
+fn is_symlink_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Validate a survey export destination path before any disk write:
+/// - rejects empty/whitespace-only paths and control characters (`\n`, `\r`, `\0`, etc.),
+/// - rejects mismatched file extensions for the requested format (case-insensitive),
+/// - rejects symlinks at the target path, companion receipt path, or immediate parent dir.
+pub fn validate_export_path(out_path: &Path, fmt: SurveyExportFormat) -> Result<PathBuf> {
+    let raw = out_path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(PccError::InvalidData("'path' cannot be empty".into()));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(PccError::InvalidData(
+            "'path' must not contain control characters".into(),
+        ));
+    }
+    if !fmt.matches_extension(out_path) {
+        return Err(PccError::InvalidData(format!(
+            "format '{}' requires file extension {}",
+            fmt.as_str(),
+            fmt.expected_extensions()
+        )));
+    }
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() && is_symlink_path(parent) {
+            return Err(PccError::InvalidData(
+                "refusing to export through a symlink parent directory".into(),
+            ));
+        }
+    }
+    if is_symlink_path(out_path) {
+        return Err(PccError::InvalidData(
+            "refusing to overwrite a symlink target".into(),
+        ));
+    }
+    let rec_path = receipt_path_for_export(out_path);
+    if is_symlink_path(&rec_path) {
+        return Err(PccError::InvalidData(
+            "refusing to write receipt through a symlink".into(),
+        ));
+    }
+    Ok(out_path.to_path_buf())
+}
+
+pub(crate) fn remove_tmp_best_effort(tmp_path: &Path) {
+    if std::fs::remove_file(tmp_path).is_err() {
+        // Best-effort cleanup of incomplete sibling temp file.
+    }
+}
+
+pub(crate) fn create_sibling_tmp(out_path: &Path) -> Result<(PathBuf, File)> {
     let parent = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -150,30 +208,75 @@ fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("export");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), nanos));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        if std::fs::remove_file(&tmp_path).is_err() {
-            // Best-effort cleanup of incomplete temp file.
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{}.tmp-{}-{}", fname, std::process::id(), seq));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
-        return Err(err.into());
     }
-    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
-        if std::fs::remove_file(&tmp_path).is_err() {
-            // Best-effort cleanup of temp file after failed rename.
-        }
+    Err(PccError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Unable to allocate unique sibling temp file for atomic export",
+    )))
+}
+
+pub(crate) fn rename_or_cleanup(tmp_path: &Path, out_path: &Path) -> Result<()> {
+    if let Err(err) = std::fs::rename(tmp_path, out_path) {
+        remove_tmp_best_effort(tmp_path);
         return Err(err.into());
     }
     Ok(())
+}
+
+pub(crate) fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<()> {
+    let (tmp_path, mut file) = create_sibling_tmp(out_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        remove_tmp_best_effort(&tmp_path);
+        return Err(err.into());
+    }
+    rename_or_cleanup(&tmp_path, out_path)
+}
+
+/// Optional provenance metadata attached to a survey export `receipt.json`.
+#[derive(Debug, Clone, Default)]
+pub struct ExportReceiptMeta {
+    pub format: Option<SurveyExportFormat>,
+    /// Actual number of exported points (for LAS/LAZ exports, NOT the unfiltered cloud count).
+    pub exported_point_count: Option<usize>,
+    /// Human/machine-readable export scope (e.g. `full_cloud`, `class_masked`, `sliced`, `overlay_dxf`).
+    pub export_scope: Option<String>,
+    /// ASPRS class bitmask when a LAS/LAZ export applied a non-default mask.
+    pub class_mask: Option<u32>,
+    /// Source DXF overlay path when vector exports read an external `--dxf` file.
+    pub overlay_source_path: Option<PathBuf>,
+    /// SHA-256 hex digest of the external `--dxf` overlay file.
+    pub overlay_sha256: Option<String>,
+}
+
+/// Return the canonical `export_scope` label for a LAS/LAZ point cloud export.
+pub fn export_scope_for_cloud(
+    class_mask: u32,
+    slice_bounds: Option<([f32; 3], [f32; 3])>,
+) -> &'static str {
+    match (class_mask != u32::MAX, slice_bounds.is_some()) {
+        (false, false) => "full_cloud",
+        (true, false) => "class_masked",
+        (false, true) => "sliced",
+        (true, true) => "class_masked+sliced",
+    }
 }
 
 /// Write a SHA-256 `receipt.json` provenance record alongside an exported deliverable.
@@ -183,7 +286,41 @@ pub fn write_export_receipt(
     qa: &QaQueue,
     receipt_path: &Path,
 ) -> Result<Receipt> {
-    Receipt::build_and_write(cloud, out_path, qa, receipt_path)
+    write_export_receipt_with_meta(
+        cloud,
+        out_path,
+        qa,
+        receipt_path,
+        &ExportReceiptMeta::default(),
+    )
+}
+
+/// Write a SHA-256 `receipt.json` provenance record with explicit export scope, point count,
+/// class mask, and optional overlay source provenance.
+pub fn write_export_receipt_with_meta(
+    cloud: &PointCloud,
+    out_path: &Path,
+    qa: &QaQueue,
+    receipt_path: &Path,
+    meta: &ExportReceiptMeta,
+) -> Result<Receipt> {
+    let model = if cloud.is_demo {
+        "demo-synthetic"
+    } else {
+        "manual-local"
+    };
+    let mut receipt = Receipt::build_from_cloud(cloud, out_path, qa, model, None, None)?;
+    receipt.export_format = meta.format.map(|f| f.as_str().to_string());
+    receipt.exported_point_count = meta.exported_point_count;
+    receipt.export_scope = meta.export_scope.clone();
+    receipt.class_mask = meta.class_mask;
+    receipt.overlay_source_file = meta
+        .overlay_source_path
+        .as_ref()
+        .map(|p| p.display().to_string());
+    receipt.overlay_sha256 = meta.overlay_sha256.clone();
+    receipt.write_json_atomic(receipt_path)?;
+    Ok(receipt)
 }
 
 fn validate_finite_xyz(coords: [f64; 3], context: &str) -> Result<()> {
@@ -235,9 +372,110 @@ fn point_matches_filters(
     true
 }
 
+fn extract_epsg_code(label: &str) -> Option<u32> {
+    let upper = label.to_ascii_uppercase();
+    let idx = upper.find("EPSG:")?;
+    let digits: String = label[idx + 5..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let code = digits.parse::<u32>().ok()?;
+    (code > 0).then_some(code)
+}
+
+fn wkt_unit_clause(units: &str) -> &'static str {
+    match units.trim().to_ascii_lowercase().as_str() {
+        "us-ft" | "ftus" | "foot_us" => r#"UNIT["US survey foot",0.3048006096012192]"#,
+        "ft" | "foot" | "feet" => r#"UNIT["foot",0.3048]"#,
+        "m" | "meter" | "meters" | "metre" | "metres" => r#"UNIT["metre",1]"#,
+        _ => "",
+    }
+}
+
+/// Build an OGC WKT CRS string for LAS 1.4 export from `CrsInfo`.
+/// Prefers `crs.wkt` when present; otherwise emits a minimal `PROJCS` (with `AUTHORITY["EPSG",...]`)
+/// for EPSG-tagged labels or `LOCAL_CS` for non-EPSG labels so CRS metadata is never silently dropped.
+fn build_crs_wkt(crs: &CrsInfo) -> Option<String> {
+    if let Some(wkt) = &crs.wkt {
+        let trimmed = wkt.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let label = crs.label.trim();
+    if label.is_empty()
+        || label.eq_ignore_ascii_case("unknown")
+        || label.eq_ignore_ascii_case("local / unknown")
+        || label.eq_ignore_ascii_case("local / unknown crs")
+    {
+        return None;
+    }
+    let esc_label = label.replace('"', "'");
+    let unit_wkt = wkt_unit_clause(&crs.units);
+    if let Some(epsg) = extract_epsg_code(label) {
+        if unit_wkt.is_empty() {
+            Some(format!(
+                r#"PROJCS["{}",AUTHORITY["EPSG","{}"]]"#,
+                esc_label, epsg
+            ))
+        } else {
+            Some(format!(
+                r#"PROJCS["{}",{},AUTHORITY["EPSG","{}"]]"#,
+                esc_label, unit_wkt, epsg
+            ))
+        }
+    } else if unit_wkt.is_empty() {
+        Some(format!(r#"LOCAL_CS["{}"]"#, esc_label))
+    } else {
+        Some(format!(r#"LOCAL_CS["{}",{}]"#, esc_label, unit_wkt))
+    }
+}
+
+fn write_las_laz_atomic<I>(out_path: &Path, header: las::Header, points: I) -> Result<usize>
+where
+    I: Iterator<Item = Result<las::Point>>,
+{
+    let (tmp_path, file) = create_sibling_tmp(out_path)?;
+    // Use `las::Writer::new` (not `from_path`) because `from_path` overrides `is_compressed`
+    // from the temp file's `.tmp-*` extension instead of respecting `header.point_format()`.
+    let mut writer = match las::Writer::new(BufWriter::new(file), header) {
+        Ok(w) => w,
+        Err(err) => {
+            remove_tmp_best_effort(&tmp_path);
+            return Err(err.into());
+        }
+    };
+    let write_res = (|| -> Result<usize> {
+        let mut written = 0usize;
+        for pt_res in points {
+            writer.write_point(pt_res?)?;
+            written += 1;
+        }
+        Ok(written)
+    })();
+    let close_res = writer.close();
+    drop(writer);
+    let written = match write_res {
+        Ok(n) => n,
+        Err(err) => {
+            remove_tmp_best_effort(&tmp_path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = close_res {
+        remove_tmp_best_effort(&tmp_path);
+        return Err(err.into());
+    }
+    rename_or_cleanup(&tmp_path, out_path)?;
+    Ok(written)
+}
+
 /// Export visible/classified/cropped points from `cloud` to a `.las` or compressed `.laz` file
 /// in full `f64` world coordinates (`origin_world + local`), preserving RGB (scaled to 16-bit),
-/// raw intensity, and current ASPRS classification.
+/// raw intensity, and current ASPRS classification. Writes via a sibling temp file + atomic rename.
 pub fn export_cloud_las_laz(
     cloud: &PointCloud,
     out_path: &Path,
@@ -323,42 +561,45 @@ pub fn export_cloud_las_laz(
         },
     };
     builder.generating_software = "PointCloudCraft".to_string();
+    // LAS 1.4 extended point formats (6/7) require global_encoding bit 4 (WKT CRS).
+    builder.has_wkt_crs = true;
 
-    if let Some(wkt) = &cloud.crs.wkt {
-        let trimmed = wkt.trim();
-        if !trimmed.is_empty() && trimmed.len() < u16::MAX as usize {
-            let mut data = Vec::with_capacity(trimmed.len() + 1);
-            data.extend_from_slice(trimmed.as_bytes());
-            data.push(0);
-            builder.evlrs.push(las::Vlr {
-                user_id: "LASF_Projection".to_string(),
-                record_id: 2112,
-                description: "OGC WKT".to_string(),
-                data,
-            });
+    if let Some(wkt) = build_crs_wkt(&cloud.crs) {
+        let mut data = Vec::with_capacity(wkt.len() + 1);
+        data.extend_from_slice(wkt.as_bytes());
+        data.push(0);
+        let vlr = las::Vlr {
+            user_id: "LASF_Projection".to_string(),
+            record_id: 2112,
+            description: "OGC WKT".to_string(),
+            data,
+        };
+        if vlr.data.len() > u16::MAX as usize {
+            builder.evlrs.push(vlr);
+        } else {
+            builder.vlrs.push(vlr);
         }
     }
 
     let header = builder.into_header()?;
-    let mut writer = las::Writer::from_path(out_path, header)?;
-    let write_res = (|| -> Result<usize> {
-        let mut written = 0usize;
-        for pt in cloud.points.iter() {
+    let has_rgb = cloud.has_rgb;
+    let pts = cloud
+        .points
+        .iter()
+        .filter(|pt| point_matches_filters(pt.pos, pt.classification(), class_mask, slice_bounds))
+        .map(|pt| -> Result<las::Point> {
             let cls = pt.classification();
-            if !point_matches_filters(pt.pos, cls, class_mask, slice_bounds) {
-                continue;
-            }
             let (classification, is_overlap) = if cls == 12 {
                 (las::point::Classification::Unclassified, true)
             } else {
                 (las::point::Classification::new(cls)?, false)
             };
-            let color = cloud.has_rgb.then(|| las::Color {
+            let color = has_rgb.then(|| las::Color {
                 red: u16::from(pt.rgba[0]) * 257,
                 green: u16::from(pt.rgba[1]) * 257,
                 blue: u16::from(pt.rgba[2]) * 257,
             });
-            writer.write_point(las::Point {
+            Ok(las::Point {
                 x: origin.x + pt.pos[0] as f64,
                 y: origin.y + pt.pos[1] as f64,
                 z: origin.z + pt.pos[2] as f64,
@@ -368,15 +609,9 @@ pub fn export_cloud_las_laz(
                 gps_time: Some(0.0),
                 color,
                 ..Default::default()
-            })?;
-            written += 1;
-        }
-        Ok(written)
-    })();
-    let close_res = writer.close();
-    let written = write_res?;
-    close_res?;
-    Ok(written)
+            })
+        });
+    write_las_laz_atomic(out_path, header, pts)
 }
 
 fn csv_escape(field: &str) -> String {
@@ -904,5 +1139,165 @@ mod tests {
         let distinct: std::collections::BTreeSet<_> =
             [laz, las, csv, gj, dxf, bare].into_iter().collect();
         assert_eq!(distinct.len(), 6);
+    }
+
+    #[test]
+    fn las_export_failure_preserves_existing_file() {
+        let dir = unique_tmp("atomic_las_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("deliverable.laz");
+        let sentinel = b"EXISTING_VALID_DELIVERABLE_BYTES";
+        std::fs::write(&out, sentinel).unwrap();
+
+        let cloud = make_state_plane_cloud();
+
+        // 1. Pre-write failure (zero matching points) preserves existing file.
+        assert!(export_cloud_las_laz(&cloud, &out, 0, None).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+
+        // 2. Mid-write failure after creating sibling temp file & writing real bytes preserves
+        //    existing deliverable and leaves zero `.tmp-*` files behind.
+        let mut builder = las::Builder::from((1, 4));
+        let mut fmt = las::point::Format::new(6).unwrap();
+        fmt.is_compressed = true;
+        builder.point_format = fmt;
+        builder.has_wkt_crs = true;
+        let header = builder.into_header().unwrap();
+        let failing_pts = vec![
+            Ok(las::Point {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+                gps_time: Some(0.0),
+                ..Default::default()
+            }),
+            Err(PccError::InvalidData("simulated mid-write failure".into())),
+        ];
+        assert!(write_las_laz_atomic(&out, header, failing_pts.into_iter()).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+
+        // 3. DXF write failure (invalid layer name) also preserves existing DXF file.
+        let dxf_out = dir.join("deliverable.dxf");
+        std::fs::write(&dxf_out, sentinel).unwrap();
+        let mut bad_dxf = DxfDocument::default();
+        bad_dxf.points.push(crate::DxfPoint3d {
+            layer: "BAD LAYER NAME".into(),
+            pos: [1.0, 2.0, 3.0],
+        });
+        assert!(bad_dxf.write_dxf(&dxf_out).is_err());
+        assert_eq!(std::fs::read(&dxf_out).unwrap(), sentinel);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn class_masked_laz_receipt_records_actual_exported_count_and_scope() {
+        let cloud = make_state_plane_cloud();
+        assert_eq!(cloud.points.len(), 4);
+        let qa = QaQueue::default();
+        let out = unique_tmp("masked_receipt.laz");
+        let rec_path = receipt_path_for_export(&out);
+        let mask = 1u32 << 2; // Ground only (1 point out of 4)
+        let exported = export_cloud_las_laz(&cloud, &out, mask, None).unwrap();
+        assert_eq!(exported, 1);
+
+        let meta = ExportReceiptMeta {
+            format: Some(SurveyExportFormat::Laz),
+            exported_point_count: Some(exported),
+            export_scope: Some(export_scope_for_cloud(mask, None).into()),
+            class_mask: Some(mask),
+            ..Default::default()
+        };
+        let rec = write_export_receipt_with_meta(&cloud, &out, &qa, &rec_path, &meta).unwrap();
+        assert_eq!(rec.exported_point_count, Some(1));
+        assert_ne!(rec.exported_point_count, Some(cloud.points.len()));
+        assert_eq!(rec.export_scope.as_deref(), Some("class_masked"));
+        assert_eq!(rec.export_format.as_deref(), Some("laz"));
+        assert_eq!(rec.class_mask, Some(mask));
+        assert!(Receipt::verify_file_for_dxf(&rec_path, &out).is_ok());
+
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&rec_path);
+    }
+
+    #[test]
+    fn laz_export_sets_wkt_global_encoding_bit_and_preserves_epsg_only_crs() {
+        // 1. EPSG-only CRS (wkt: None)
+        let mut cloud = make_state_plane_cloud();
+        cloud.crs = CrsInfo {
+            label: "EPSG:2243".into(),
+            units: "us-ft".into(),
+            wkt: None,
+        };
+        let out = unique_tmp("epsg_only.laz");
+        export_cloud_las_laz(&cloud, &out, u32::MAX, None).unwrap();
+
+        // Check raw LAS 1.4 header bytes at offset 6..8 (global_encoding LE u16), bit 4 (1 << 4 = 16).
+        let raw_bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&raw_bytes[0..4], b"LASF");
+        let raw_global_encoding = u16::from_le_bytes([raw_bytes[6], raw_bytes[7]]);
+        assert_ne!(
+            raw_global_encoding & (1 << 4),
+            0,
+            "LAS 1.4 global_encoding bit 4 (WKT CRS) must be set, got {:#06x}",
+            raw_global_encoding
+        );
+
+        let reader = las::Reader::from_path(&out).unwrap();
+        assert!(reader.header().has_wkt_crs());
+        let wkt_bytes = reader
+            .header()
+            .get_wkt_crs_bytes()
+            .expect("WKT CRS VLR bytes must be present");
+        let wkt_str = String::from_utf8_lossy(wkt_bytes);
+        assert!(wkt_str.contains("EPSG"), "WKT missing EPSG: {}", wkt_str);
+        assert!(wkt_str.contains("2243"), "WKT missing 2243: {}", wkt_str);
+        assert!(
+            wkt_str.to_ascii_lowercase().contains("us survey foot"),
+            "WKT missing US survey foot: {}",
+            wkt_str
+        );
+        drop(reader);
+
+        let reloaded = PointCloud::from_las_path(&out).unwrap();
+        assert_eq!(reloaded.crs.label, "EPSG:2243");
+        assert_eq!(reloaded.crs.units, "us-ft");
+        assert!(reloaded.crs.wkt.is_some());
+        let _ = std::fs::remove_file(&out);
+
+        // 2. Non-EPSG label preserves label & units via LOCAL_CS without inventing an EPSG code.
+        cloud.crs = CrsInfo {
+            label: "Local / Trimble X9 Levelled".into(),
+            units: "m".into(),
+            wkt: None,
+        };
+        let local_out = unique_tmp("local_label.laz");
+        export_cloud_las_laz(&cloud, &local_out, u32::MAX, None).unwrap();
+        let reloaded_local = PointCloud::from_las_path(&local_out).unwrap();
+        assert_eq!(reloaded_local.crs.label, "Local / Trimble X9 Levelled");
+        assert_eq!(reloaded_local.crs.units, "m");
+        assert!(reloaded_local
+            .crs
+            .wkt
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("LOCAL_CS["));
+        let _ = std::fs::remove_file(&local_out);
+
+        // 3. Unknown CRS does not fabricate a WKT VLR, while still setting LAS 1.4 bit 4.
+        cloud.crs = CrsInfo::default();
+        let unk_out = unique_tmp("unknown_crs.laz");
+        export_cloud_las_laz(&cloud, &unk_out, u32::MAX, None).unwrap();
+        let unk_reader = las::Reader::from_path(&unk_out).unwrap();
+        assert!(unk_reader.header().has_wkt_crs());
+        assert!(unk_reader.header().get_wkt_crs_bytes().is_none());
+        let _ = std::fs::remove_file(&unk_out);
     }
 }

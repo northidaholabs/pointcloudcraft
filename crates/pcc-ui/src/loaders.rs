@@ -2,10 +2,11 @@ use crate::viewport::{compute_class_counts, default_color_mode_for_cloud};
 use crate::{PccApp, INTERACTIVE_REFINE_DELAY};
 use eframe::egui;
 use pcc_core::{
-    export_cloud_las_laz, export_geojson, export_survey_csv, feature_id_for_point,
-    feature_id_for_polyline, receipt_path_for_export, receipt_tile_inputs, write_export_receipt,
-    CloudPointGpu, CsvCoordOrder, DxfDocument, DxfPoint3d, DxfPolyline3d, FeatureReviewStatus,
-    LoadStreamEvent, PointCloud, QaQueue, Receipt, SurveyExportFormat, TileRecord,
+    export_cloud_las_laz, export_geojson, export_scope_for_cloud, export_survey_csv,
+    feature_id_for_point, feature_id_for_polyline, receipt_path_for_export, receipt_tile_inputs,
+    write_export_receipt_with_meta, CloudPointGpu, CsvCoordOrder, DxfDocument, DxfPoint3d,
+    DxfPolyline3d, ExportReceiptMeta, FeatureReviewStatus, LoadStreamEvent, PointCloud, QaQueue,
+    Receipt, SurveyExportFormat, TileRecord, DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
 use pcc_render::SliceBox;
 use std::collections::BTreeMap;
@@ -577,6 +578,10 @@ impl PccApp {
         slice_bounds: Option<([f32; 3], [f32; 3])>,
         include_polyline_vertices: bool,
     ) -> Result<(usize, PathBuf, Receipt), String> {
+        let mut receipt_meta = ExportReceiptMeta {
+            format: Some(fmt),
+            ..Default::default()
+        };
         let count = match fmt {
             SurveyExportFormat::Dxf => {
                 let doc = Self::build_export_dxf_document(
@@ -584,11 +589,21 @@ impl PccApp {
                 )?;
                 doc.write_dxf(out_path)
                     .map_err(|e| format!("DXF export failed: {}", e))?;
+                receipt_meta.export_scope = Some(if overlay.is_some() {
+                    "overlay_dxf".into()
+                } else {
+                    "cloud_derived".into()
+                });
                 doc.polylines.len() + doc.points.len()
             }
             SurveyExportFormat::Laz | SurveyExportFormat::Las => {
-                export_cloud_las_laz(cloud, out_path, class_mask, slice_bounds)
-                    .map_err(|e| format!("LAS/LAZ export failed: {}", e))?
+                let exported = export_cloud_las_laz(cloud, out_path, class_mask, slice_bounds)
+                    .map_err(|e| format!("LAS/LAZ export failed: {}", e))?;
+                receipt_meta.exported_point_count = Some(exported);
+                receipt_meta.export_scope =
+                    Some(export_scope_for_cloud(class_mask, slice_bounds).into());
+                receipt_meta.class_mask = (class_mask != u32::MAX).then_some(class_mask);
+                exported
             }
             SurveyExportFormat::CsvPnezd | SurveyExportFormat::CsvPenzd => {
                 let doc = Self::build_export_dxf_document(
@@ -599,6 +614,11 @@ impl PccApp {
                 } else {
                     CsvCoordOrder::Penzd
                 };
+                receipt_meta.export_scope = Some(if overlay.is_some() {
+                    "overlay_dxf".into()
+                } else {
+                    "cloud_derived".into()
+                });
                 export_survey_csv(&doc, out_path, order, include_polyline_vertices)
                     .map_err(|e| format!("CSV export failed: {}", e))?
             }
@@ -606,18 +626,25 @@ impl PccApp {
                 let doc = Self::build_export_dxf_document(
                     cloud, qa, overlay, drafted, added_pts, reviews,
                 )?;
+                receipt_meta.export_scope = Some(if overlay.is_some() {
+                    "overlay_dxf".into()
+                } else {
+                    "cloud_derived".into()
+                });
                 export_geojson(&doc, &cloud.crs, out_path)
                     .map_err(|e| format!("GeoJSON export failed: {}", e))?
             }
         };
         let receipt_path = receipt_path_for_export(out_path);
-        let receipt = write_export_receipt(cloud, out_path, qa, &receipt_path).map_err(|e| {
-            format!(
-                "Exported {}, but failed to write receipt.json: {}",
-                fmt.as_str(),
-                e
-            )
-        })?;
+        let receipt =
+            write_export_receipt_with_meta(cloud, out_path, qa, &receipt_path, &receipt_meta)
+                .map_err(|e| {
+                    format!(
+                        "Exported {}, but failed to write receipt.json: {}",
+                        fmt.as_str(),
+                        e
+                    )
+                })?;
         Ok((count, receipt_path, receipt))
     }
 
@@ -726,7 +753,13 @@ impl PccApp {
             Some(Ok(opt_entry)) => {
                 self.save_file_rx = None;
                 if let Some((fmt, path)) = opt_entry {
-                    self.start_background_survey_export(fmt, path, self.slice.enabled, true, true);
+                    self.start_background_survey_export(
+                        fmt,
+                        path,
+                        self.slice.enabled,
+                        true,
+                        DEFAULT_INCLUDE_POLYLINE_VERTICES,
+                    );
                 } else {
                     self.status_msg = "Export cancelled".into();
                 }
