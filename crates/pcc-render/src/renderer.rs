@@ -89,6 +89,33 @@ pub(crate) fn safe_intensity_bounds(min: f32, max: f32) -> (f32, f32) {
     (lo, hi)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntensityColormap {
+    #[default]
+    Grayscale = 0,
+    Paint = 1,
+    Ironbow = 2,
+}
+
+impl IntensityColormap {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grayscale => "grayscale",
+            Self::Paint => "paint",
+            Self::Ironbow => "ironbow",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "grayscale" | "gray" | "grey" => Some(Self::Grayscale),
+            "paint" | "marking" | "stripe" => Some(Self::Paint),
+            "ironbow" | "thermal" => Some(Self::Ironbow),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
     Rgb = 0,
@@ -152,6 +179,9 @@ pub struct RenderParams {
     pub z_max: f32,
     pub intensity_min: f32,
     pub intensity_max: f32,
+    pub intensity_colormap: IntensityColormap,
+    pub hide_sor_outliers: bool,
+    pub ortho_edl_scale: f32,
     pub slice: SliceBox,
 }
 
@@ -161,7 +191,7 @@ struct BlitUniformsGpu {
     edl_strength: f32,
     tex_width: f32,
     tex_height: f32,
-    _pad: f32,
+    ortho_edl_scale: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +209,8 @@ struct RenderCacheKey {
     z_max_bits: u32,
     intensity_min_bits: u32,
     intensity_max_bits: u32,
+    render_flags: u32,
+    is_ortho: bool,
     slice_enabled: bool,
     slice_min_bits: [u32; 3],
     slice_max_bits: [u32; 3],
@@ -230,6 +262,8 @@ impl RenderCacheKey {
             z_max_bits: params.z_max.to_bits(),
             intensity_min_bits: params.intensity_min.to_bits(),
             intensity_max_bits: params.intensity_max.to_bits(),
+            render_flags: pack_render_flags(params.intensity_colormap, params.hide_sor_outliers),
+            is_ortho: params.ortho_edl_scale > 0.0,
             slice_enabled: params.slice.enabled,
             slice_min_bits: [
                 params.slice.min[0].to_bits(),
@@ -261,7 +295,12 @@ struct UniformsGpu {
     class_mask: u32,
     intensity_min: f32,
     intensity_max: f32,
-    _pad3: u32,
+    render_flags: u32,
+}
+
+#[inline]
+pub(crate) fn pack_render_flags(cmap: IntensityColormap, hide_sor_outliers: bool) -> u32 {
+    (cmap as u32 & 0xFF) | (u32::from(hide_sor_outliers) << 8)
 }
 
 /// 3D line vertex for the ground reference grid, CAD vector overlay, and slice wireframe.
@@ -1301,7 +1340,7 @@ impl PointCloudRenderer {
             edl_strength: params.edl_strength.max(0.0),
             tex_width: self.offscreen_size[0] as f32,
             tex_height: self.offscreen_size[1] as f32,
-            _pad: 0.0,
+            ortho_edl_scale: params.ortho_edl_scale.max(0.0),
         };
         queue.write_buffer(&self.blit_uniform_buffer, 0, bytemuck::bytes_of(&blit_u));
 
@@ -1350,7 +1389,7 @@ impl PointCloudRenderer {
             class_mask: params.class_mask,
             intensity_min,
             intensity_max,
-            _pad3: 0,
+            render_flags: pack_render_flags(params.intensity_colormap, params.hide_sor_outliers),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1767,6 +1806,9 @@ mod tests {
             z_max: cloud.bounds.max_local[2],
             intensity_min: 0.0,
             intensity_max: 1.0,
+            intensity_colormap: IntensityColormap::Grayscale,
+            hide_sor_outliers: false,
+            ortho_edl_scale: 0.0,
             slice,
         };
 
@@ -2013,6 +2055,9 @@ mod tests {
             z_max: 5.0,
             intensity_min: 0.0,
             intensity_max: 1.0,
+            intensity_colormap: IntensityColormap::Grayscale,
+            hide_sor_outliers: false,
+            ortho_edl_scale: 0.0,
             slice: SliceBox::default(),
         };
         let mut enc = device.create_command_encoder(&Default::default());
@@ -2305,15 +2350,30 @@ mod tests {
             z_max: 10.0,
             intensity_min: 0.0,
             intensity_max: 1.0,
+            intensity_colormap: IntensityColormap::Grayscale,
+            hide_sor_outliers: false,
+            ortho_edl_scale: 0.0,
             slice: SliceBox::default(),
         };
         let mut p1 = p0;
         p1.intensity_min = 0.2;
         let mut p2 = p0;
         p2.intensity_max = 0.72;
+        let mut p3 = p0;
+        p3.intensity_colormap = IntensityColormap::Ironbow;
+        let mut p4 = p0;
+        p4.hide_sor_outliers = true;
+        let mut p5 = p0;
+        p5.ortho_edl_scale = 1000.0;
         assert_eq!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p0, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p1, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p2, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p3, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p4, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p5, 1));
+        assert_eq!(pack_render_flags(IntensityColormap::Grayscale, false), 0);
+        assert_eq!(pack_render_flags(IntensityColormap::Paint, false), 1);
+        assert_eq!(pack_render_flags(IntensityColormap::Ironbow, true), 0x102);
 
         // Edge cases must never panic even when raw min is within 0.001 of 1.0 or non-finite.
         let (lo1, hi1) = safe_intensity_bounds(0.9995, 1.0);
@@ -2326,5 +2386,254 @@ mod tests {
         assert_eq!((lo4, hi4), (0.0, 1.0));
         let (lo5, hi5) = safe_intensity_bounds(0.2, 0.72);
         assert_eq!((lo5, hi5), (0.2, 0.72));
+    }
+
+    #[test]
+    fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) =
+            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut inlier = CloudPointGpu::new([0.0, 0.0, 0.0], 0.55, [200, 200, 200, 255], 11);
+        let mut outlier = CloudPointGpu::new([2.5, 0.0, 0.5], 0.9, [255, 40, 40, 255], 11);
+        outlier.set_sor_outlier(true);
+        inlier.set_sor_outlier(false);
+
+        let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        renderer.upload_points(&device, &[inlier, outlier]);
+
+        let mut cam = crate::OrbitCamera {
+            target: Vec3::new(0.0, 0.0, 0.0),
+            distance: 10.0,
+            ..Default::default()
+        };
+        cam.set_top_ortho_view();
+
+        let render_center = |renderer: &mut PointCloudRenderer,
+                             cmap: IntensityColormap,
+                             hide_sor: bool,
+                             use_compute: bool,
+                             edl: f32|
+         -> (Vec<u8>, [u8; 3]) {
+            let params = RenderParams {
+                view_proj: cam.view_proj(1.0),
+                viewport_size: [96, 96],
+                point_size: 12.0,
+                color_mode: ColorMode::Intensity,
+                highlight_class: None,
+                class_mask: u32::MAX,
+                interactive_lod: false,
+                edl_strength: edl,
+                use_compute_raster: use_compute,
+                z_min: -1.0,
+                z_max: 2.0,
+                intensity_min: 0.0,
+                intensity_max: 1.0,
+                intensity_colormap: cmap,
+                hide_sor_outliers: hide_sor,
+                ortho_edl_scale: cam.ortho_edl_scale(),
+                slice: SliceBox::default(),
+            };
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut enc, &params);
+            queue.submit(Some(enc.finish()));
+            let (_w, _h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+            let idx = (48 * 96 + 48) * 4;
+            let rgb = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
+            (rgba, rgb)
+        };
+
+        for use_compute in [false, true] {
+            let (_fb_g, gray) = render_center(
+                &mut renderer,
+                IntensityColormap::Grayscale,
+                false,
+                use_compute,
+                0.0,
+            );
+            let (_fb_p, paint) = render_center(
+                &mut renderer,
+                IntensityColormap::Paint,
+                false,
+                use_compute,
+                0.0,
+            );
+            let (_fb_i, iron) = render_center(
+                &mut renderer,
+                IntensityColormap::Ironbow,
+                false,
+                use_compute,
+                0.0,
+            );
+            assert_ne!(
+                gray, paint,
+                "paint ramp must differ from grayscale (compute={})",
+                use_compute
+            );
+            assert_ne!(
+                gray, iron,
+                "ironbow ramp must differ from grayscale (compute={})",
+                use_compute
+            );
+            assert_ne!(
+                paint, iron,
+                "ironbow ramp must differ from paint (compute={})",
+                use_compute
+            );
+
+            // SOR hide removes outlier bright pixel cluster while keeping inlier at center.
+            let (fb_all, _) = render_center(
+                &mut renderer,
+                IntensityColormap::Grayscale,
+                false,
+                use_compute,
+                0.6,
+            );
+            let (fb_sor, center_sor) = render_center(
+                &mut renderer,
+                IntensityColormap::Grayscale,
+                true,
+                use_compute,
+                0.6,
+            );
+            let bright_px = |buf: &[u8]| -> usize {
+                buf.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[0] > 80 || p[1] > 80 || p[2] > 80)
+                    .count()
+            };
+            assert!(
+                bright_px(&fb_sor) < bright_px(&fb_all),
+                "hide_sor_outliers must drop flagged pixels (compute={}, all={}, sor={})",
+                use_compute,
+                bright_px(&fb_all),
+                bright_px(&fb_sor)
+            );
+            assert!(
+                center_sor[0] > 40,
+                "inlier center pixel must stay visible with ortho EDL (compute={}, rgb={:?})",
+                use_compute,
+                center_sor
+            );
+
+            // Paint mid-range (0.55) has blue >= red (cyan-white), Ironbow has red > blue (warm).
+            assert!(
+                paint[2] >= paint[0],
+                "paint ramp mid-value should lean cyan-white (compute={}, rgb={:?})",
+                use_compute,
+                paint
+            );
+            assert!(
+                iron[0] > iron[2],
+                "ironbow ramp mid-value should lean warm orange/magenta (compute={}, rgb={:?})",
+                use_compute,
+                iron
+            );
+
+            // Ortho EDL must measurably darken lower-step pixels adjacent to a 4m higher neighbor
+            // during the fullscreen `blit` post-pass (`fs_blit`).
+            let lo_pt = CloudPointGpu::new([0.0, 0.0, 0.0], 0.8, [220, 220, 220, 255], 11);
+            let hi_pt = CloudPointGpu::new([0.9, 0.0, 4.0], 0.8, [220, 220, 220, 255], 11);
+            renderer.upload_points(&device, &[lo_pt, hi_pt]);
+            let blit_target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pcc_test_ortho_edl_target"),
+                size: wgpu::Extent3d {
+                    width: 96,
+                    height: 96,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let blit_view = blit_target.create_view(&Default::default());
+            let run_ortho_blit = |renderer: &mut PointCloudRenderer, edl: f32| -> Vec<u8> {
+                let p = RenderParams {
+                    view_proj: cam.view_proj(1.0),
+                    viewport_size: [96, 96],
+                    point_size: 12.0,
+                    color_mode: ColorMode::Intensity,
+                    highlight_class: None,
+                    class_mask: u32::MAX,
+                    interactive_lod: false,
+                    edl_strength: edl,
+                    use_compute_raster: use_compute,
+                    z_min: -1.0,
+                    z_max: 5.0,
+                    intensity_min: 0.0,
+                    intensity_max: 1.0,
+                    intensity_colormap: IntensityColormap::Grayscale,
+                    hide_sor_outliers: false,
+                    ortho_edl_scale: cam.ortho_edl_scale(),
+                    slice: SliceBox::default(),
+                };
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_offscreen(&device, &queue, &mut enc, &p);
+                {
+                    let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("pcc_test_ortho_blit_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &blit_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    renderer.blit(&mut rpass);
+                }
+                queue.submit(Some(enc.finish()));
+                readback_texture_rgba(&device, &queue, &blit_target, 96, 96)
+            };
+            let fb_no_edl = run_ortho_blit(&mut renderer, 0.0);
+            let fb_edl = run_ortho_blit(&mut renderer, 0.6);
+            let luma_sum = |buf: &[u8]| -> u64 {
+                buf.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[0] > 80)
+                    .map(|p| p[0] as u64)
+                    .sum()
+            };
+            let min_lit = |buf: &[u8]| -> u8 {
+                buf.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[0] > 60)
+                    .map(|p| p[0])
+                    .min()
+                    .unwrap_or(255)
+            };
+            assert!(
+                luma_sum(&fb_edl) < luma_sum(&fb_no_edl) && min_lit(&fb_edl) < min_lit(&fb_no_edl),
+                "ortho EDL must darken lower step adjacent to higher neighbor (compute={}, sum {} vs {}, min {} vs {})",
+                use_compute,
+                luma_sum(&fb_edl),
+                luma_sum(&fb_no_edl),
+                min_lit(&fb_edl),
+                min_lit(&fb_no_edl)
+            );
+            renderer.upload_points(&device, &[inlier, outlier]);
+        }
     }
 }

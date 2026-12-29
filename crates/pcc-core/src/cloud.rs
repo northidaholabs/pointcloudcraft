@@ -5,20 +5,27 @@ use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_CLOUD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Return a process-unique monotonic identifier for a newly loaded or created `PointCloud`.
+pub fn next_cloud_id() -> u64 {
+    NEXT_CLOUD_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// GPU-ready packed point vertex (20 bytes, 17% smaller than 24 B with zero precision loss).
 /// Coordinates are camera-relative f32 shifted by `PointCloud::origin_world` (f64)
 /// so large State Plane / UTM coordinates never suffer float jitter.
-/// `packed_ic` packs `(intensity_u16 << 16) | (classification_u8)`.
+/// `packed_ic` packs `(intensity_u16 << 16) | (sor_outlier_bit8) | (classification_u8)`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct CloudPointGpu {
     pub pos: [f32; 3],
     /// Packed RGBA8 color (R, G, B, 255).
     pub rgba: [u8; 4],
-    /// High 16 bits: normalized intensity [0..=65535]; low 8 bits: ASPRS classification.
+    /// High 16 bits: normalized intensity [0..=65535]; bit 8: SOR outlier flag; low 8 bits: ASPRS classification.
     pub packed_ic: u32,
 }
 
@@ -74,6 +81,20 @@ impl CloudPointGpu {
     pub fn set_classification(&mut self, cls: u8) {
         self.packed_ic = (self.packed_ic & 0xFFFF_FF00) | (cls as u32);
     }
+
+    #[inline]
+    pub fn is_sor_outlier(self) -> bool {
+        (self.packed_ic & crate::sor::SOR_OUTLIER_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_sor_outlier(&mut self, flagged: bool) {
+        if flagged {
+            self.packed_ic |= crate::sor::SOR_OUTLIER_BIT;
+        } else {
+            self.packed_ic &= !crate::sor::SOR_OUTLIER_BIT;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +134,8 @@ pub struct CloudSummary {
 
 #[derive(Debug, Clone)]
 pub struct PointCloud {
+    /// Monotonic process-unique identity used to invalidate caches across equal-length reloads.
+    pub id: u64,
     pub source_path: Option<PathBuf>,
     /// Load-time SHA-256 of the source file so receipts attest to the exact bytes loaded.
     pub input_sha256: Option<String>,
@@ -448,6 +471,7 @@ impl PointCloud {
                     .to_string();
 
                 Ok(Self {
+                    id: next_cloud_id(),
                     source_path: Some(path.to_path_buf()),
                     input_sha256: None,
                     name,
@@ -1267,6 +1291,7 @@ impl PointCloud {
             .to_string();
 
         Ok(Self {
+            id: next_cloud_id(),
             source_path: Some(path.to_path_buf()),
             input_sha256,
             name,
@@ -1408,6 +1433,7 @@ impl PointCloud {
         };
 
         Self {
+            id: next_cloud_id(),
             source_path: None,
             input_sha256: None,
             name: "demo_corridor.laz (synthetic)".to_string(),

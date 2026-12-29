@@ -182,6 +182,7 @@ pub fn build_point_cloud_from_world_points(
     };
 
     Ok(PointCloud {
+        id: crate::next_cloud_id(),
         source_path,
         input_sha256,
         name,

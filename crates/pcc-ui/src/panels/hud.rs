@@ -657,9 +657,13 @@ impl PccApp {
                             self.slice.enabled = self.show_slicer || self.profile_sync_3d;
                             self.refresh_lines();
                         }
+                        #[cfg(target_os = "macos")]
+                        const PALETTE_KEY: &str = "Cmd+K";
+                        #[cfg(not(target_os = "macos"))]
+                        const PALETTE_KEY: &str = "Ctrl+K";
                         if ui
-                            .add(theme::pill_button("Cmd+K", self.show_palette))
-                            .on_hover_text("Command Palette & AI Copilot (Cmd/Ctrl+K)")
+                            .add(theme::pill_button(PALETTE_KEY, self.show_palette))
+                            .on_hover_text(format!("Command Palette & AI Copilot ({PALETTE_KEY})"))
                             .clicked()
                         {
                             self.show_palette = !self.show_palette;
