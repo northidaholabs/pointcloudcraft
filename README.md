@@ -4,8 +4,9 @@ A free, cross-platform, zero-browser, AI-native point-cloud-to-CAD desktop workb
 
 ## Why PointCloudCraft
 - **Zero-browser native performance:** Single native binary, `< 200 ms` cold start, direct-to-VRAM `wgpu` point-cloud rendering, `f64` world-space precision with camera-relative `f32` rendering (zero State Plane coordinate jitter), and GPU real-time cross-section slicing.
-- **Zero-friction UX:** Drag-and-drop `.las`/`.laz` straight onto the canvas, universal `Cmd/Ctrl+K` command palette, and an interactive **Glass-Box QA Review Queue** (`A` Accept, `R` Reject, `Space` Next) with cryptographic `receipt.json` provenance.
-- **Dual-surface (Human GUI + Agent/MCP + Headless CLI):** Run interactively via `pcc-ui` or automate via `pcc` CLI and `pcc mcp` stdio MCP server.
+- **Zero-friction UX:** Drag-and-drop `.las`/`.laz` straight onto the canvas, universal `Cmd/Ctrl+K` command palette, and an interactive **Glass-Box QA Review Queue** (`A` Accept, `R` Reject, `E` inline Modify/Edit with Move/Nudge, Pick-on-Cloud, Reclassify, and 3D vertex drag + Undo/Redo, `Space` Next) with cryptographic SHA-256 `receipt.json` provenance.
+- **Practitioner planimetric & cross-section tools:** `Road Z-Slab`, GPU Intensity contrast stretch, and DXF vertex/segment snapping in Measure (`M`), plus on `main` (unreleased after `v0.6.0`, PRs #56–#57): True Orthographic (`O` / `Top Ortho`), 1-click `Ground+Road` (`2, 11`), Statistical Outlier Removal (SOR) + `Hide Noise` (`7, 18`), perceptual Intensity colormaps (`Grayscale / Paint / Ironbow`), and 2D Cross-Section DXF overlay with piercing markers and `ΔZ / ΔCross / Slope Dist / grade%` click-to-measure.
+- **Dual-surface (Human GUI + Agent/MCP + Headless CLI):** Run interactively via `pcc-ui` or automate via `pcc` CLI and `pcc mcp` stdio MCP server (`pcc.live_view`, `pcc.edit`, `pcc.measure`, `pcc.report_bug`, and more).
 - **Open-core local-first AI:** The desktop workbench, CLI, and MCP server are **Apache-2.0** and free forever. Plug in North Idaho Labs' local air-gapped workstation engine (`$1,499` one-time for 365 days of updates, downloaded weights keep working offline with zero annual seat lock-in, zero-copy local path handoff) or pay-as-you-go cloud GPU runs (`$79 / $199` at `https://cad.northidaholabs.com/`) for automated LiDAR corridor, Thermal PV, GPR, and Sonar extraction.
 
 ## Workspace Layout

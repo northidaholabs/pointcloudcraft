@@ -1,0 +1,98 @@
+# PointCloudCraft Feature-to-Marketing Sync Manifest
+# Checked by northidaholabs/cad/harness/arms/pkg_sync.py (pcc_marketing_sync).
+#
+# Rules:
+# - Every user-facing feature PR adds an entry with since: "unreleased".
+# - Do NOT claim "unreleased" features as live on cad.northidaholabs.com until
+#   the PRs merge and a GitHub Release tag ships.
+# - On release day, flip since: "unreleased" -> "<new_version>" in sync with
+#   the companion northidaholabs marketing PR and objectives.yaml.
+
+schema_version: 1
+product: "PointCloudCraft"
+
+features:
+  # --- Baseline shipped features (v0.6.0) ---
+  - id: "native_gpu_streaming"
+    since: "0.6.0"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "80\\.5M"
+      - "ASPRS"
+      - "EDL"
+
+  - id: "glass_box_qa_provenance"
+    since: "0.6.0"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Glass-Box QA"
+      - "receipt\\.json"
+      - "R12 DXF"
+
+  - id: "mcp_cli_batch_parity"
+    since: "0.6.0"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "pcc mcp"
+      - "pcc batch"
+
+  # --- Queued practitioner features (flip to 0.7.0 on release tag) ---
+  - id: "inline_qa_modify_edit"
+    pr: "#55"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+      - "cad/laz-to-civil3d-without-sbet/index.html"
+    required_terms:
+      - "Modify"
+      - "vertex drag"
+
+  - id: "true_orthographic_view"
+    pr: "#56"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+      - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
+    required_terms:
+      - "Orthographic|Top Ortho"
+
+  - id: "sor_hide_noise"
+    pr: "#56"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+      - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
+    required_terms:
+      - "SOR|Statistical Outlier"
+      - "Hide Noise"
+
+  - id: "intensity_colormaps"
+    pr: "#56"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Ironbow"
+      - "Paint"
+
+  - id: "ground_road_preset"
+    pr: "#56"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Ground\\s*\\+\\s*Road"
+
+  - id: "profile_dxf_overlay_measure"
+    pr: "#57"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+      - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
+      - "cad/laz-to-civil3d-without-sbet/index.html"
+    required_terms:
+      - "DXF overlay|DXF Overlay"
+      - "grade%|Slope Dist|&Delta;Z|ΔZ"
