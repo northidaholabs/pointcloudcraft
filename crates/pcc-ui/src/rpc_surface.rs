@@ -104,6 +104,7 @@ impl PccApp {
             cell_size,
             low_percentile,
             ground_classes: if ground_only { vec![2] } else { Vec::new() },
+            class_mask: self.class_mask,
             contour_interval,
             major_every,
         };
@@ -240,5 +241,49 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(SURFACE_ERR_INVALID_OUT_PATH));
+    }
+
+    #[test]
+    fn rpc_build_surface_excludes_hidden_class_7_low_noise() {
+        let mut app = test_app(false);
+        let mut pts = (*app.cloud.points).clone();
+        let base_z = app.cloud.bounds.min_local[2];
+        let ox = app.cloud.bounds.min_local[0];
+        let oy = app.cloud.bounds.min_local[1];
+        for i in 0..4 {
+            pts.push(pcc_core::CloudPointGpu::new(
+                [ox + i as f32, oy + i as f32, base_z - 5.0],
+                0.5,
+                [255, 0, 0, 255],
+                7,
+            ));
+        }
+        app.cloud.points = std::sync::Arc::new(pts);
+
+        app.class_mask = u32::MAX;
+        let resp_all = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.build_surface",
+                &json!({ "cell_size": 2.0, "contour_interval": 0.5, "ground_only": false }),
+            )
+            .unwrap();
+        let z_min_all = resp_all["result"]["z_min"].as_f64().unwrap();
+
+        app.class_mask = !(1u32 << 7);
+        let resp_masked = app
+            .handle_control_rpc(
+                json!(11),
+                "pcc.build_surface",
+                &json!({ "cell_size": 2.0, "contour_interval": 0.5, "ground_only": false }),
+            )
+            .unwrap();
+        let z_min_masked = resp_masked["result"]["z_min"].as_f64().unwrap();
+        assert!(
+            z_min_masked > z_min_all + 4.0,
+            "expected hidden class 7 to be excluded: masked={}, all={}",
+            z_min_masked,
+            z_min_all
+        );
     }
 }

@@ -514,6 +514,7 @@ pub(crate) fn run_surface_cmd(args: SurfaceArgs) -> Result<(), Box<dyn std::erro
         } else {
             Vec::new()
         },
+        class_mask: u32::MAX,
         contour_interval: args.contour_interval,
         major_every: args.major_every,
     };

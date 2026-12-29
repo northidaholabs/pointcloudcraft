@@ -71,9 +71,11 @@ impl PccApp {
         use_slice: bool,
         show_overlay: bool,
     ) -> pcc_core::Result<BareEarthSurface> {
+        let mut effective = params.clone();
+        effective.class_mask &= self.class_mask;
         let slice_bounds =
             (use_slice && self.slice.enabled).then_some((self.slice.min, self.slice.max));
-        let built = build_bare_earth_surface(&self.cloud, params, slice_bounds)?;
+        let built = build_bare_earth_surface(&self.cloud, &effective, slice_bounds)?;
         self.surface.surface = Some(built.clone());
         self.surface.show_overlay = show_overlay;
         let summary = built.summary();
@@ -243,7 +245,7 @@ impl PccApp {
 
                 ui.label(
                     egui::RichText::new(
-                        "Build a bare-earth favor-low-points TIN grid and marching-squares contours in full f64 world coordinates.",
+                        "Build a bare-earth favor-low-points TIN grid and triangle-exact contours in full f64 world coordinates.",
                     )
                     .small()
                     .color(theme::TEXT_SECONDARY),
@@ -346,6 +348,7 @@ impl PccApp {
                 } else {
                     Vec::new()
                 },
+                class_mask: self.class_mask,
                 contour_interval: self.surface.contour_interval,
                 major_every: self.surface.major_every,
             };

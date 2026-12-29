@@ -138,18 +138,46 @@ fn xml_escape(raw: &str) -> String {
     out
 }
 
-fn landxml_units_element(units: &str) -> Option<&'static str> {
-    match units.trim().to_ascii_lowercase().as_str() {
-        "m" | "meter" | "meters" | "metre" | "metres" => Some(
-            "  <Units>\n    <Metric areaUnit=\"squareMeter\" linearUnit=\"meter\" volumeUnit=\"cubicMeter\" temperatureUnit=\"celsius\" pressureUnit=\"milliBars\"/>\n  </Units>\n",
+fn xml_comment_escape(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    sanitized.replace("--", "- -")
+}
+
+/// Map `CrsInfo.units` to a mandatory valid LandXML 1.2 `<Units>` element plus an optional
+/// XML warning comment when units are ambiguous (bare `"ft"`) or unrecognized/empty.
+///
+/// Bare `"ft"` follows GeoTIFF GeoKey 9002 / `pcc_core::audit` as International Foot (`foot`).
+/// Unknown/empty units default to Metric (`meter`) with an explicit warning comment so the
+/// emitted LandXML 1.2 always contains a valid `<Units>` element.
+fn landxml_units_element(units: &str) -> (&'static str, Option<String>) {
+    const METRIC_XML: &str = "  <Units>\n    <Metric areaUnit=\"squareMeter\" linearUnit=\"meter\" volumeUnit=\"cubicMeter\" temperatureUnit=\"celsius\" pressureUnit=\"milliBars\"/>\n  </Units>\n";
+    const US_FT_XML: &str = "  <Units>\n    <Imperial areaUnit=\"squareFoot\" linearUnit=\"USSurveyFoot\" volumeUnit=\"cubicYard\" temperatureUnit=\"fahrenheit\" pressureUnit=\"inHG\"/>\n  </Units>\n";
+    const INTL_FT_XML: &str = "  <Units>\n    <Imperial areaUnit=\"squareFoot\" linearUnit=\"foot\" volumeUnit=\"cubicYard\" temperatureUnit=\"fahrenheit\" pressureUnit=\"inHG\"/>\n  </Units>\n";
+
+    let trimmed = units.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => (METRIC_XML, None),
+        "us-ft" | "us_ft" | "ft_us" | "foot_us" | "us survey foot" | "us_survey_foot"
+        | "survey foot" | "usft" => (US_FT_XML, None),
+        "intl-ft" | "intl_ft" | "foot" | "feet" | "international foot" | "international_foot"
+        | "international_feet" | "foot_international" => (INTL_FT_XML, None),
+        "ft" => (
+            INTL_FT_XML,
+            Some(
+                "  <!-- NOTE: bare linear unit 'ft' mapped to International Foot (foot, GeoKey 9002); verify if US Survey Foot (USSurveyFoot) is required. -->\n"
+                    .to_string(),
+            ),
         ),
-        "us-ft" | "us_ft" | "us survey foot" | "usft" => Some(
-            "  <Units>\n    <Imperial areaUnit=\"squareFoot\" linearUnit=\"USSurveyFoot\" volumeUnit=\"cubicYard\" temperatureUnit=\"fahrenheit\" pressureUnit=\"inHG\"/>\n  </Units>\n",
+        _ => (
+            METRIC_XML,
+            Some(format!(
+                "  <!-- WARNING: source CRS linear units '{}' unrecognized; defaulted to Metric (meter) — verify before importing into CAD. -->\n",
+                xml_comment_escape(trimmed)
+            )),
         ),
-        "ft" | "intl-ft" | "foot" | "feet" => Some(
-            "  <Units>\n    <Imperial areaUnit=\"squareFoot\" linearUnit=\"foot\" volumeUnit=\"cubicYard\" temperatureUnit=\"fahrenheit\" pressureUnit=\"inHG\"/>\n  </Units>\n",
-        ),
-        _ => None,
     }
 }
 
@@ -182,9 +210,11 @@ pub fn write_landxml_1_2(surface: &BareEarthSurface, crs: &CrsInfo, out_path: &P
     xml.push_str(
         "<LandXML xmlns=\"http://www.landxml.org/schema/LandXML-1.2\" version=\"1.2\" language=\"English\" readOnly=\"false\">\n",
     );
-    if let Some(units_el) = landxml_units_element(&crs.units) {
-        xml.push_str(units_el);
+    let (units_el, units_comment) = landxml_units_element(&crs.units);
+    if let Some(comment) = units_comment {
+        xml.push_str(&comment);
     }
+    xml.push_str(units_el);
     let crs_label = crs.label.trim();
     if !crs_label.is_empty() || crs.wkt.as_deref().is_some_and(|w| !w.trim().is_empty()) {
         xml.push_str("  <CoordinateSystem");

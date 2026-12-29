@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 /// Maximum regular-grid cell count allowed when building a bare-earth surface
 /// so huge extents with tiny `cell_size` cannot exhaust memory.
-pub const MAX_SURFACE_GRID_CELLS: usize = 250_000;
+/// Sparse active-cell tracking ensures memory scales with populated cells, not bbox area.
+pub const MAX_SURFACE_GRID_CELLS: usize = 16_000_000;
 /// Maximum number of contour elevation slices extracted in one run.
 pub const MAX_CONTOUR_LEVELS: i64 = 2_000;
 
@@ -25,7 +26,7 @@ pub const SURFACE_ERR_INVALID_PERCENTILE: &str =
 pub const SURFACE_ERR_INVALID_MAJOR_EVERY: &str = "major_every must be >= 1";
 pub const SURFACE_ERR_INVALID_CLASS: &str = "ground_classes entries must be in 0..=31";
 pub const SURFACE_ERR_GRID_TOO_LARGE: &str =
-    "Surface grid exceeds maximum allowed cell count (250,000); increase cell_size";
+    "Surface grid exceeds maximum allowed cell count (16,000,000); increase cell_size";
 pub const SURFACE_ERR_TOO_MANY_CONTOUR_LEVELS: &str =
     "Contour interval produces too many elevation levels (>2,000); increase contour_interval";
 pub const SURFACE_ERR_EMPTY_SURFACE: &str =
@@ -36,6 +37,10 @@ pub const SURFACE_ERR_INVALID_OUT_PATH: &str = "Invalid surface output path";
 pub const SURFACE_DISCLAIMER: &str =
     "Drafting aid for licensed PLS review — not a sealed survey or certified DTM.";
 
+fn default_class_mask() -> u32 {
+    u32::MAX
+}
+
 /// Parameters controlling bare-earth grid generation, TIN construction, and contour extraction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurfaceParams {
@@ -43,8 +48,13 @@ pub struct SurfaceParams {
     pub cell_size: f64,
     /// Low-elevation quantile per grid cell in `[0.0, 1.0]` (default `0.10` = favor low points).
     pub low_percentile: f32,
-    /// ASPRS class codes included in the surface (empty = all points).
+    /// ASPRS class codes included in the surface (empty = all classes allowed by `class_mask`).
     pub ground_classes: Vec<u8>,
+    /// Bitmask of visible ASPRS classes (bit `c` = class `c`, default `u32::MAX` = all visible).
+    /// When `ground_classes` is empty, hidden classes (bit 0) are strictly excluded.
+    /// When `ground_classes` is non-empty, both filters are intersected.
+    #[serde(default = "default_class_mask")]
+    pub class_mask: u32,
     /// Vertical elevation spacing between contour lines (must be finite and > 0).
     pub contour_interval: f64,
     /// Emit `CONTOUR_MAJOR` every Nth contour multiple of `contour_interval` (default `5`).
@@ -57,6 +67,7 @@ impl Default for SurfaceParams {
             cell_size: 1.0,
             low_percentile: 0.10,
             ground_classes: Vec::new(),
+            class_mask: u32::MAX,
             contour_interval: 0.5,
             major_every: 5,
         }
@@ -160,8 +171,8 @@ fn validate_surface_params(params: &SurfaceParams) -> Result<()> {
     Ok(())
 }
 
-/// Build a pure-Rust bare-earth `favor-low-points` grid -> structured TIN surface ->
-/// marching-squares stitched contour polylines in full `f64` world coordinates.
+/// Build a pure-Rust bare-earth `favor-low-points` sparse grid -> unbiased TIN surface ->
+/// triangle-exact stitched contour polylines in full `f64` world coordinates.
 pub fn build_bare_earth_surface(
     cloud: &PointCloud,
     params: &SurfaceParams,
@@ -172,11 +183,16 @@ pub fn build_bare_earth_surface(
         return Err(PccError::InvalidData(SURFACE_ERR_EMPTY_CLOUD.into()));
     }
 
-    let mut class_mask = 0u32;
-    let filter_classes = !params.ground_classes.is_empty();
-    for &cls in &params.ground_classes {
-        class_mask |= 1u32 << (cls as u32);
-    }
+    let effective_mask = if params.ground_classes.is_empty() {
+        params.class_mask
+    } else {
+        let mut ground_mask = 0u32;
+        for &cls in &params.ground_classes {
+            ground_mask |= 1u32 << (cls as u32);
+        }
+        ground_mask & params.class_mask
+    };
+    let filter_classes = effective_mask != u32::MAX;
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -202,7 +218,7 @@ pub fn build_bare_earth_surface(
         }
         if filter_classes {
             let cls = pt.classification();
-            if cls > 31 || (class_mask & (1u32 << (cls as u32))) == 0 {
+            if cls > 31 || (effective_mask & (1u32 << (cls as u32))) == 0 {
                 continue;
             }
         }
@@ -241,12 +257,15 @@ pub fn build_bare_earth_surface(
     }
     let nx = nx_f as usize;
     let ny = ny_f as usize;
-    let total_cells = nx
+    if nx
         .checked_mul(ny)
-        .filter(|&n| n <= MAX_SURFACE_GRID_CELLS)
-        .ok_or_else(|| PccError::InvalidData(SURFACE_ERR_GRID_TOO_LARGE.into()))?;
+        .is_none_or(|n| n > MAX_SURFACE_GRID_CELLS)
+    {
+        return Err(PccError::InvalidData(SURFACE_ERR_GRID_TOO_LARGE.into()));
+    }
 
-    let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); total_cells];
+    // Sparse buckets keyed by (ix, iy) so memory scales with populated cells, not bbox area.
+    let mut buckets: HashMap<(usize, usize), Vec<[f64; 3]>> = HashMap::new();
     let ox = cloud.origin_world.x;
     let oy = cloud.origin_world.y;
     let oz = cloud.origin_world.z;
@@ -255,65 +274,99 @@ pub fn build_bare_earth_surface(
         let pt = cloud.points[idx];
         let ix = (((pt.pos[0] as f64 - min_x) / cell_size).floor() as usize).min(nx - 1);
         let iy = (((pt.pos[1] as f64 - min_y) / cell_size).floor() as usize).min(ny - 1);
-        let cell_idx = iy * nx + ix;
-        buckets[cell_idx].push(oz + pt.pos[2] as f64);
+        let world_pt = [
+            ox + pt.pos[0] as f64,
+            oy + pt.pos[1] as f64,
+            oz + pt.pos[2] as f64,
+        ];
+        buckets.entry((ix, iy)).or_default().push(world_pt);
     }
 
+    // Sort active cell keys by (iy, ix) for deterministic node/face ordering.
+    let mut cell_keys: Vec<(usize, usize)> = buckets.keys().copied().collect();
+    cell_keys.sort_unstable_by_key(|&(ix, iy)| (iy, ix));
+
     let pct = params.low_percentile as f64;
-    let mut cell_z: Vec<Option<f64>> = vec![None; total_cells];
-    let mut cell_node: Vec<Option<usize>> = vec![None; total_cells];
-    let mut nodes: Vec<[f64; 3]> = Vec::new();
+    let mut cell_node: HashMap<(usize, usize), usize> = HashMap::with_capacity(cell_keys.len());
+    let mut nodes: Vec<[f64; 3]> = Vec::with_capacity(cell_keys.len());
     let mut z_min = f64::INFINITY;
     let mut z_max = f64::NEG_INFINITY;
 
-    for iy in 0..ny {
-        let wy = oy + min_y + (iy as f64 + 0.5) * cell_size;
-        for ix in 0..nx {
-            let cell_idx = iy * nx + ix;
-            let vals = &mut buckets[cell_idx];
-            if vals.is_empty() {
-                continue;
-            }
-            let k = (((vals.len() - 1) as f64) * pct)
-                .round()
-                .clamp(0.0, (vals.len() - 1) as f64) as usize;
-            let (_, &mut wz, _) = vals.select_nth_unstable_by(k, f64::total_cmp);
-            if !wz.is_finite() {
-                continue;
-            }
-            let wx = ox + min_x + (ix as f64 + 0.5) * cell_size;
-            let node_idx = nodes.len();
-            nodes.push([wx, wy, wz]);
-            cell_z[cell_idx] = Some(wz);
-            cell_node[cell_idx] = Some(node_idx);
-            if wz < z_min {
-                z_min = wz;
-            }
-            if wz > z_max {
-                z_max = wz;
-            }
+    for key in &cell_keys {
+        let Some(vals) = buckets.get_mut(key) else {
+            continue;
+        };
+        if vals.is_empty() {
+            continue;
+        }
+        let k = (((vals.len() - 1) as f64) * pct)
+            .round()
+            .clamp(0.0, (vals.len() - 1) as f64) as usize;
+        let (_, &mut chosen, _) = vals.select_nth_unstable_by(k, |a, b| {
+            a[2].total_cmp(&b[2])
+                .then_with(|| a[0].total_cmp(&b[0]))
+                .then_with(|| a[1].total_cmp(&b[1]))
+        });
+        if !chosen[0].is_finite() || !chosen[1].is_finite() || !chosen[2].is_finite() {
+            continue;
+        }
+        let node_idx = nodes.len();
+        // Place each TIN node at the exact (x, y, z) of the chosen low-percentile point
+        // so elevations on slopes are never biased by shifting to the cell center.
+        nodes.push(chosen);
+        cell_node.insert(*key, node_idx);
+        if chosen[2] < z_min {
+            z_min = chosen[2];
+        }
+        if chosen[2] > z_max {
+            z_max = chosen[2];
         }
     }
+    drop(buckets);
 
     let mut faces: Vec<[usize; 3]> = Vec::new();
+    let push_ccw = |a: usize, b: usize, c: usize, faces: &mut Vec<[usize; 3]>| {
+        let pa = nodes[a];
+        let pb = nodes[b];
+        let pc = nodes[c];
+        let cross = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+        if cross > 1e-12 {
+            faces.push([a, b, c]);
+        } else if cross < -1e-12 {
+            faces.push([a, c, b]);
+        }
+    };
+
     if nx >= 2 && ny >= 2 {
-        for iy in 0..(ny - 1) {
-            for ix in 0..(nx - 1) {
-                let n0 = cell_node[iy * nx + ix];
-                let n1 = cell_node[iy * nx + (ix + 1)];
-                let n2 = cell_node[(iy + 1) * nx + (ix + 1)];
-                let n3 = cell_node[(iy + 1) * nx + ix];
-                match (n0, n1, n2, n3) {
-                    (Some(a), Some(b), Some(c), Some(d)) => {
-                        faces.push([a, b, c]);
-                        faces.push([a, c, d]);
-                    }
-                    (Some(a), Some(b), Some(c), None) => faces.push([a, b, c]),
-                    (Some(a), Some(b), None, Some(d)) => faces.push([a, b, d]),
-                    (Some(a), None, Some(c), Some(d)) => faces.push([a, c, d]),
-                    (None, Some(b), Some(c), Some(d)) => faces.push([b, c, d]),
-                    _ => {}
+        let emit_quad = |qx: usize, qy: usize, faces: &mut Vec<[usize; 3]>| {
+            let n0 = cell_node.get(&(qx, qy)).copied();
+            let n1 = cell_node.get(&(qx + 1, qy)).copied();
+            let n2 = cell_node.get(&(qx + 1, qy + 1)).copied();
+            let n3 = cell_node.get(&(qx, qy + 1)).copied();
+            match (n0, n1, n2, n3) {
+                (Some(a), Some(b), Some(c), Some(d)) => {
+                    push_ccw(a, b, c, faces);
+                    push_ccw(a, c, d, faces);
                 }
+                (Some(a), Some(b), Some(c), None) => push_ccw(a, b, c, faces),
+                (Some(a), Some(b), None, Some(d)) => push_ccw(a, b, d, faces),
+                (Some(a), None, Some(c), Some(d)) => push_ccw(a, c, d, faces),
+                (None, Some(b), Some(c), Some(d)) => push_ccw(b, c, d, faces),
+                _ => {}
+            }
+        };
+
+        for &(cx, cy) in &cell_keys {
+            if !cell_node.contains_key(&(cx, cy)) || cy + 1 >= ny {
+                continue;
+            }
+            // Visit quad anchored at (cx, cy) (covers all cases where bottom-left is populated).
+            if cx + 1 < nx {
+                emit_quad(cx, cy, &mut faces);
+            }
+            // Also visit (cx - 1, cy) only when its bottom-left is empty (covers (None, b, c, d)).
+            if cx > 0 && !cell_node.contains_key(&(cx - 1, cy)) {
+                emit_quad(cx - 1, cy, &mut faces);
             }
         }
     }
@@ -323,12 +376,8 @@ pub fn build_bare_earth_surface(
     }
 
     let contours = extract_contours(
-        &cell_z,
-        nx,
-        ny,
-        ox + min_x,
-        oy + min_y,
-        cell_size,
+        &nodes,
+        &faces,
         z_min,
         z_max,
         params.contour_interval,
@@ -345,105 +394,60 @@ pub fn build_bare_earth_surface(
     })
 }
 
-#[derive(Clone, Copy)]
-struct Corner {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
 #[inline]
-fn interp_edge(a: Corner, b: Corner, level: f64) -> [f64; 2] {
-    let dz = b.z - a.z;
+fn interp_tri_edge(a: [f64; 3], b: [f64; 3], level: f64) -> [f64; 2] {
+    // Canonical endpoint ordering guarantees bit-identical intersection coordinates
+    // on shared edges regardless of triangle winding order.
+    let (p, q) = if (a[2], a[0], a[1]) <= (b[2], b[0], b[1]) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let dz = q[2] - p[2];
     let t = if dz.abs() < 1e-12 {
         0.5
     } else {
-        ((level - a.z) / dz).clamp(0.0, 1.0)
+        ((level - p[2]) / dz).clamp(0.0, 1.0)
     };
-    [a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t]
+    [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]
 }
 
-fn quad_segments(c: [Corner; 4], level: f64, out: &mut Vec<([f64; 2], [f64; 2])>) {
-    let mut case_idx = 0u8;
-    if c[0].z >= level {
-        case_idx |= 1;
-    }
-    if c[1].z >= level {
-        case_idx |= 2;
-    }
-    if c[2].z >= level {
-        case_idx |= 4;
-    }
-    if c[3].z >= level {
-        case_idx |= 8;
-    }
-    if case_idx == 0 || case_idx == 15 {
-        return;
-    }
-
-    // Edge indices: 0 = bottom (0-1), 1 = right (1-2), 2 = top (2-3), 3 = left (3-0).
-    let edge = |e: usize| -> [f64; 2] {
-        match e {
-            0 => interp_edge(c[0], c[1], level),
-            1 => interp_edge(c[1], c[2], level),
-            2 => interp_edge(c[2], c[3], level),
-            _ => interp_edge(c[3], c[0], level),
-        }
+#[inline]
+fn triangle_segment(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    level: f64,
+) -> Option<([f64; 2], [f64; 2])> {
+    let a0 = p0[2] >= level;
+    let a1 = p1[2] >= level;
+    let a2 = p2[2] >= level;
+    let (lone, o1, o2) = match (a0, a1, a2) {
+        (true, true, true) | (false, false, false) => return None,
+        (true, false, false) | (false, true, true) => (p0, p1, p2),
+        (false, true, false) | (true, false, true) => (p1, p2, p0),
+        (false, false, true) | (true, true, false) => (p2, p0, p1),
     };
-    let mut push = |e1: usize, e2: usize| {
-        let p1 = edge(e1);
-        let p2 = edge(e2);
-        let dx = p2[0] - p1[0];
-        let dy = p2[1] - p1[1];
-        if dx * dx + dy * dy > 1e-18 {
-            out.push((p1, p2));
-        }
-    };
-
-    let center_high = 0.25 * (c[0].z + c[1].z + c[2].z + c[3].z) >= level;
-    match case_idx {
-        1 | 14 => push(3, 0),
-        2 | 13 => push(0, 1),
-        3 | 12 => push(3, 1),
-        4 | 11 => push(1, 2),
-        5 => {
-            if center_high {
-                push(3, 2);
-                push(0, 1);
-            } else {
-                push(3, 0);
-                push(1, 2);
-            }
-        }
-        6 | 9 => push(0, 2),
-        7 | 8 => push(2, 3),
-        10 => {
-            if center_high {
-                push(3, 0);
-                push(1, 2);
-            } else {
-                push(3, 2);
-                push(0, 1);
-            }
-        }
-        _ => {}
+    let q1 = interp_tri_edge(lone, o1, level);
+    let q2 = interp_tri_edge(lone, o2, level);
+    let dx = q2[0] - q1[0];
+    let dy = q2[1] - q1[1];
+    if dx * dx + dy * dy > 1e-18 {
+        Some((q1, q2))
+    } else {
+        None
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn extract_contours(
-    cell_z: &[Option<f64>],
-    nx: usize,
-    ny: usize,
-    grid_origin_x: f64,
-    grid_origin_y: f64,
-    cell_size: f64,
+    nodes: &[[f64; 3]],
+    faces: &[[usize; 3]],
     z_min: f64,
     z_max: f64,
     interval: f64,
     major_every: usize,
 ) -> Result<Vec<DxfPolyline3d>> {
-    if nx < 2 || ny < 2 || (z_max - z_min) <= 1e-12 {
+    if faces.is_empty() || (z_max - z_min) <= 1e-12 {
         return Ok(Vec::new());
     }
     let start_f = (z_min / interval).floor();
@@ -465,6 +469,8 @@ fn extract_contours(
 
     let mut contours = Vec::new();
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut seen_edges: std::collections::HashSet<((i64, i64), (i64, i64))> =
+        std::collections::HashSet::new();
 
     for k in start_k..=end_k {
         let level = k as f64 * interval;
@@ -472,46 +478,19 @@ fn extract_contours(
             continue;
         }
         segs.clear();
-        for iy in 0..(ny - 1) {
-            let y0 = grid_origin_y + (iy as f64 + 0.5) * cell_size;
-            let y1 = y0 + cell_size;
-            for ix in 0..(nx - 1) {
-                let (Some(z0), Some(z1), Some(z2), Some(z3)) = (
-                    cell_z[iy * nx + ix],
-                    cell_z[iy * nx + (ix + 1)],
-                    cell_z[(iy + 1) * nx + (ix + 1)],
-                    cell_z[(iy + 1) * nx + ix],
-                ) else {
-                    continue;
-                };
-                let x0 = grid_origin_x + (ix as f64 + 0.5) * cell_size;
-                let x1 = x0 + cell_size;
-                quad_segments(
-                    [
-                        Corner {
-                            x: x0,
-                            y: y0,
-                            z: z0,
-                        },
-                        Corner {
-                            x: x1,
-                            y: y0,
-                            z: z1,
-                        },
-                        Corner {
-                            x: x1,
-                            y: y1,
-                            z: z2,
-                        },
-                        Corner {
-                            x: x0,
-                            y: y1,
-                            z: z3,
-                        },
-                    ],
-                    level,
-                    &mut segs,
-                );
+        seen_edges.clear();
+        for &[i0, i1, i2] in faces {
+            let Some((q1, q2)) = triangle_segment(nodes[i0], nodes[i1], nodes[i2], level) else {
+                continue;
+            };
+            let ka = quantize_xy(q1);
+            let kb = quantize_xy(q2);
+            if ka == kb {
+                continue;
+            }
+            let edge_key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+            if seen_edges.insert(edge_key) {
+                segs.push((q1, q2));
             }
         }
         if segs.is_empty() {
@@ -709,6 +688,7 @@ mod tests {
             cell_size: 1.0,
             low_percentile: 0.10,
             ground_classes: Vec::new(),
+            class_mask: u32::MAX,
             contour_interval: 0.5,
             major_every: 2, // 100.0 (skipped at min), 100.5 minor, 101.0 major, 101.5 minor
         };
@@ -758,6 +738,7 @@ mod tests {
             cell_size: 1.0,
             low_percentile: 0.90,
             ground_classes: vec![2],
+            class_mask: u32::MAX,
             contour_interval: 0.5,
             major_every: 5,
         };
@@ -786,6 +767,7 @@ mod tests {
             cell_size: 1.0,
             low_percentile: 0.5,
             ground_classes: Vec::new(),
+            class_mask: u32::MAX,
             contour_interval: 1.0,
             major_every: 2,
         };
@@ -909,15 +891,21 @@ mod tests {
             None
         )
         .is_err());
-        assert!(build_bare_earth_surface(
+        let err_too_large = build_bare_earth_surface(
             &cloud,
             &SurfaceParams {
-                cell_size: 0.001,
+                cell_size: 0.0004,
                 ..SurfaceParams::default()
             },
-            None
+            None,
         )
-        .is_err());
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_too_large.contains(SURFACE_ERR_GRID_TOO_LARGE),
+            "unexpected error: {}",
+            err_too_large
+        );
 
         // Path validation: append missing extension, reject control char & mismatched extension.
         let appended = validate_surface_output_path("/tmp/pcc_surf_out", "xml").unwrap();
@@ -975,6 +963,7 @@ mod tests {
             cell_size: 1.0,
             low_percentile: 0.5,
             ground_classes: Vec::new(),
+            class_mask: u32::MAX,
             contour_interval: 0.5,
             major_every: 2,
         };
@@ -996,5 +985,248 @@ mod tests {
             .polylines
             .iter()
             .any(|p| p.layer == CONTOUR_LAYER_MINOR));
+    }
+
+    #[test]
+    fn sloped_plane_node_z_matches_plane_at_node_xy() {
+        let origin = [500_000.0, 4_500_000.0, 100.0];
+        let mut pts = Vec::new();
+        // Multiple sub-cell points per 1 m cell so low_percentile=0.10 selects a point
+        // strictly downhill from the cell center on plane z = 100 + 0.1 * (x - ox).
+        for ix in 0..8 {
+            for iy in 0..8 {
+                for sx in 0..4 {
+                    for sy in 0..4 {
+                        let x = ix as f32 + (sx as f32 + 0.1) * 0.22;
+                        let y = iy as f32 + (sy as f32 + 0.1) * 0.22;
+                        let z = (0.1_f64 * x as f64) as f32;
+                        pts.push(CloudPointGpu::new([x, y, z], 0.5, [120, 120, 120, 255], 2));
+                    }
+                }
+            }
+        }
+        let cloud = make_cloud(origin, pts);
+        let params = SurfaceParams {
+            cell_size: 1.0,
+            low_percentile: 0.10,
+            ground_classes: Vec::new(),
+            class_mask: u32::MAX,
+            contour_interval: 0.2,
+            major_every: 5,
+        };
+        let surface = build_bare_earth_surface(&cloud, &params, None).unwrap();
+        assert_eq!(surface.nodes.len(), 64);
+        for node in &surface.nodes {
+            let expected_z = 100.0 + 0.1 * (node[0] - origin[0]);
+            assert!(
+                (node[2] - expected_z).abs() < 1e-6,
+                "node ({}, {}, {}) deviates from plane z={}",
+                node[0],
+                node[1],
+                node[2],
+                expected_z
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_class_mask_excludes_low_noise_points() {
+        let mut pts = Vec::new();
+        for ix in 0..5 {
+            for iy in 0..5 {
+                pts.push(CloudPointGpu::new(
+                    [ix as f32, iy as f32, 0.0],
+                    0.5,
+                    [110, 110, 110, 255],
+                    2,
+                ));
+                // Class 7 low noise 5 m below ground.
+                pts.push(CloudPointGpu::new(
+                    [ix as f32, iy as f32, -5.0],
+                    0.5,
+                    [200, 40, 40, 255],
+                    7,
+                ));
+            }
+        }
+        let cloud = make_cloud([0.0, 0.0, 100.0], pts);
+        let params_all = SurfaceParams {
+            cell_size: 1.0,
+            low_percentile: 0.10,
+            ground_classes: Vec::new(),
+            class_mask: u32::MAX,
+            contour_interval: 0.5,
+            major_every: 5,
+        };
+        let surf_all = build_bare_earth_surface(&cloud, &params_all, None).unwrap();
+        assert!((surf_all.z_min - 95.0).abs() < 1e-5);
+
+        let params_hide_7 = SurfaceParams {
+            class_mask: !(1u32 << 7),
+            ..params_all
+        };
+        let surf_clean = build_bare_earth_surface(&cloud, &params_hide_7, None).unwrap();
+        assert!(
+            (surf_clean.z_min - 100.0).abs() < 1e-5,
+            "hidden class 7 must not pull z_min down, got {}",
+            surf_clean.z_min
+        );
+    }
+
+    #[test]
+    fn sparse_1km_cloud_builds_at_1m_cell_size() {
+        let mut pts = Vec::new();
+        // Two distant 5x5 m patches across a 1000x1000 m extent (> 1M bbox cells, 50 populated).
+        for base in [0.0_f32, 1000.0_f32] {
+            for ix in 0..5 {
+                for iy in 0..5 {
+                    let x = base + ix as f32;
+                    let y = base + iy as f32;
+                    pts.push(CloudPointGpu::new(
+                        [x, y, ix as f32 * 0.4],
+                        0.5,
+                        [120, 120, 120, 255],
+                        2,
+                    ));
+                }
+            }
+        }
+        let cloud = make_cloud([500_000.0, 4_500_000.0, 50.0], pts);
+        let params = SurfaceParams {
+            cell_size: 1.0,
+            low_percentile: 0.10,
+            ground_classes: Vec::new(),
+            class_mask: u32::MAX,
+            contour_interval: 0.5,
+            major_every: 2,
+        };
+        let surface = build_bare_earth_surface(&cloud, &params, None).unwrap();
+        assert_eq!(surface.nodes.len(), 50);
+        assert_eq!(surface.faces.len(), 2 * 4 * 4 * 2);
+        assert!(!surface.contours.is_empty());
+    }
+
+    #[test]
+    fn contour_vertices_lie_on_tin_face_edges_at_exact_level() {
+        // Include an L-shaped 3-node edge triangle alongside full quads.
+        let pts = vec![
+            CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.2, 0.1, 1.4], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([0.1, 1.3, 2.1], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([1.1, 1.2, 0.6], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([2.3, 0.2, 0.2], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([2.2, 1.1, 1.9], 0.5, [100, 100, 100, 255], 2),
+            // Extra corner creating a standalone 3-node boundary triangle (no 4th corner).
+            CloudPointGpu::new([3.2, 0.3, 1.7], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([3.1, 1.2, 0.3], 0.5, [100, 100, 100, 255], 2),
+            CloudPointGpu::new([2.1, 2.2, 0.1], 0.5, [100, 100, 100, 255], 2),
+        ];
+        let cloud = make_cloud([100.0, 200.0, 10.0], pts);
+        let params = SurfaceParams {
+            cell_size: 1.0,
+            low_percentile: 0.5,
+            ground_classes: Vec::new(),
+            class_mask: u32::MAX,
+            contour_interval: 0.5,
+            major_every: 2,
+        };
+        let surface = build_bare_earth_surface(&cloud, &params, None).unwrap();
+        assert!(!surface.contours.is_empty());
+
+        let on_edge = |v: [f64; 3], a: [f64; 3], b: [f64; 3]| -> bool {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            if len2 <= 1e-18 {
+                return false;
+            }
+            let t = ((v[0] - a[0]) * ab[0] + (v[1] - a[1]) * ab[1] + (v[2] - a[2]) * ab[2]) / len2;
+            if !(-1e-9..=1.0 + 1e-9).contains(&t) {
+                return false;
+            }
+            let px = a[0] + t * ab[0];
+            let py = a[1] + t * ab[1];
+            let pz = a[2] + t * ab[2];
+            let d2 = (v[0] - px).powi(2) + (v[1] - py).powi(2) + (v[2] - pz).powi(2);
+            d2 < 1e-12
+        };
+
+        for pl in &surface.contours {
+            let level = pl.vertices[0][2];
+            let ratio = level / params.contour_interval;
+            assert!(
+                (ratio - ratio.round()).abs() < 1e-9,
+                "contour Z {} not on interval {}",
+                level,
+                params.contour_interval
+            );
+            for &v in &pl.vertices {
+                assert!((v[2] - level).abs() < 1e-9);
+                let found = surface.faces.iter().any(|&[i0, i1, i2]| {
+                    let p0 = surface.nodes[i0];
+                    let p1 = surface.nodes[i1];
+                    let p2 = surface.nodes[i2];
+                    on_edge(v, p0, p1) || on_edge(v, p1, p2) || on_edge(v, p2, p0)
+                });
+                assert!(
+                    found,
+                    "contour vertex {:?} does not lie on any TIN face edge",
+                    v
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn landxml_units_always_emitted_and_handles_bare_ft_and_unknown() {
+        let pts = vec![
+            CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [0, 0, 0, 255], 2),
+            CloudPointGpu::new([1.0, 0.0, 1.0], 0.5, [0, 0, 0, 255], 2),
+            CloudPointGpu::new([0.0, 1.0, 0.5], 0.5, [0, 0, 0, 255], 2),
+        ];
+        let cloud = make_cloud([0.0; 3], pts);
+        let surface = build_bare_earth_surface(&cloud, &SurfaceParams::default(), None).unwrap();
+        let out_xml =
+            std::env::temp_dir().join(format!("pcc_units_test_{}.xml", std::process::id()));
+
+        let cases = [
+            ("m", "linearUnit=\"meter\"", false),
+            ("us-ft", "linearUnit=\"USSurveyFoot\"", false),
+            ("ft_us", "linearUnit=\"USSurveyFoot\"", false),
+            ("ft", "linearUnit=\"foot\"", true),
+            ("intl-ft", "linearUnit=\"foot\"", false),
+            ("unknown", "linearUnit=\"meter\"", true),
+            ("", "linearUnit=\"meter\"", true),
+            ("bad--unit", "linearUnit=\"meter\"", true),
+        ];
+        for (unit, expected_attr, expect_comment) in cases {
+            let crs = CrsInfo {
+                label: "Test".into(),
+                units: unit.into(),
+                wkt: None,
+            };
+            write_landxml_1_2(&surface, &crs, &out_xml).unwrap();
+            let xml = std::fs::read_to_string(&out_xml).unwrap();
+            assert!(xml.contains("<Units>"), "missing <Units> for '{}'", unit);
+            assert!(
+                xml.contains(expected_attr),
+                "expected {} for '{}', got:\n{}",
+                expected_attr,
+                unit,
+                xml
+            );
+            assert_eq!(
+                xml.contains("<!--"),
+                expect_comment,
+                "comment expectation mismatch for '{}'",
+                unit
+            );
+            if unit == "bad--unit" {
+                assert!(
+                    !xml.contains("bad--unit"),
+                    "raw -- must be escaped in comment"
+                );
+            }
+        }
+        drop(std::fs::remove_file(&out_xml));
     }
 }
