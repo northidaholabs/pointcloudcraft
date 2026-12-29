@@ -4,16 +4,21 @@ use pcc_core::DxfDocument;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+const CLOUD_LOADING_BLOCK_MSG: &str =
+    "Wait for point cloud load to finish before loading DXF/workspace";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DroppedFileKind {
     PointCloud,
     DxfOverlay,
     Workspace,
+    ComingSoon,
     Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceDialogKind {
+    OpenCloud,
     SaveWorkspace,
     LoadWorkspace,
     OpenDxf,
@@ -37,7 +42,7 @@ impl FileDialogState {
             || self.open_dxf_rx.is_some()
     }
 
-    fn open_dialog(
+    pub(crate) fn open_dialog(
         &mut self,
         kind: WorkspaceDialogKind,
         default_name: Option<String>,
@@ -54,8 +59,8 @@ impl FileDialogState {
 /// Classify a dropped or picked path without touching the filesystem.
 ///
 /// Handles `.pcc.json` (case-insensitive) as `Workspace`, `.dxf` as `DxfOverlay`,
-/// and `.las`, `.laz`, `.ply`, `.tzf`, `.e57` as `PointCloud`. Plain `.json` and
-/// all other extensions are classified as `Unsupported`.
+/// `.las`, `.laz`, `.ply`, and `.tzf` as `PointCloud`, and `.e57` as `ComingSoon`.
+/// Plain `.json` and all other extensions are classified as `Unsupported`.
 pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return DroppedFileKind::Unsupported;
@@ -71,7 +76,8 @@ pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
         .as_deref()
     {
         Some("dxf") => DroppedFileKind::DxfOverlay,
-        Some("las" | "laz" | "ply" | "tzf" | "e57") => DroppedFileKind::PointCloud,
+        Some("las" | "laz" | "ply" | "tzf") => DroppedFileKind::PointCloud,
+        Some("e57") => DroppedFileKind::ComingSoon,
         _ => DroppedFileKind::Unsupported,
     }
 }
@@ -229,9 +235,16 @@ impl PccApp {
         }
     }
 
+    /// Load an R12 3D DXF overlay onto the active cloud without clearing cloud or QA state.
+    ///
+    /// Parsing is intentionally synchronous in this PR: typical corridor/site overlays are
+    /// small (under ~10 MB / a few thousand entities) and parse in milliseconds. Keeping
+    /// this synchronous avoids stale-result races with concurrent point cloud loads and
+    /// preserves a deterministic RPC and unit-test contract; background parsing with
+    /// load-epoch cancellation should be added if multi-tens-of-MB DXF overlays become common.
     pub(crate) fn load_dxf_overlay_from_path(&mut self, path: &Path) -> Result<usize, String> {
         if self.loading.is_some() {
-            return Err("Wait for point cloud load to finish before loading DXF/workspace".into());
+            return Err(CLOUD_LOADING_BLOCK_MSG.into());
         }
         validate_dxf_overlay_path(path)?;
         let doc = DxfDocument::from_dxf_path(path)
@@ -262,23 +275,24 @@ impl PccApp {
         Ok(total)
     }
 
+    /// Route a dropped file path by extension.
+    ///
+    /// Point cloud loads run asynchronously via `load_cloud_path`. DXF overlay and
+    /// `.pcc.json` workspace loads are intentionally synchronous in this PR because typical
+    /// overlays and workspaces are small (under ~10 MB) and parse in milliseconds; this
+    /// avoids stale-result races with in-flight cloud loads without adding extra worker
+    /// state in this change.
     pub(crate) fn route_dropped_file(&mut self, path: PathBuf) {
         match classify_dropped_path(&path) {
             DroppedFileKind::PointCloud => self.load_cloud_path(path),
             DroppedFileKind::DxfOverlay => {
-                if self.loading.is_some() {
-                    self.status_msg =
-                        "Wait for point cloud load to finish before loading DXF/workspace".into();
-                    return;
-                }
                 if let Err(err) = self.load_dxf_overlay_from_path(&path) {
                     self.status_msg = err;
                 }
             }
             DroppedFileKind::Workspace => {
                 if self.loading.is_some() {
-                    self.status_msg =
-                        "Wait for point cloud load to finish before loading DXF/workspace".into();
+                    self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
                     return;
                 }
                 let label = path
@@ -298,6 +312,9 @@ impl PccApp {
                         self.status_msg = format!("Workspace load error: {err}");
                     }
                 }
+            }
+            DroppedFileKind::ComingSoon => {
+                self.status_msg = ".e57 import is not yet available (coming in PR 5)".into();
             }
             DroppedFileKind::Unsupported => {
                 let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -322,7 +339,7 @@ impl PccApp {
                 std::thread::spawn(move || {
                     let picked = rfd::FileDialog::new()
                         .set_file_name(&default_name)
-                        .add_filter("PointCloudCraft Workspace (.pcc.json)", &["json"])
+                        .add_filter("PointCloudCraft Workspace (.pcc.json)", &["json", "JSON"])
                         .save_file();
                     if tx.send(picked).is_err() {
                         // UI closed before save workspace dialog returned.
@@ -337,8 +354,7 @@ impl PccApp {
 
     pub(crate) fn load_workspace_dialog_async(&mut self) {
         if self.loading.is_some() {
-            self.status_msg =
-                "Wait for point cloud load to finish before loading DXF/workspace".into();
+            self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
             return;
         }
         if self.file_dialogs.load_workspace_rx.is_some() {
@@ -350,7 +366,7 @@ impl PccApp {
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
                     let picked = rfd::FileDialog::new()
-                        .add_filter("PointCloudCraft Workspace (.pcc.json)", &["json"])
+                        .add_filter("PointCloudCraft Workspace (.pcc.json)", &["json", "JSON"])
                         .pick_file();
                     if tx.send(picked).is_err() {
                         // UI closed before load workspace dialog returned.
@@ -364,8 +380,7 @@ impl PccApp {
 
     pub(crate) fn open_dxf_overlay_dialog_async(&mut self) {
         if self.loading.is_some() {
-            self.status_msg =
-                "Wait for point cloud load to finish before loading DXF/workspace".into();
+            self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
             return;
         }
         if self.file_dialogs.open_dxf_rx.is_some() {
@@ -443,9 +458,7 @@ impl PccApp {
                 self.file_dialogs.load_workspace_rx = None;
                 if let Some(path) = opt_path {
                     if self.loading.is_some() {
-                        self.status_msg =
-                            "Wait for point cloud load to finish before loading DXF/workspace"
-                                .into();
+                        self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
                         return;
                     }
                     let label = path
@@ -618,8 +631,6 @@ mod tests {
             "cloud.PLY",
             "station.tzf",
             "STATION.TZF",
-            "site.e57",
-            "Site.E57",
             "/data/sub/cloud.LaZ",
         ];
         for p in clouds {
@@ -627,6 +638,14 @@ mod tests {
                 classify_dropped_path(Path::new(p)),
                 DroppedFileKind::PointCloud,
                 "expected PointCloud for {p}"
+            );
+        }
+
+        for p in ["site.e57", "Site.E57", "/data/scan.E57"] {
+            assert_eq!(
+                classify_dropped_path(Path::new(p)),
+                DroppedFileKind::ComingSoon,
+                "expected ComingSoon for {p}"
             );
         }
 
@@ -952,10 +971,7 @@ mod tests {
         doc.write_dxf(&dxf_path).unwrap();
 
         app.route_dropped_file(dxf_path.clone());
-        assert_eq!(
-            app.status_msg,
-            "Wait for point cloud load to finish before loading DXF/workspace"
-        );
+        assert_eq!(app.status_msg, CLOUD_LOADING_BLOCK_MSG);
         assert_eq!(
             app.overlay_dxf.as_ref().unwrap().points[0].layer,
             "EXISTING"
@@ -965,20 +981,14 @@ mod tests {
         app.save_workspace_to_path(&ws_path).unwrap();
         app.status_msg.clear();
         app.route_dropped_file(ws_path.clone());
-        assert_eq!(
-            app.status_msg,
-            "Wait for point cloud load to finish before loading DXF/workspace"
-        );
+        assert_eq!(app.status_msg, CLOUD_LOADING_BLOCK_MSG);
 
         let (tx, rx) = mpsc::channel();
         app.file_dialogs.load_workspace_rx = Some(rx);
         tx.send(Some(ws_path.clone())).unwrap();
         app.status_msg.clear();
         app.poll_workspace_and_dxf_dialogs();
-        assert_eq!(
-            app.status_msg,
-            "Wait for point cloud load to finish before loading DXF/workspace"
-        );
+        assert_eq!(app.status_msg, CLOUD_LOADING_BLOCK_MSG);
 
         drop(std::fs::remove_file(&dxf_path));
         drop(std::fs::remove_file(&ws_path));
@@ -1124,5 +1134,196 @@ mod tests {
 
         drop(std::fs::remove_file(&link_dxf));
         drop(std::fs::remove_file(&real_dxf));
+    }
+
+    #[test]
+    fn dropping_e57_before_loader_sets_clear_error_and_preserves_cloud_overlay_qa() {
+        let mut app = test_app(false);
+        let orig_name = app.cloud.name.clone();
+        let orig_pts = app.cloud.points.len();
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [1.0, 2.0, 3.0]).unwrap();
+        app.overlay_dxf = Some(ov);
+        app.set_active_qa_status_with_undo(QaStatus::Accepted);
+        let orig_counts = app.qa_queue.counts();
+        let orig_undo = app.undo_stack.len();
+
+        for path in ["site.e57", "SITE.E57", "/tmp/scan.E57"] {
+            app.status_msg.clear();
+            app.route_dropped_file(PathBuf::from(path));
+            assert_eq!(
+                app.status_msg, ".e57 import is not yet available (coming in PR 5)",
+                "unexpected status for {path}"
+            );
+            assert!(app.loading.is_none());
+            assert_eq!(app.cloud.name, orig_name);
+            assert_eq!(app.cloud.points.len(), orig_pts);
+            assert_eq!(app.overlay_dxf.as_ref().unwrap().points.len(), 1);
+            assert_eq!(app.qa_queue.counts(), orig_counts);
+            assert_eq!(app.undo_stack.len(), orig_undo);
+        }
+    }
+
+    #[test]
+    fn file_shortcuts_ctrl_s_ctrl_o_dispatch_and_are_suppressed_when_palette_open_or_text_focused()
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        type RecordedCalls = Rc<RefCell<Vec<(WorkspaceDialogKind, Option<String>)>>>;
+
+        let mut app = test_app(false);
+        let calls: RecordedCalls = Rc::new(RefCell::new(Vec::new()));
+        let senders = Rc::new(RefCell::new(Vec::new()));
+        let calls_hook = Rc::clone(&calls);
+        let senders_hook = Rc::clone(&senders);
+        app.file_dialogs.dialog_opener = Some(Box::new(move |kind, default_name| {
+            calls_hook.borrow_mut().push((kind, default_name));
+            let (tx, rx) = mpsc::channel();
+            senders_hook.borrow_mut().push(tx);
+            rx
+        }));
+
+        let run_key = |app: &mut PccApp,
+                       ctx: &egui::Context,
+                       key: egui::Key,
+                       modifiers: egui::Modifiers,
+                       focus_text: bool|
+         -> bool {
+            let mut text = String::new();
+            let mut wants_kb = false;
+            let raw = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _out = ctx.run(raw, |ctx| {
+                if focus_text {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.add(egui::TextEdit::singleline(&mut text));
+                        resp.request_focus();
+                    });
+                }
+                wants_kb = ctx.wants_keyboard_input();
+                app.handle_file_shortcuts(ctx);
+            });
+            wants_kb
+        };
+
+        let ctx = egui::Context::default();
+
+        // 1. Ctrl+S dispatches SaveWorkspace dialog.
+        app.status_msg.clear();
+        assert!(!run_key(
+            &mut app,
+            &ctx,
+            egui::Key::S,
+            egui::Modifiers::COMMAND,
+            false
+        ));
+        assert!(app.file_dialogs.save_workspace_rx.is_some());
+        assert!(app.pick_file_rx.is_none());
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(calls.borrow()[0].0, WorkspaceDialogKind::SaveWorkspace);
+        assert!(calls.borrow()[0]
+            .1
+            .as_deref()
+            .is_some_and(|s| s.ends_with(".pcc.json")));
+        app.file_dialogs.save_workspace_rx = None;
+
+        // 2. Ctrl+O dispatches OpenCloud dialog.
+        app.status_msg.clear();
+        assert!(!run_key(
+            &mut app,
+            &ctx,
+            egui::Key::O,
+            egui::Modifiers::COMMAND,
+            false
+        ));
+        assert!(app.pick_file_rx.is_some());
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(calls.borrow()[1], (WorkspaceDialogKind::OpenCloud, None));
+        app.pick_file_rx = None;
+
+        // 3. Ctrl+Shift+S is ignored.
+        let ctrl_shift = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(!run_key(&mut app, &ctx, egui::Key::S, ctrl_shift, false));
+        assert_eq!(calls.borrow().len(), 2);
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+
+        // 4. Palette open suppresses both Ctrl+S and Ctrl+O.
+        app.show_palette = true;
+        run_key(
+            &mut app,
+            &ctx,
+            egui::Key::S,
+            egui::Modifiers::COMMAND,
+            false,
+        );
+        run_key(
+            &mut app,
+            &ctx,
+            egui::Key::O,
+            egui::Modifiers::COMMAND,
+            false,
+        );
+        assert_eq!(calls.borrow().len(), 2);
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+        assert!(app.pick_file_rx.is_none());
+        app.show_palette = false;
+
+        // 5. Focused text widget suppresses both Ctrl+S and Ctrl+O.
+        let text_ctx = egui::Context::default();
+        // Prime focus in frame 1 so frame 2 starts with ctx.wants_keyboard_input() == true.
+        run_key(
+            &mut app,
+            &text_ctx,
+            egui::Key::A,
+            egui::Modifiers::NONE,
+            true,
+        );
+        assert!(run_key(
+            &mut app,
+            &text_ctx,
+            egui::Key::S,
+            egui::Modifiers::COMMAND,
+            true,
+        ));
+        assert!(run_key(
+            &mut app,
+            &text_ctx,
+            egui::Key::O,
+            egui::Modifiers::COMMAND,
+            true,
+        ));
+        assert_eq!(calls.borrow().len(), 2);
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+        assert!(app.pick_file_rx.is_none());
+
+        // 6. Ctrl+S does not fire unmodified S, and unmodified S does not open save dialog.
+        let orig_counts = app.qa_queue.counts();
+        let orig_show_qa = app.show_qa;
+        app.status_msg.clear();
+        app.handle_unmodified_key(egui::Key::S, egui::Modifiers::COMMAND);
+        assert_eq!(app.qa_queue.counts(), orig_counts);
+        assert_eq!(app.show_qa, orig_show_qa);
+        assert!(app.status_msg.is_empty());
+        run_key(&mut app, &ctx, egui::Key::S, egui::Modifiers::NONE, false);
+        assert_eq!(calls.borrow().len(), 2);
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+
+        app.file_dialogs.dialog_opener = None;
     }
 }
