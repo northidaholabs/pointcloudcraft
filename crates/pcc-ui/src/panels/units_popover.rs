@@ -5,7 +5,6 @@ use eframe::egui;
 use pcc_core::{
     convert_scale_factor, parse_linear_unit, validate_crs_label, CrsInfo, LinearUnit,
     ERR_INVALID_CRS_LABEL, ERR_INVALID_EXPORT_UNITS, ERR_INVALID_SOURCE_UNITS,
-    ERR_MISSING_SOURCE_UNITS_PARAM,
 };
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -424,8 +423,9 @@ impl PccApp {
         };
 
         // Phase 1: Validate ALL parameters atomically before mutating state.
+        // All fields are optional with symmetric keep-current semantics when omitted.
         let new_source_override: Option<LinearUnit> = match params.get("source_units") {
-            None => return err(-32602, ERR_MISSING_SOURCE_UNITS_PARAM),
+            None => self.units.unit_override,
             Some(Value::Null) => None,
             Some(Value::String(s)) => {
                 let t = s.trim();
@@ -585,20 +585,18 @@ mod tests {
         .unwrap();
 
         let cases = [
-            (json!({}), ERR_MISSING_SOURCE_UNITS_PARAM),
             (
                 json!({ "source_units": "furlongs" }),
                 ERR_INVALID_SOURCE_UNITS,
             ),
             (json!({ "source_units": 42 }), ERR_INVALID_SOURCE_UNITS),
+            (json!({ "export_units": "km" }), ERR_INVALID_EXPORT_UNITS),
+            (json!({ "export_units": 99 }), ERR_INVALID_EXPORT_UNITS),
             (
                 json!({ "source_units": "meters", "export_units": "km" }),
                 ERR_INVALID_EXPORT_UNITS,
             ),
-            (
-                json!({ "source_units": "meters", "crs_label": "bad\nlabel" }),
-                ERR_INVALID_CRS_LABEL,
-            ),
+            (json!({ "crs_label": "bad\nlabel" }), ERR_INVALID_CRS_LABEL),
         ];
 
         for (params, expected_msg) in cases {
@@ -612,6 +610,69 @@ mod tests {
             assert_eq!(app.units.export_unit, Some(LinearUnit::Meters));
             assert_eq!(app.units.crs_label_override.as_deref(), Some("Keep Me"));
         }
+    }
+
+    #[test]
+    fn rpc_set_units_partial_update_preserves_unspecified_fields() {
+        let mut app = test_app(false);
+        let orig_header_label = app.cloud.crs.label.clone();
+
+        app.handle_control_rpc(
+            json!(1),
+            "pcc.set_units",
+            &json!({
+                "source_units": "us_ft",
+                "export_units": "meters",
+                "crs_label": "Initial Label"
+            }),
+        )
+        .unwrap();
+
+        // Updating crs_label alone must preserve unit_override and export_unit.
+        let r1 = app
+            .handle_control_rpc(
+                json!(2),
+                "pcc.set_units",
+                &json!({ "crs_label": "EPSG:2243" }),
+            )
+            .unwrap();
+        assert!(r1.get("error").is_none(), "unexpected error: {r1}");
+        assert_eq!(r1["result"]["source_units"], "us_ft");
+        assert_eq!(r1["result"]["source_units_overridden"], true);
+        assert_eq!(r1["result"]["export_units"], "meters");
+        assert_eq!(r1["result"]["crs_label"], "EPSG:2243");
+        assert!((r1["result"]["export_scale_factor"].as_f64().unwrap() - US_FT_TO_M).abs() < 1e-12);
+
+        // Updating export_units alone preserves source_units and crs_label.
+        let r2 = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.set_units",
+                &json!({ "export_units": "intl_ft" }),
+            )
+            .unwrap();
+        assert!(r2.get("error").is_none(), "unexpected error: {r2}");
+        assert_eq!(app.units.unit_override, Some(LinearUnit::UsSurveyFeet));
+        assert_eq!(app.units.export_unit, Some(LinearUnit::InternationalFeet));
+        assert_eq!(app.units.crs_label_override.as_deref(), Some("EPSG:2243"));
+
+        // Empty object is a valid no-op keeping all current overrides.
+        let r3 = app
+            .handle_control_rpc(json!(4), "pcc.set_units", &json!({}))
+            .unwrap();
+        assert!(r3.get("error").is_none(), "unexpected error: {r3}");
+        assert_eq!(app.units.unit_override, Some(LinearUnit::UsSurveyFeet));
+        assert_eq!(app.units.export_unit, Some(LinearUnit::InternationalFeet));
+        assert_eq!(app.units.crs_label_override.as_deref(), Some("EPSG:2243"));
+
+        // Clearing crs_label alone reverts label to header while preserving unit overrides.
+        let r4 = app
+            .handle_control_rpc(json!(5), "pcc.set_units", &json!({ "crs_label": null }))
+            .unwrap();
+        assert!(r4.get("error").is_none(), "unexpected error: {r4}");
+        assert_eq!(app.units.unit_override, Some(LinearUnit::UsSurveyFeet));
+        assert_eq!(app.units.export_unit, Some(LinearUnit::InternationalFeet));
+        assert_eq!(app.cloud.crs.label, orig_header_label);
     }
 
     #[test]
@@ -680,6 +741,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut app = test_app(false);
+        app.cloud.crs = CrsInfo {
+            label: "NAD83 / Idaho West".into(),
+            units: "us-ft".into(),
+            wkt: Some("PROJCS[\"NAD83 / Idaho West (ftUS)\"]".into()),
+        };
+        app.units.reset_for_cloud(app.cloud.crs.clone());
+        let orig_origin = app.cloud.origin_world;
+        let orig_bounds = app.cloud.bounds.clone();
         app.drafted_polylines.push(pcc_core::DxfPolyline3d {
             layer: "CURB".into(),
             vertices: vec![[1000.0, 2000.0, 100.0], [1010.0, 2000.0, 100.5]],
@@ -702,8 +771,9 @@ mod tests {
         let out_dxf = dir.join("converted_export.dxf");
         assert!(out_dxf.is_file(), "status: {}", app.status_msg);
 
-        // Source drafted polyline stays in US Survey Feet.
+        // Source drafted polyline and cloud CRS/WKT stay in US Survey Feet.
         assert_eq!(app.drafted_polylines[0].vertices[0][0], 1000.0);
+        assert!(app.cloud.crs.wkt.is_some());
 
         // Exported DXF vertices are scaled to Meters.
         let loaded = pcc_core::DxfDocument::from_dxf_path(&out_dxf).unwrap();
@@ -715,10 +785,45 @@ mod tests {
         assert!((curb.vertices[0][0] - 1000.0 * US_FT_TO_M).abs() < 1e-4);
         assert!((curb.vertices[1][2] - 100.5 * US_FT_TO_M).abs() < 1e-4);
 
-        // Receipt records converted export units (`m`).
+        // Receipt clears stale foot-based WKT, annotates label conversion, and scales origin/bounds.
         let receipt_path = out_dxf.with_extension("receipt.json");
         let receipt = pcc_core::Receipt::verify_file_for_dxf(&receipt_path, &out_dxf).unwrap();
         assert_eq!(receipt.crs.units, "m");
+        assert_eq!(receipt.crs.wkt, None);
+        assert_eq!(
+            receipt.crs.label,
+            "NAD83 / Idaho West (converted from us-ft to m)"
+        );
+        let r_bounds = receipt.bounds.expect("receipt bounds");
+        for i in 0..3 {
+            assert!(
+                (receipt.origin_world[i] - orig_origin[i] * US_FT_TO_M).abs() < 1e-9,
+                "origin_world[{i}] mismatch"
+            );
+            assert!(
+                (r_bounds.min_world[i] - orig_bounds.min_world[i] * US_FT_TO_M).abs() < 1e-9,
+                "min_world[{i}] mismatch"
+            );
+            assert!(
+                (r_bounds.max_world[i] - orig_bounds.max_world[i] * US_FT_TO_M).abs() < 1e-9,
+                "max_world[{i}] mismatch"
+            );
+            assert!(
+                (r_bounds.min_local[i] - (orig_bounds.min_local[i] as f64 * US_FT_TO_M) as f32)
+                    .abs()
+                    < 1e-5,
+                "min_local[{i}] mismatch"
+            );
+            assert!(
+                (r_bounds.max_local[i] - (orig_bounds.max_local[i] as f64 * US_FT_TO_M) as f32)
+                    .abs()
+                    < 1e-5,
+                "max_local[{i}] mismatch"
+            );
+        }
+        // Check scaled receipt world bounds match scaled DXF cloud-point span.
+        let dx_dxf = curb.vertices[1][0] - curb.vertices[0][0];
+        assert!((dx_dxf - 10.0 * US_FT_TO_M).abs() < 1e-4);
 
         // Empty deliverable rejected cleanly without creating a file.
         let mut empty_app = test_app(false);

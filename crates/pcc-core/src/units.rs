@@ -1,5 +1,5 @@
 //! Explicit linear-unit representation, exact survey conversions, non-mutating DXF scaling,
-//! export path validation, and atomic file writes.
+//! and shared symlink-safe export path validation / atomic file writes.
 
 use crate::dxf::DxfDocument;
 use crate::{PccError, Result};
@@ -16,10 +16,10 @@ pub const INTL_FT_TO_M: f64 = 0.3048;
 /// Maximum allowed length for a user-supplied CRS label override.
 pub const MAX_CRS_LABEL_LEN: usize = 128;
 
+// --- Linear units & exact survey conversion ---
+
 // Shared error constants referenced by RPC handlers, CLI, and E2E tests.
 pub const ERR_INVALID_LINEAR_UNIT_PREFIX: &str = "Invalid linear unit";
-pub const ERR_MISSING_SOURCE_UNITS_PARAM: &str =
-    "Invalid params: expected 'source_units' string token (or null/'auto' to clear override)";
 pub const ERR_INVALID_SOURCE_UNITS: &str =
     "Invalid 'source_units': expected meters|m|us_ft|us_survey_feet|ft_us|intl_ft|ft|international_feet, 'auto', or null";
 pub const ERR_INVALID_EXPORT_UNITS: &str =
@@ -134,6 +134,8 @@ pub fn validate_crs_label(label: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+// --- Non-mutating DXF scaling ---
+
 /// Return a new [`DxfDocument`] with all polyline vertices and point coordinates scaled in `f64`.
 /// Rejects non-finite or non-positive scale factors and non-finite coordinates without mutating `doc`.
 pub fn try_scale_dxf_document(doc: &DxfDocument, factor: f64) -> Result<DxfDocument> {
@@ -185,11 +187,9 @@ pub fn try_scale_dxf_document(doc: &DxfDocument, factor: f64) -> Result<DxfDocum
     })
 }
 
-/// Non-mutating convenience wrapper around [`try_scale_dxf_document`].
-/// Callers that must reject invalid scale factors should prefer [`try_scale_dxf_document`].
-pub fn scale_dxf_document(doc: &DxfDocument, factor: f64) -> DxfDocument {
-    try_scale_dxf_document(doc, factor).unwrap_or_else(|_| doc.clone())
-}
+// --- Shared export path validation & atomic file writes ---
+// Kept alongside unit-converted DXF export so `dxf.rs`, `qa.rs`, and `units_popover.rs`
+// share one symlink-safe atomic write implementation without extra module churn.
 
 /// Validate an output DXF path from CLI, RPC, or GUI save dialogs:
 /// - rejects empty paths and control characters
@@ -394,7 +394,7 @@ mod tests {
         doc.add_point("POLE", [50.0, 60.0, 5.0]).unwrap();
 
         let factor = convert_scale_factor(LinearUnit::UsSurveyFeet, LinearUnit::Meters);
-        let scaled = scale_dxf_document(&doc, factor);
+        let scaled = try_scale_dxf_document(&doc, factor).unwrap();
 
         // Source document remains untouched.
         assert_eq!(doc.polylines[0].vertices[0], [100.0, 200.0, 10.0]);
@@ -409,7 +409,12 @@ mod tests {
         assert!((scaled.points[0].pos[1] - 60.0 * US_FT_TO_M).abs() < 1e-12);
 
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let err = try_scale_dxf_document(&doc, bad).unwrap_err();
+            let res = try_scale_dxf_document(&doc, bad);
+            assert!(
+                res.is_err(),
+                "expected Err for invalid scale factor {bad}, never an unscaled doc"
+            );
+            let err = res.unwrap_err();
             assert!(err.to_string().contains(ERR_NON_FINITE_SCALE));
         }
 

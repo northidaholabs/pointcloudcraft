@@ -1664,7 +1664,7 @@ fn cli_gcp_check_class_mask_and_ground_only_filter_high_veg() {
 }
 
 #[test]
-fn mcp_set_units_e2e_forwards_rpc_and_validates_shared_errors() {
+fn mcp_set_units_e2e_forwards_rpc_and_surfaces_errors() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
@@ -1683,9 +1683,12 @@ fn mcp_set_units_e2e_forwards_rpc_and_validates_shared_errors() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control port");
     let port = listener.local_addr().expect("local addr").port();
 
+    // Pure forwarding/echo mock: does NOT reimplement pcc.set_units validation logic.
+    // Real validation against ERR_INVALID_EXPORT_UNITS / ERR_INVALID_SOURCE_UNITS is
+    // verified directly against PccApp::handle_control_rpc in pcc-ui unit tests.
     let server = std::thread::spawn(move || {
-        let mut seen_methods = Vec::new();
-        for _ in 0..2 {
+        let mut seen = Vec::new();
+        for idx in 0..2 {
             let (mut stream, _) = listener.accept().expect("accept client");
             let mut line = String::new();
             BufReader::new(&stream)
@@ -1694,58 +1697,32 @@ fn mcp_set_units_e2e_forwards_rpc_and_validates_shared_errors() {
             let req: Value = serde_json::from_str(&line).expect("parse rpc req");
             assert_eq!(req["token"].as_str(), Some(token.as_str()));
             let method = req["method"].as_str().unwrap_or("").to_string();
-            let params = &req["params"];
-            seen_methods.push(method.clone());
+            let params = req["params"].clone();
+            seen.push((method.clone(), params.clone()));
 
-            let resp = if method == "pcc.set_units" {
-                let src = match params.get("source_units") {
-                    None => Err(pcc_core::ERR_MISSING_SOURCE_UNITS_PARAM),
-                    Some(Value::Null) => Ok(None),
-                    Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") => Ok(None),
-                    Some(Value::String(s)) => pcc_core::parse_linear_unit(s)
-                        .map(Some)
-                        .map_err(|_| pcc_core::ERR_INVALID_SOURCE_UNITS),
-                    Some(_) => Err(pcc_core::ERR_INVALID_SOURCE_UNITS),
-                };
-                match src {
-                    Ok(src_u) => {
-                        let exp_u = params
-                            .get("export_units")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| pcc_core::parse_linear_unit(s).ok());
-                        let factor = match (src_u, exp_u) {
-                            (Some(a), Some(b)) => Some(pcc_core::convert_scale_factor(a, b)),
-                            _ => Some(1.0),
-                        };
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "result": {
-                                "updated": true,
-                                "source_units": src_u.map(pcc_core::LinearUnit::canonical_token),
-                                "export_units": exp_u.map(pcc_core::LinearUnit::canonical_token),
-                                "crs_label": params.get("crs_label").and_then(|v| v.as_str()),
-                                "export_scale_factor": factor
-                            }
-                        })
+            let resp = if idx == 0 {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "echoed_method": method,
+                        "echoed_params": params
                     }
-                    Err(msg) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req["id"],
-                        "error": { "code": -32602, "message": msg }
-                    }),
-                }
+                })
             } else {
                 json!({
                     "jsonrpc": "2.0",
                     "id": req["id"],
-                    "error": { "code": -32601, "message": "Method not found" }
+                    "error": {
+                        "code": -32602,
+                        "message": pcc_core::ERR_INVALID_EXPORT_UNITS
+                    }
                 })
             };
             writeln!(stream, "{resp}").expect("write rpc resp");
             stream.flush().expect("flush rpc resp");
         }
-        seen_methods
+        seen
     });
 
     let mut cmd = Command::new(pcc_bin());
@@ -1785,11 +1762,11 @@ fn mcp_set_units_e2e_forwards_rpc_and_validates_shared_errors() {
                 "method": "tools/call",
                 "params": {
                     "name": "pcc_set_units",
-                    "arguments": { "source_units": "invalid_unit" }
+                    "arguments": { "export_units": "invalid_unit" }
                 }
             })
         )
-        .expect("write invalid call");
+        .expect("write error-forwarding call");
         stdin.flush().expect("flush");
     }
 
@@ -1797,7 +1774,18 @@ fn mcp_set_units_e2e_forwards_rpc_and_validates_shared_errors() {
     let seen = server.join().expect("mock server thread");
     drop(std::fs::remove_dir_all(&rt_dir));
     assert!(out.status.success());
-    assert_eq!(seen, vec!["pcc.set_units", "pcc.set_units"]);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, "pcc.set_units");
+    assert_eq!(
+        seen[0].1,
+        json!({
+            "source_units": "us_ft",
+            "export_units": "meters",
+            "crs_label": "EPSG:2243"
+        })
+    );
+    assert_eq!(seen[1].0, "pcc.set_units");
+    assert_eq!(seen[1].1, json!({ "export_units": "invalid_unit" }));
 
     let resps: Vec<Value> = String::from_utf8(out.stdout)
         .expect("utf8")
@@ -1810,18 +1798,13 @@ fn mcp_set_units_e2e_forwards_rpc_and_validates_shared_errors() {
     assert!(resps[0]["result"]["isError"].is_null());
     let ok_payload: Value =
         serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(ok_payload["updated"], true);
-    assert_eq!(ok_payload["source_units"], "us_ft");
-    assert_eq!(ok_payload["export_units"], "meters");
-    assert_eq!(ok_payload["crs_label"], "EPSG:2243");
-    assert!(
-        (ok_payload["export_scale_factor"].as_f64().unwrap() - pcc_core::US_FT_TO_M).abs() < 1e-12
-    );
+    assert_eq!(ok_payload["echoed_method"], "pcc.set_units");
+    assert_eq!(ok_payload["echoed_params"], seen[0].1);
 
     assert_eq!(resps[1]["result"]["isError"], true);
     let err_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        err_text.contains(pcc_core::ERR_INVALID_SOURCE_UNITS),
+        err_text.contains(pcc_core::ERR_INVALID_EXPORT_UNITS),
         "unexpected error text: {err_text}"
     );
 }

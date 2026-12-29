@@ -260,22 +260,21 @@ pub(crate) struct ExtractNativeMcpArgs {
 pub(crate) fn set_units_tool_schema() -> Value {
     json!({
         "name": "pcc_set_units",
-        "description": "Override interpreted CRS label / source linear units (meters, us_ft, intl_ft, or 'auto'/null) and optional DXF export units ('same'/null to match source) without mutating raw source files.",
+        "description": "Override interpreted CRS label / source linear units (meters, us_ft, intl_ft, or 'auto'/null) and optional DXF export units ('same'/null to match source) without mutating raw source files. All fields are optional; omitted fields preserve their current values.",
         "inputSchema": {
             "type": "object",
-            "required": ["source_units"],
             "properties": {
                 "source_units": {
                     "type": ["string", "null"],
-                    "description": "Linear unit override: meters|m|us_ft|us_survey_feet|ft_us|intl_ft|ft|international_feet, or 'auto'/null to revert to header"
+                    "description": "Optional linear unit override: meters|m|us_ft|us_survey_feet|ft_us|intl_ft|ft|international_feet, or 'auto'/null to revert to header (omit to keep current)"
                 },
                 "export_units": {
                     "type": ["string", "null"],
-                    "description": "Optional DXF export linear unit (same tokens, or 'same'/null to match source)"
+                    "description": "Optional DXF export linear unit (same tokens, or 'same'/null to match source; omit to keep current)"
                 },
                 "crs_label": {
                     "type": ["string", "null"],
-                    "description": "Optional CRS display label override (null or empty string reverts to header)"
+                    "description": "Optional CRS display label override (null or empty string reverts to header; omit to keep current)"
                 }
             }
         }
