@@ -299,6 +299,7 @@ impl PccApp {
                     "flag_id": fid,
                     "flag_idx": flag_idx,
                     "layer": self.qa_queue.flags[flag_idx].layer,
+                    "reason": self.qa_queue.flags[flag_idx].reason,
                     "undo_depth": self.undo_stack.len(),
                 }))
             }

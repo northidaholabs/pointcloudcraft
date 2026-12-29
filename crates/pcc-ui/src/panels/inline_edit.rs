@@ -1147,4 +1147,97 @@ mod tests {
             "expected open QA panel width <= 298px at 1280x720, got {compact_w}"
         );
     }
+
+    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::epaint::Shape::Vec(items) => {
+                for item in items {
+                    collect_shape_texts(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_review_panel_labels(app: &mut PccApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        crate::theme::apply_spatial_studio_theme(&ctx);
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                app.draw_review_panel(ctx);
+            });
+            last_shapes = out.shapes;
+        }
+        let mut texts = Vec::new();
+        for clipped in &last_shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn reclassify_qa_flag_updates_rpc_state_card_reason_and_undo_restores_original() {
+        let mut app = test_app(false);
+        app.qa_queue.flags[1].layer = "POLE".into();
+        app.qa_queue.flags[1].reason = "Low-conf pole (89%)".into();
+        app.qa_queue.flags[1].confidence = 0.89;
+        app.qa_queue.active_index = 1;
+
+        let res = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.edit",
+                &json!({"action": "reclassify_qa_flag", "flag_id": "QA-002", "layer": "SIGN"}),
+            )
+            .unwrap();
+        assert_eq!(res["result"]["edited"], true);
+        assert_eq!(res["result"]["layer"], "SIGN");
+        assert_eq!(
+            res["result"]["reason"],
+            "Reclassified from POLE -> SIGN (89%)"
+        );
+
+        let st = app
+            .handle_control_rpc(json!(11), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st["result"]["qa_flags"][1]["layer"], "SIGN");
+        assert_eq!(
+            st["result"]["qa_flags"][1]["reason"],
+            "Reclassified from POLE -> SIGN (89%)"
+        );
+
+        let labels = collect_review_panel_labels(&mut app);
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Reclassified from POLE -> SIGN (89%)")),
+            "expected updated QA card reason in rendered panel labels; got {:?}",
+            labels
+        );
+        assert!(
+            labels.iter().all(|l| !l.contains("Low-conf pole (89%)")),
+            "stale QA card reason remained in rendered panel labels; got {:?}",
+            labels
+        );
+
+        assert!(app.undo());
+        assert_eq!(app.qa_queue.flags[1].layer, "POLE");
+        assert_eq!(app.qa_queue.flags[1].reason, "Low-conf pole (89%)");
+
+        app.reclassify_active_qa_flag("SIGNAL").unwrap();
+        assert_eq!(app.qa_queue.flags[1].layer, "SIGNAL");
+        assert_eq!(
+            app.qa_queue.flags[1].reason,
+            "Reclassified from POLE -> SIGNAL (89%)"
+        );
+    }
 }
