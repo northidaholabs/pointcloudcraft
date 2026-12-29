@@ -20,8 +20,13 @@ impl PccApp {
                 let rect = ui.max_rect();
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
+                let modal_open = self.show_narrow_ai
+                    || self.show_mcp_connect
+                    || self.x9_scanner.show_window
+                    || self.show_palette;
                 let mut camera_moved = false;
-                let vertex_drag_consumed = self.handle_vertex_drag_input(ui, rect, &response);
+                let vertex_drag_consumed =
+                    !modal_open && self.handle_vertex_drag_input(ui, rect, &response);
                 if !vertex_drag_consumed && response.dragged_by(egui::PointerButton::Primary) {
                     let d = response.drag_delta();
                     if d.length_sq() > 1e-6 {
@@ -276,10 +281,6 @@ impl PccApp {
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
-                let modal_open = self.show_narrow_ai
-                    || self.show_mcp_connect
-                    || self.x9_scanner.show_window
-                    || self.show_palette;
                 if !modal_open {
                     self.draw_3d_qa_pins(ui, rect);
                     self.draw_vertex_drag_handles(ui, rect);

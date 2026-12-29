@@ -960,7 +960,7 @@ mod tests {
         app.pending_lines_upload = None;
         app.qa_status_filter = crate::workspace::QaStatusFilter::All;
 
-        // Reclassify via UI edit path preserves Rejected status and keeps point hidden from scene lines.
+        // Reclassify via RPC edit path preserves Rejected status and keeps point hidden from scene lines.
         let res = app
             .handle_control_rpc(
                 serde_json::json!(42),
@@ -975,15 +975,25 @@ mod tests {
             .unwrap();
         assert_eq!(res["result"]["status"], "rejected");
         assert!(app.agent_toast.is_some());
-        if let Some(lines) = app.pending_lines_upload.as_ref() {
-            assert!(
-                lines.is_empty()
-                    || lines
-                        .iter()
-                        .all(|v| (v.pos[0] - (10.0 - app.cloud.origin_world.x as f32)).abs() > 0.1),
-                "rejected point must stay absent from uploaded scene lines"
-            );
-        }
+        let o = app.cloud.origin_world;
+        let expected_local = [
+            (10.0 - o.x) as f32,
+            (20.0 - o.y) as f32,
+            (30.0 - o.z) as f32,
+        ];
+        let lines = app
+            .pending_lines_upload
+            .as_ref()
+            .expect("refresh_lines must enqueue line upload");
+        assert!(
+            lines.iter().all(|v| {
+                let dx = v.pos[0] - expected_local[0];
+                let dy = v.pos[1] - expected_local[1];
+                let dz = v.pos[2] - expected_local[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() > 0.1
+            }),
+            "rejected point must stay absent from uploaded scene lines"
+        );
 
         // Undo clears stale agent_toast immediately.
         assert!(app.undo());

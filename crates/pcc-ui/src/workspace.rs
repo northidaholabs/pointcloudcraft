@@ -406,19 +406,8 @@ impl PccApp {
     }
 
     pub(crate) fn push_undo_snapshot(&mut self) {
-        self.undo_stack.push(UndoSnapshot {
-            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
-            overlay_points: self.overlay_dxf.as_ref().map(|d| d.points.clone()),
-            overlay_header_comment: self
-                .overlay_dxf
-                .as_ref()
-                .and_then(|d| d.header_comment.clone()),
-            drafted_polylines: self.drafted_polylines.clone(),
-            added_points: self.added_points.clone(),
-            qa_flags: self.qa_queue.flags.clone(),
-            feature_reviews: self.feature_reviews.clone(),
-            active_feature_id: self.active_feature_id.clone(),
-        });
+        let snap = self.capture_undo_snapshot();
+        self.undo_stack.push(snap);
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
