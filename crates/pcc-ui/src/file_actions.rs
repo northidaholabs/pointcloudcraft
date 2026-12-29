@@ -1487,34 +1487,53 @@ mod tests {
         drop(std::fs::remove_file(&real_dxf));
     }
 
+    fn drain_load_for_test(app: &mut PccApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading.is_some() && std::time::Instant::now() < deadline {
+            app.poll_background_load();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.loading.is_none(),
+            "background load did not finish in time"
+        );
+    }
+
     #[test]
     fn dropping_e57_routes_to_point_cloud_loader_and_multi_drop_queues_tiles() {
-        let garbage_e57 = unique_temp_path("garbage_input.e57");
+        let garbage_e57 = unique_temp_path("bad_payload.e57");
         std::fs::write(&garbage_e57, b"not an e57 file").unwrap();
 
         let mut app = test_app(false);
         let orig_name = app.cloud.name.clone();
         let orig_pts = app.cloud.points.len();
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [1.0, 2.0, 3.0]).unwrap();
+        app.overlay_dxf = Some(ov);
+        app.set_active_qa_status_with_undo(QaStatus::Accepted);
+        let orig_counts = app.qa_queue.counts();
+        let orig_undo = app.undo_stack.len();
+
         app.route_dropped_file(garbage_e57.clone());
         assert!(
             app.loading.is_some(),
             "expected .e57 drop to start async cloud load, got status: {}",
             app.status_msg
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.loading.is_some() && std::time::Instant::now() < deadline {
-            app.poll_background_load();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.loading.is_none());
+        drain_load_for_test(&mut app);
+        let lower_msg = app.status_msg.to_ascii_lowercase();
         assert!(
-            app.status_msg.contains("Load error:")
-                && app.status_msg.to_ascii_lowercase().contains("e57"),
-            "expected E57-specific load error proving E57 dispatch, got: {}",
+            app.status_msg.starts_with("Load error:")
+                && lower_msg.contains("e57")
+                && !lower_msg.contains("las"),
+            "expected E57-reader-specific load error proving E57 dispatch, got: {}",
             app.status_msg
         );
         assert_eq!(app.cloud.name, orig_name);
         assert_eq!(app.cloud.points.len(), orig_pts);
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().points.len(), 1);
+        assert_eq!(app.qa_queue.counts(), orig_counts);
+        assert_eq!(app.undo_stack.len(), orig_undo);
         drop(std::fs::remove_file(&garbage_e57));
 
         let mut app_multi = test_app(false);
@@ -1543,9 +1562,7 @@ mod tests {
             "expected queued append message, got: {}",
             app_multi.status_msg
         );
-        if let Some(load) = app_multi.loading.take() {
-            load.cancel.store(true, Ordering::Relaxed);
-        }
+        drain_load_for_test(&mut app_multi);
     }
 
     #[test]
@@ -1553,6 +1570,13 @@ mod tests {
         let mut app = test_app(false);
         let orig_name = app.cloud.name.clone();
         let orig_pts = app.cloud.points.len();
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [1.0, 2.0, 3.0]).unwrap();
+        app.overlay_dxf = Some(ov);
+        app.set_active_qa_status_with_undo(QaStatus::Accepted);
+        let orig_counts = app.qa_queue.counts();
+        let orig_undo = app.undo_stack.len();
+
         let dropped = vec![
             egui::DroppedFile {
                 path: Some(PathBuf::from("/tmp/pcc_missing_first_tile.e57")),
@@ -1565,16 +1589,14 @@ mod tests {
         ];
         app.handle_dropped_files(&dropped);
         assert_eq!(app.tiles.pending_append_paths.len(), 1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.loading.is_some() && std::time::Instant::now() < deadline {
-            app.poll_background_load();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.loading.is_none());
+        drain_load_for_test(&mut app);
         assert!(app.tiles.pending_append_paths.is_empty());
         assert!(app.status_msg.starts_with("Load error:"));
         assert_eq!(app.cloud.name, orig_name);
         assert_eq!(app.cloud.points.len(), orig_pts);
+        assert_eq!(app.overlay_dxf.as_ref().unwrap().points.len(), 1);
+        assert_eq!(app.qa_queue.counts(), orig_counts);
+        assert_eq!(app.undo_stack.len(), orig_undo);
     }
 
     #[test]
@@ -1610,6 +1632,27 @@ mod tests {
     }
 
     #[test]
+    fn single_cloud_drop_during_multi_tile_load_clears_pending_appends() {
+        let mut app = test_app(false);
+        let (_tx, rx) = mpsc::channel();
+        app.loading = Some(crate::loaders::InFlightLoad {
+            started: std::time::Instant::now(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+            expected_points: 10,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        app.tiles.pending_append_paths = vec![PathBuf::from("/tmp/stale_queued_tile.laz")];
+
+        app.route_dropped_file(PathBuf::from("/tmp/pcc_replacement_single.laz"));
+        assert!(app.tiles.pending_append_paths.is_empty());
+        drain_load_for_test(&mut app);
+    }
+
+    #[test]
     fn mixed_multi_drop_reports_ignored_files_in_status() {
         let mut app = test_app(false);
         let dropped = vec![
@@ -1627,15 +1670,15 @@ mod tests {
             },
         ];
         app.handle_dropped_files(&dropped);
+        assert!(app.loading.is_some());
+        assert!(app.tiles.pending_append_paths.is_empty());
         assert!(
             app.status_msg
                 .contains("Only the first readable of 3 dropped files was opened"),
             "unexpected status_msg: {}",
             app.status_msg
         );
-        if let Some(load) = app.loading.take() {
-            load.cancel.store(true, Ordering::Relaxed);
-        }
+        drain_load_for_test(&mut app);
     }
 
     #[test]
@@ -1662,14 +1705,14 @@ mod tests {
             vec![PathBuf::from("/tmp/pcc_valid_b.laz")]
         );
         assert!(
-            app.status_msg
-                .contains("Skipped 1 item(s) without a readable local file path"),
+            app.status_msg.starts_with("Streaming ")
+                && app
+                    .status_msg
+                    .contains("Skipped 1 item(s) without a readable local file path"),
             "unexpected status_msg: {}",
             app.status_msg
         );
-        if let Some(load) = app.loading.take() {
-            load.cancel.store(true, Ordering::Relaxed);
-        }
+        drain_load_for_test(&mut app);
     }
 
     #[test]
