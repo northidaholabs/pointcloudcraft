@@ -756,6 +756,7 @@ mod tests {
             }
         }
         PointCloud {
+            id: crate::next_cloud_id(),
             source_path: None,
             input_sha256: None,
             name: "test-flat".into(),
