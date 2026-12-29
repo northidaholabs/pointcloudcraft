@@ -4,6 +4,9 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **GUI CLI flags (`--version`/`-V`, `--help`/`-h`, unknown flags)**: `pointcloudcraft --version`/`-V`, `--help`/`-h`, and invalid CLI flags now print version/usage or a usage error and exit cleanly (0 for version/help, 2 for invalid flags) instead of launching the GUI window.
+
 ## [1.0.0] - 2026-12-29
 
 ### Added

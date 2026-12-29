@@ -1,5 +1,6 @@
 mod adapt_bridge;
 mod ai_bridge;
+mod cli_args;
 mod control_server;
 mod export_actions;
 mod file_actions;
@@ -555,18 +556,20 @@ impl eframe::App for PccApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let mut initial_path: Option<PathBuf> = None;
-    let mut screenshot_out: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
-            if let Some(p) = args.next() {
-                screenshot_out = Some(PathBuf::from(p));
-            }
-        } else if initial_path.is_none() {
-            initial_path = Some(PathBuf::from(arg));
+    let (initial_path, screenshot_out) = match cli_args::parse_args(std::env::args_os().skip(1)) {
+        cli_args::CliAction::Launch {
+            initial_path,
+            screenshot_out,
+        } => (initial_path, screenshot_out),
+        cli_args::CliAction::PrintAndExit(text) => {
+            println!("{text}");
+            return Ok(());
         }
-    }
+        cli_args::CliAction::UsageError(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
