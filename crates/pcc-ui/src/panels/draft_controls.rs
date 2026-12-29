@@ -2,7 +2,8 @@ use crate::theme;
 use crate::viewport::{clean_units, DRAFT_LAYERS, DROP_POINT_LAYERS};
 use crate::PccApp;
 use eframe::egui;
-use pcc_core::{polygon_area_2d, validate_layer_name, DxfDocument};
+use pcc_core::{polygon_area_2d, validate_layer_name, DxfDocument, DxfPolyline3d};
+use serde_json::Value;
 use std::collections::HashSet;
 
 pub(crate) const MAX_CUSTOM_LAYERS: usize = 256;
@@ -33,6 +34,75 @@ pub(crate) fn strip_closing_vertex(verts: &mut Vec<[f64; 3]>) -> bool {
         }
     }
     stripped
+}
+
+/// Parse and validate a `pcc.draft` polyline JSON-RPC payload, returning the
+/// validated DXF polyline and optional 2D shoelace area (for closed polygons).
+pub(crate) fn parse_draft_polyline_rpc(
+    params: &Value,
+) -> Result<(String, DxfPolyline3d, Option<f64>), String> {
+    let layer = params
+        .get("layer")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Invalid params: expected string 'layer' or undo/redo/clear".to_string())?;
+    let verts_arr = params
+        .get("vertices")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Invalid params: expected array 'vertices' of [x, y, z]".to_string())?;
+    if verts_arr.len() < 2 {
+        return Err("Invalid params: polyline requires at least 2 vertices".to_string());
+    }
+    let closed = match params.get("closed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("Invalid closed: expected boolean".to_string()),
+    };
+    if closed && verts_arr.len() < 3 {
+        return Err(pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR.to_string());
+    }
+    let mut vertices = Vec::with_capacity(verts_arr.len());
+    for v in verts_arr {
+        let a = v
+            .as_array()
+            .ok_or_else(|| "Invalid vertex: expected [x, y, z]".to_string())?;
+        if a.len() != 3 {
+            return Err("Invalid vertex: expected 3 coordinates [x, y, z]".to_string());
+        }
+        let (Some(x), Some(y), Some(z)) = (a[0].as_f64(), a[1].as_f64(), a[2].as_f64()) else {
+            return Err("Invalid vertex: coordinates must be numbers".to_string());
+        };
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err("Invalid vertex: coordinates must be finite".to_string());
+        }
+        vertices.push([x, y, z]);
+    }
+    let stripped = if closed {
+        strip_closing_vertex(&mut vertices)
+    } else {
+        false
+    };
+    if closed && vertices.len() < 3 {
+        let msg = if stripped {
+            format!(
+                "{} after removing repeated closing vertex",
+                pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR
+            )
+        } else {
+            pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR.to_string()
+        };
+        return Err(msg);
+    }
+    let area_2d = closed.then(|| polygon_area_2d(&vertices));
+    let mut check = DxfDocument::default();
+    check
+        .add_polyline(layer, vertices, closed)
+        .map_err(|e| e.to_string())?;
+    let poly = check
+        .polylines
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Failed to construct polyline".to_string())?;
+    Ok((layer.to_string(), poly, area_2d))
 }
 
 pub(crate) fn merged_layer_options(defaults: &[&str], custom: &[String]) -> Vec<String> {

@@ -553,72 +553,15 @@ impl PccApp {
             self.refresh_lines();
             return ok(json!({ "cleared": true, "drafted_count": 0 }));
         }
-        let Some(layer) = params.get("layer").and_then(|v| v.as_str()) else {
-            return err(
-                -32602,
-                "Invalid params: expected string 'layer' or undo/redo/clear",
-            );
-        };
-        let Some(verts_arr) = params.get("vertices").and_then(|v| v.as_array()) else {
-            return err(
-                -32602,
-                "Invalid params: expected array 'vertices' of [x, y, z]",
-            );
-        };
-        if verts_arr.len() < 2 {
-            return err(
-                -32602,
-                "Invalid params: polyline requires at least 2 vertices",
-            );
-        }
-        let closed = match params.get("closed") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return err(-32602, "Invalid closed: expected boolean"),
-        };
-        if closed && verts_arr.len() < 3 {
-            return err(-32602, pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR);
-        }
-        let mut vertices = Vec::with_capacity(verts_arr.len());
-        for v in verts_arr {
-            let Some(a) = v.as_array() else {
-                return err(-32602, "Invalid vertex: expected [x, y, z]");
+        let (layer, poly, area_2d) =
+            match crate::panels::draft_controls::parse_draft_polyline_rpc(params) {
+                Ok(parsed) => parsed,
+                Err(msg) => return err(-32602, &msg),
             };
-            if a.len() != 3 {
-                return err(-32602, "Invalid vertex: expected 3 coordinates [x, y, z]");
-            }
-            let (Some(x), Some(y), Some(z)) = (a[0].as_f64(), a[1].as_f64(), a[2].as_f64()) else {
-                return err(-32602, "Invalid vertex: coordinates must be numbers");
-            };
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return err(-32602, "Invalid vertex: coordinates must be finite");
-            }
-            vertices.push([x, y, z]);
-        }
-        let stripped = if closed {
-            crate::panels::draft_controls::strip_closing_vertex(&mut vertices)
-        } else {
-            false
-        };
-        if closed && vertices.len() < 3 {
-            let msg = if stripped {
-                format!(
-                    "{} after removing repeated closing vertex",
-                    pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR
-                )
-            } else {
-                pcc_core::CLOSED_POLYGON_MIN_VERTS_ERR.to_string()
-            };
-            return err(-32602, &msg);
-        }
-        let area_2d = closed.then(|| pcc_core::polygon_area_2d(&vertices));
-        let mut check = DxfDocument::default();
-        if let Err(e) = check.add_polyline(layer, vertices, closed) {
-            return err(-32602, &e.to_string());
-        }
+        let closed = poly.closed;
+        let vcount = poly.vertices.len();
         self.push_undo_snapshot();
-        let vcount = check.polylines[0].vertices.len();
-        self.drafted_polylines.extend(check.polylines);
+        self.drafted_polylines.push(poly);
         self.refresh_lines();
         let label = if closed { "closed" } else { "open" };
         self.agent_toast = Some((
