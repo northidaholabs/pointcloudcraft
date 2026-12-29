@@ -470,6 +470,14 @@ impl PccApp {
             }))
         };
 
+        let Some(action_raw) = params.get("action").and_then(|v| v.as_str()) else {
+            return err(-32602, "Invalid params: expected string 'action'");
+        };
+        let action = action_raw.trim().to_ascii_lowercase();
+        if crate::panels::inline_edit_rpc::is_point_or_qa_action(&action) {
+            return self.handle_rpc_point_and_qa_edit(id, &action, params);
+        }
+
         let target = match params.get("target") {
             None | Some(Value::Null) => {
                 if self
@@ -493,14 +501,6 @@ impl PccApp {
             PolylineEditTarget::Overlay => "overlay",
             PolylineEditTarget::Drafted => "drafted",
         };
-
-        let Some(action_raw) = params.get("action").and_then(|v| v.as_str()) else {
-            return err(
-                -32602,
-                "Invalid params: expected string 'action' (move_vertex|delete_vertex|split|join|reassign_layer)",
-            );
-        };
-        let action = action_raw.trim().to_ascii_lowercase();
 
         let parse_usize = |key: &str| -> std::result::Result<usize, String> {
             let val = params.get(key).and_then(|v| v.as_u64()).ok_or_else(|| {
@@ -724,10 +724,7 @@ impl PccApp {
                     Err(e) => err(-32602, &e),
                 }
             }
-            _ => err(
-                -32602,
-                "Invalid action (expected move_vertex|delete_vertex|split|join|reassign_layer)",
-            ),
+            other => self.handle_rpc_point_and_qa_edit(id, other, params),
         }
     }
 
@@ -1818,6 +1815,8 @@ mod tests {
         app.overlay_dxf = None;
         app.undo_stack.push(crate::workspace::UndoSnapshot {
             overlay_polylines: None,
+            overlay_points: None,
+            overlay_header_comment: None,
             drafted_polylines: Vec::new(),
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),

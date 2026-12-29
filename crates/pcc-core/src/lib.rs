@@ -64,8 +64,9 @@ pub use dxf::{
     FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary, DXF_ACADVER, DXF_FORMAT_LABEL,
 };
 pub use edit::{
-    delete_polyline_vertex, find_nearest_same_layer_polyline, join_polylines, move_polyline_vertex,
-    reassign_polyline_layer, split_polyline_at_vertex,
+    delete_polyline_vertex, find_nearest_same_layer_polyline, join_polylines, move_point,
+    move_polyline_vertex, move_qa_flag, move_qa_polyline_vertex, reassign_polyline_layer,
+    reclassify_point, reclassify_qa_flag, split_polyline_at_vertex,
 };
 pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,

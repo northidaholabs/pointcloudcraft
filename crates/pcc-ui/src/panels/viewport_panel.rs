@@ -20,8 +20,14 @@ impl PccApp {
                 let rect = ui.max_rect();
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
+                let modal_open = self.show_narrow_ai
+                    || self.show_mcp_connect
+                    || self.x9_scanner.show_window
+                    || self.show_palette;
                 let mut camera_moved = false;
-                if response.dragged_by(egui::PointerButton::Primary) {
+                let vertex_drag_consumed =
+                    !modal_open && self.handle_vertex_drag_input(ui, rect, &response);
+                if !vertex_drag_consumed && response.dragged_by(egui::PointerButton::Primary) {
                     let d = response.drag_delta();
                     if d.length_sq() > 1e-6 {
                         if ui.input(|i| i.modifiers.shift) {
@@ -118,7 +124,10 @@ impl PccApp {
                     self.cloud.points.len(),
                 );
                 if response.clicked_by(egui::PointerButton::Primary)
-                    && (self.measure_mode || self.draft_mode || self.drop_point_mode)
+                    && (self.measure_mode
+                        || self.draft_mode
+                        || self.drop_point_mode
+                        || self.inline_edit.pick_move_target.is_some())
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
@@ -129,7 +138,9 @@ impl PccApp {
                             .slice
                             .enabled
                             .then_some((self.slice.min, self.slice.max));
-                        if self.measure_mode {
+                        if self.handle_pick_move_click(orig, dir) {
+                            // Consumed by inline QA / point asset Pick-on-Cloud move.
+                        } else if self.measure_mode {
                             let dxf_hit = if self.measure_dxf_snap {
                                 let (polylines, points) = self.visible_dxf_geometry();
                                 pick_nearest_dxf_to_ray(
@@ -270,7 +281,10 @@ impl PccApp {
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
-                self.draw_3d_qa_pins(ui, rect);
+                if !modal_open {
+                    self.draw_3d_qa_pins(ui, rect);
+                    self.draw_vertex_drag_handles(ui, rect);
+                }
 
                 if hovering_files {
                     let painter = ui.painter_at(rect);
@@ -419,6 +433,7 @@ impl PccApp {
 
         if let Some(idx) = clicked_idx {
             self.qa_queue.active_index = idx;
+            self.inline_edit.clear_active_tools();
             self.focus_active_qa();
         }
 

@@ -1,4 +1,5 @@
 use crate::dxf::{validate_layer_name, DxfDocument, DxfPolyline3d};
+use crate::qa::QaQueue;
 use crate::{PccError, Result};
 
 const DEDUP_EPS_SQ: f64 = 1e-12;
@@ -294,6 +295,140 @@ pub fn find_nearest_same_layer_polyline(doc: &DxfDocument, poly_idx: usize) -> O
     best.map(|(idx, _)| idx)
 }
 
+fn is_finite_xyz_f32(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+/// Move a 3D DXF point asset in full `f64` world-space coordinates.
+/// Rejects non-finite coordinates and out-of-range point indices.
+pub fn move_point(doc: &mut DxfDocument, point_idx: usize, new_world_xyz: [f64; 3]) -> Result<()> {
+    if !is_finite_xyz(new_world_xyz) {
+        return Err(PccError::InvalidData(
+            "Point coordinates must be finite f64 numbers".into(),
+        ));
+    }
+    let pt_len = doc.points.len();
+    let pt = doc.points.get_mut(point_idx).ok_or_else(|| {
+        PccError::InvalidData(format!(
+            "Point index {} out of range (count: {})",
+            point_idx, pt_len
+        ))
+    })?;
+    pt.pos = new_world_xyz;
+    Ok(())
+}
+
+/// Reassign a 3D DXF point asset to a new R12-validated DXF layer name (e.g. POLE <-> SIGN <-> SIGNAL).
+pub fn reclassify_point(doc: &mut DxfDocument, point_idx: usize, new_layer: &str) -> Result<()> {
+    validate_layer_name(new_layer)?;
+    let pt_len = doc.points.len();
+    let pt = doc.points.get_mut(point_idx).ok_or_else(|| {
+        PccError::InvalidData(format!(
+            "Point index {} out of range (count: {})",
+            point_idx, pt_len
+        ))
+    })?;
+    pt.layer = new_layer.to_string();
+    Ok(())
+}
+
+/// Move a QA flag anchor to `new_pos_local` and rigidly translate its associated `polyline_local`
+/// by the same delta so point/pole beacons stay aligned with their vector geometry.
+/// Rejects non-finite coordinates and out-of-range flag indices.
+pub fn move_qa_flag(qa: &mut QaQueue, flag_idx: usize, new_pos_local: [f32; 3]) -> Result<()> {
+    if !is_finite_xyz_f32(new_pos_local) {
+        return Err(PccError::InvalidData(
+            "QA flag coordinates must be finite f32 numbers".into(),
+        ));
+    }
+    let count = qa.flags.len();
+    let flag = qa.flags.get_mut(flag_idx).ok_or_else(|| {
+        PccError::InvalidData(format!(
+            "QA flag index {} out of range (count: {})",
+            flag_idx, count
+        ))
+    })?;
+    let dx = new_pos_local[0] - flag.pos_local[0];
+    let dy = new_pos_local[1] - flag.pos_local[1];
+    let dz = new_pos_local[2] - flag.pos_local[2];
+    if !is_finite_xyz_f32([dx, dy, dz]) {
+        return Err(PccError::InvalidData(
+            "QA flag translation delta is non-finite".into(),
+        ));
+    }
+    // Validate every translated vertex before mutating so overflow leaves the flag unchanged.
+    let mut moved_verts = Vec::with_capacity(flag.polyline_local.len());
+    for v in &flag.polyline_local {
+        let nv = [v[0] + dx, v[1] + dy, v[2] + dz];
+        if !is_finite_xyz_f32(nv) {
+            return Err(PccError::InvalidData(
+                "QA flag polyline vertex translation overflowed to non-finite".into(),
+            ));
+        }
+        moved_verts.push(nv);
+    }
+    flag.pos_local = new_pos_local;
+    flag.polyline_local = moved_verts;
+    Ok(())
+}
+
+/// Reassign a QA flag to a new R12-validated DXF layer name (e.g. POLE <-> SIGN <-> SIGNAL).
+pub fn reclassify_qa_flag(qa: &mut QaQueue, flag_idx: usize, new_layer: &str) -> Result<()> {
+    validate_layer_name(new_layer)?;
+    let count = qa.flags.len();
+    let flag = qa.flags.get_mut(flag_idx).ok_or_else(|| {
+        PccError::InvalidData(format!(
+            "QA flag index {} out of range (count: {})",
+            flag_idx, count
+        ))
+    })?;
+    flag.layer = new_layer.to_string();
+    Ok(())
+}
+
+/// Move a single vertex of a QA flag's local polyline and recompute `pos_local` as the centroid.
+/// Rejects non-finite coordinates and out-of-range flag or vertex indices.
+pub fn move_qa_polyline_vertex(
+    qa: &mut QaQueue,
+    flag_idx: usize,
+    vertex_idx: usize,
+    new_pos_local: [f32; 3],
+) -> Result<()> {
+    if !is_finite_xyz_f32(new_pos_local) {
+        return Err(PccError::InvalidData(
+            "QA vertex coordinates must be finite f32 numbers".into(),
+        ));
+    }
+    let count = qa.flags.len();
+    let flag = qa.flags.get_mut(flag_idx).ok_or_else(|| {
+        PccError::InvalidData(format!(
+            "QA flag index {} out of range (count: {})",
+            flag_idx, count
+        ))
+    })?;
+    let v_len = flag.polyline_local.len();
+    let vtx = flag.polyline_local.get_mut(vertex_idx).ok_or_else(|| {
+        PccError::InvalidData(format!(
+            "QA vertex index {} out of range for flag {} (count: {})",
+            vertex_idx, flag_idx, v_len
+        ))
+    })?;
+    *vtx = new_pos_local;
+    let inv = 1.0 / (v_len as f64);
+    let mut sum = [0.0f64; 3];
+    for v in &flag.polyline_local {
+        sum[0] += v[0] as f64;
+        sum[1] += v[1] as f64;
+        sum[2] += v[2] as f64;
+    }
+    flag.pos_local = [
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ];
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +680,75 @@ mod tests {
         assert_eq!(find_nearest_same_layer_polyline(&doc, 1), Some(0));
         // MARKING has only 1 polyline
         assert_eq!(find_nearest_same_layer_polyline(&doc, 2), None);
+    }
+
+    #[test]
+    fn move_and_reclassify_point_validate_f64_and_r12_layer() {
+        let mut doc = DxfDocument::default();
+        doc.add_point("POLE", [2_415_100.25, 1_842_500.5, 650.125])
+            .unwrap();
+
+        let next = [2_415_100.40, 1_842_500.625, 650.25];
+        move_point(&mut doc, 0, next).unwrap();
+        assert_eq!(doc.points[0].pos, next);
+        assert!(move_point(&mut doc, 0, [f64::NAN, 0.0, 0.0]).is_err());
+        assert!(move_point(&mut doc, 0, [0.0, f64::INFINITY, 0.0]).is_err());
+        assert!(move_point(&mut doc, 2, next).is_err());
+        assert_eq!(doc.points[0].pos, next);
+
+        reclassify_point(&mut doc, 0, "SIGNAL").unwrap();
+        assert_eq!(doc.points[0].layer, "SIGNAL");
+        assert!(reclassify_point(&mut doc, 0, "BAD LAYER").is_err());
+        assert!(reclassify_point(&mut doc, 0, "").is_err());
+        assert!(reclassify_point(&mut doc, 2, "SIGN").is_err());
+        assert_eq!(doc.points[0].layer, "SIGNAL");
+    }
+
+    #[test]
+    fn move_and_reclassify_qa_flag_and_move_qa_vertex() {
+        let mut qa = QaQueue::demo_corridor_flags();
+        let orig_anchor = qa.flags[1].pos_local;
+        let orig_v0 = qa.flags[1].polyline_local[0];
+        let orig_v1 = qa.flags[1].polyline_local[1];
+
+        let target = [
+            orig_anchor[0] + 0.5,
+            orig_anchor[1] - 0.25,
+            orig_anchor[2] + 0.1,
+        ];
+        move_qa_flag(&mut qa, 1, target).unwrap();
+        assert_eq!(qa.flags[1].pos_local, target);
+        assert!((qa.flags[1].polyline_local[0][0] - (orig_v0[0] + 0.5)).abs() < 1e-5);
+        assert!((qa.flags[1].polyline_local[1][1] - (orig_v1[1] - 0.25)).abs() < 1e-5);
+        assert!((qa.flags[1].polyline_local[1][2] - (orig_v1[2] + 0.1)).abs() < 1e-5);
+
+        assert!(move_qa_flag(&mut qa, 1, [f32::NAN, 0.0, 0.0]).is_err());
+        assert!(move_qa_flag(&mut qa, 99, [0.0; 3]).is_err());
+
+        reclassify_qa_flag(&mut qa, 1, "SIGN").unwrap();
+        assert_eq!(qa.flags[1].layer, "SIGN");
+        assert!(reclassify_qa_flag(&mut qa, 1, "INVALID LAYER").is_err());
+        assert!(reclassify_qa_flag(&mut qa, 99, "POLE").is_err());
+
+        // Move vertex 0 of QA-001 (2-vertex polyline) and verify pos_local becomes midpoint.
+        move_qa_polyline_vertex(&mut qa, 0, 0, [-14.0, 2.0, 0.5]).unwrap();
+        assert_eq!(qa.flags[0].polyline_local[0], [-14.0, 2.0, 0.5]);
+        let v1 = qa.flags[0].polyline_local[1];
+        assert!((qa.flags[0].pos_local[0] - (-14.0 + v1[0]) * 0.5).abs() < 1e-5);
+        assert!((qa.flags[0].pos_local[1] - (2.0 + v1[1]) * 0.5).abs() < 1e-5);
+        assert!((qa.flags[0].pos_local[2] - (0.5 + v1[2]) * 0.5).abs() < 1e-5);
+
+        assert!(move_qa_polyline_vertex(&mut qa, 0, 0, [0.0, f32::NEG_INFINITY, 0.0]).is_err());
+        assert!(move_qa_polyline_vertex(&mut qa, 0, 99, [0.0; 3]).is_err());
+        assert!(move_qa_polyline_vertex(&mut qa, 99, 0, [0.0; 3]).is_err());
+
+        // Atomic overflow guard: vertex overflow must leave pos_local and polyline_local untouched.
+        let mut overflow_qa = QaQueue::demo_corridor_flags();
+        overflow_qa.flags[0].pos_local = [0.0, 0.0, 0.0];
+        overflow_qa.flags[0].polyline_local = vec![[0.0, 0.0, 0.0], [f32::MAX, 0.0, 0.0]];
+        assert!(move_qa_flag(&mut overflow_qa, 0, [f32::MAX * 0.5, 0.0, 0.0]).is_err());
+        assert_eq!(overflow_qa.flags[0].pos_local, [0.0, 0.0, 0.0]);
+        assert_eq!(overflow_qa.flags[0].polyline_local[0], [0.0, 0.0, 0.0]);
+        assert_eq!(overflow_qa.flags[0].polyline_local[1], [f32::MAX, 0.0, 0.0]);
     }
 }
