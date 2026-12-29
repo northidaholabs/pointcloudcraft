@@ -78,6 +78,7 @@ impl PccApp {
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
                         );
+                        self.draw_file_menu(ui);
 
                         // Cloud name (truncated to prevent top-bar collision) + compact point count / CRS chip
                         egui::Frame::NONE

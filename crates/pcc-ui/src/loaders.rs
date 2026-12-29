@@ -426,22 +426,30 @@ impl PccApp {
         if self.pick_file_rx.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
+        let rx = self.file_dialogs.open_dialog(
+            crate::file_actions::WorkspaceDialogKind::OpenCloud,
+            None,
+            || {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .add_filter(
+                            "Point Cloud (.laz, .las, .tzf, .ply, .e57)",
+                            &[
+                                "laz", "las", "tzf", "ply", "e57", "LAZ", "LAS", "TZF", "PLY",
+                                "E57",
+                            ],
+                        )
+                        .pick_file();
+                    if tx.send(picked).is_err() {
+                        // UI closed before dialog returned.
+                    }
+                });
+                rx
+            },
+        );
         self.pick_file_rx = Some(rx);
         self.status_msg = "Opening file picker…".into();
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .add_filter(
-                    "Point Cloud (.laz, .las, .tzf, .ply, .e57)",
-                    &[
-                        "laz", "las", "tzf", "ply", "e57", "LAZ", "LAS", "TZF", "PLY", "E57",
-                    ],
-                )
-                .pick_file();
-            if tx.send(picked).is_err() {
-                // UI closed before dialog returned.
-            }
-        });
     }
 
     pub(crate) fn open_batch_files_dialog_async(&mut self) {
@@ -632,6 +640,7 @@ impl PccApp {
             || self.export_rx.is_some()
             || self.pick_file_rx.is_some()
             || self.save_file_rx.is_some()
+            || self.file_dialogs.has_bg_work()
             || self.profile_inflight.is_some()
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()

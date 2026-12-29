@@ -650,9 +650,10 @@ impl PccApp {
         if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
             return Err("Invalid workspace path".into());
         }
-        if !s.ends_with(".pcc.json") {
+        if !s.to_ascii_lowercase().ends_with(".pcc.json") {
             return Err("Workspace path must end with .pcc.json".into());
         }
+        // Best-effort check for local desktop drag-and-drop/dialog paths (not atomic O_NOFOLLOW; subject to TOCTOU).
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err("Refusing to access workspace through a symlink".into());
