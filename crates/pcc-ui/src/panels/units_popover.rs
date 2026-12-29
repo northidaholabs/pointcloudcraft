@@ -115,7 +115,7 @@ pub(crate) fn format_units_chip_badge(
     };
     let mut badge = format_top_bar_cloud_badge(point_count, compact_label, &effective_crs.units);
     if let Some(exp) = export_unit {
-        badge.push_str(&format!(" → {}", exp.short_unit()));
+        badge.push_str(&format!(" -> {}", exp.short_unit()));
     }
     badge
 }
@@ -390,7 +390,7 @@ impl PccApp {
                             let f = convert_scale_factor(src, exp);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Export scale: {} → {} (×{:.10})",
+                                    "Export scale: {} -> {} (×{:.10})",
                                     src.short_unit(),
                                     exp.short_unit(),
                                     f
@@ -1115,10 +1115,10 @@ mod tests {
             "badge must not duplicate unit token: {badge}"
         );
         assert!(
-            badge.contains("m → us-ft"),
-            "badge should show effective source → export units once: {badge}"
+            badge.contains("m -> us-ft"),
+            "badge should show effective source -> export units once: {badge}"
         );
-        assert_eq!(badge, "120.0k pts · Local CRS m → us-ft");
+        assert_eq!(badge, "120.0k pts · Local CRS m -> us-ft");
         assert!(
             badge.chars().count() <= 48,
             "badge too wide ({} chars): {badge}",
@@ -1146,7 +1146,7 @@ mod tests {
             Some(LinearUnit::UsSurveyFeet),
             Some("Site Grid (m)"),
         );
-        assert_eq!(custom_export, "120.0k pts · Site Grid (m) → us-ft");
+        assert_eq!(custom_export, "120.0k pts · Site Grid (m) -> us-ft");
 
         // Non-overridden baseline preserves original label and units.
         let baseline_unknown =

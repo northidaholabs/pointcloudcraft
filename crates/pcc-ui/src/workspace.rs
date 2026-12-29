@@ -1255,6 +1255,9 @@ mod tests {
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
             custom_layers: vec!["BAD LAYER".into()],
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
         };
         assert!(app2.apply_workspace_state(ws_bad).is_err());
     }

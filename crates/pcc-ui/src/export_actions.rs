@@ -1,10 +1,12 @@
 use crate::PccApp;
 use pcc_core::{
-    export_cloud_las_laz, export_geojson, export_scope_for_cloud, export_survey_csv,
-    feature_id_for_point, feature_id_for_polyline, receipt_path_for_export, receipt_tile_inputs,
-    validate_export_path, write_export_receipt_with_meta, CsvCoordOrder, DxfDocument, DxfPoint3d,
-    DxfPolyline3d, ExportReceiptMeta, FeatureReviewStatus, PointCloud, QaQueue, Receipt,
-    ReceiptTileInput, SurveyExportFormat,
+    convert_scale_factor, export_cloud_las_laz, export_geojson, export_scope_for_cloud,
+    export_survey_csv, feature_id_for_point, feature_id_for_polyline, receipt_path_for_export,
+    receipt_tile_inputs, try_scale_dxf_document, validate_export_dxf_path, validate_export_path,
+    write_export_receipt_with_meta, CsvCoordOrder, DxfDocument, DxfPoint3d, DxfPolyline3d,
+    ExportReceiptMeta, FeatureReviewStatus, LinearUnit, PointCloud, QaQueue, Receipt,
+    ReceiptTileInput, SurveyExportFormat, ERR_EMPTY_DXF_EXPORT,
+    ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ use std::sync::mpsc;
 
 /// Validate a DXF export destination path: append missing `.dxf`, reject control characters,
 /// mismatched extensions, and symlink targets.
+#[cfg(test)]
 pub(crate) fn validate_dxf_export_path(path: &Path) -> std::result::Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
@@ -128,6 +131,50 @@ impl PccApp {
         Ok(doc)
     }
 
+    pub(crate) fn apply_export_unit_conversion(
+        doc: &mut DxfDocument,
+        receipt_cloud: &mut PointCloud,
+        src_unit: LinearUnit,
+        target_unit: LinearUnit,
+    ) -> Result<(), String> {
+        if src_unit == target_unit {
+            return Ok(());
+        }
+        let factor = convert_scale_factor(src_unit, target_unit);
+        *doc = try_scale_dxf_document(doc, factor)
+            .map_err(|e| format!("DXF unit conversion failed: {}", e))?;
+        let note = format!(
+            "PointCloudCraft export units: {} (converted from {}, scale {:.12})",
+            target_unit.label(),
+            src_unit.label(),
+            factor
+        );
+        doc.header_comment = Some(match doc.header_comment.take() {
+            Some(prev) if !prev.trim().is_empty() => format!("{prev} | {note}"),
+            _ => note,
+        });
+        receipt_cloud.crs.units = target_unit.short_unit().to_string();
+        receipt_cloud.crs.wkt = None;
+        receipt_cloud.crs.label = format!(
+            "{} (converted from {} to {})",
+            receipt_cloud.crs.label,
+            src_unit.short_unit(),
+            target_unit.short_unit()
+        );
+        receipt_cloud.origin_world *= factor;
+        receipt_cloud.bounds.min_world = receipt_cloud.bounds.min_world.map(|v| v * factor);
+        receipt_cloud.bounds.max_world = receipt_cloud.bounds.max_world.map(|v| v * factor);
+        receipt_cloud.bounds.min_local = receipt_cloud
+            .bounds
+            .min_local
+            .map(|v| (v as f64 * factor) as f32);
+        receipt_cloud.bounds.max_local = receipt_cloud
+            .bounds
+            .max_local
+            .map(|v| (v as f64 * factor) as f32);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_survey_export(
         fmt: SurveyExportFormat,
@@ -143,6 +190,8 @@ impl PccApp {
         include_polyline_vertices: bool,
         input_tiles: &[ReceiptTileInput],
         gcp_summary: Option<&pcc_core::GcpSummary>,
+        source_unit: Option<LinearUnit>,
+        export_unit: Option<LinearUnit>,
     ) -> Result<(usize, PathBuf, Receipt), String> {
         let mut receipt_meta = ExportReceiptMeta {
             format: Some(fmt),
@@ -150,11 +199,25 @@ impl PccApp {
             gcp_summary: gcp_summary.cloned(),
             ..Default::default()
         };
+        let mut receipt_cloud = cloud.clone();
         let count = match fmt {
             SurveyExportFormat::Dxf => {
-                let doc = Self::build_export_dxf_document(
+                let mut doc = Self::build_export_dxf_document(
                     cloud, qa, overlay, drafted, added_pts, reviews,
                 )?;
+                if doc.polylines.is_empty() && doc.points.is_empty() {
+                    return Err(ERR_EMPTY_DXF_EXPORT.to_string());
+                }
+                if let Some(target_unit) = export_unit {
+                    let src_unit = source_unit
+                        .ok_or_else(|| ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT.to_string())?;
+                    Self::apply_export_unit_conversion(
+                        &mut doc,
+                        &mut receipt_cloud,
+                        src_unit,
+                        target_unit,
+                    )?;
+                }
                 doc.write_dxf(out_path)
                     .map_err(|e| format!("DXF export failed: {}", e))?;
                 receipt_meta.export_scope = Some(if overlay.is_some() {
@@ -204,21 +267,26 @@ impl PccApp {
             }
         };
         let receipt_path = receipt_path_for_export(out_path);
-        let receipt =
-            write_export_receipt_with_meta(cloud, out_path, qa, &receipt_path, &receipt_meta)
-                .map_err(|e| {
-                    format!(
-                        "Exported {}, but failed to write receipt.json: {}",
-                        fmt.as_str(),
-                        e
-                    )
-                })?;
+        let receipt = write_export_receipt_with_meta(
+            &receipt_cloud,
+            out_path,
+            qa,
+            &receipt_path,
+            &receipt_meta,
+        )
+        .map_err(|e| {
+            format!(
+                "Exported {}, but failed to write receipt.json: {}",
+                fmt.as_str(),
+                e
+            )
+        })?;
         Ok((count, receipt_path, receipt))
     }
 
     #[allow(dead_code)]
     pub(crate) fn start_background_export(&mut self, out_path: PathBuf) {
-        let out_path = match validate_dxf_export_path(&out_path) {
+        let out_path = match validate_export_dxf_path(&out_path) {
             Ok(p) => p,
             Err(msg) => {
                 self.status_msg = format!("Export error: {}", msg);
@@ -274,6 +342,8 @@ impl PccApp {
             Vec::new()
         };
         let gcp_summary = self.gcp.report.as_ref().map(|r| r.summary.clone());
+        let source_unit = self.units.effective_source_unit();
+        let export_unit = self.units.export_unit;
         let class_mask = if apply_class_mask {
             self.class_mask
         } else {
@@ -304,6 +374,8 @@ impl PccApp {
                 include_polyline_vertices,
                 &input_tiles,
                 gcp_summary.as_ref(),
+                source_unit,
+                export_unit,
             )
             .map(|(count, receipt_path, _)| {
                 let unit = match fmt {
