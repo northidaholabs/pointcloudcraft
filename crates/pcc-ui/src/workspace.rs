@@ -133,12 +133,8 @@ impl PccApp {
             self.cloud.bounds.max_local[2],
             self.cloud.origin_world.z,
         );
-        let with_fence = build_scene_lines_with_fence(
-            base,
-            &self.fence.polygon_xy,
-            z,
-            self.cloud.origin_world,
-        );
+        let with_fence =
+            build_scene_lines_with_fence(base, &self.fence.polygon_xy, z, self.cloud.origin_world);
         self.pending_lines_upload = Some(self.with_surface_contours(with_fence));
     }
 
