@@ -216,12 +216,23 @@ impl PccApp {
             return;
         }
         let readable_paths: Vec<_> = dropped.iter().filter_map(|f| f.path.as_ref()).collect();
+        let skipped_pathless = dropped.len().saturating_sub(readable_paths.len());
         if readable_paths.len() > 1
             && readable_paths
                 .iter()
                 .all(|p| classify_dropped_path(p) == DroppedFileKind::PointCloud)
         {
+            if self.loading.is_some() {
+                self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
+                return;
+            }
             self.handle_dropped_cloud_files(dropped);
+            if skipped_pathless > 0 {
+                self.status_msg = format!(
+                    "{} (Skipped {} item(s) without a readable local file path)",
+                    self.status_msg, skipped_pathless
+                );
+            }
             return;
         }
         let Some(path) = dropped.iter().find_map(|file| file.path.clone()) else {
@@ -1478,16 +1489,33 @@ mod tests {
 
     #[test]
     fn dropping_e57_routes_to_point_cloud_loader_and_multi_drop_queues_tiles() {
+        let garbage_e57 = unique_temp_path("garbage_input.e57");
+        std::fs::write(&garbage_e57, b"not an e57 file").unwrap();
+
         let mut app = test_app(false);
-        app.route_dropped_file(PathBuf::from("/tmp/pcc_nonexistent_drop_single.e57"));
+        let orig_name = app.cloud.name.clone();
+        let orig_pts = app.cloud.points.len();
+        app.route_dropped_file(garbage_e57.clone());
         assert!(
             app.loading.is_some(),
             "expected .e57 drop to start async cloud load, got status: {}",
             app.status_msg
         );
-        if let Some(load) = app.loading.take() {
-            load.cancel.store(true, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading.is_some() && std::time::Instant::now() < deadline {
+            app.poll_background_load();
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(app.loading.is_none());
+        assert!(
+            app.status_msg.contains("Load error:")
+                && app.status_msg.to_ascii_lowercase().contains("e57"),
+            "expected E57-specific load error proving E57 dispatch, got: {}",
+            app.status_msg
+        );
+        assert_eq!(app.cloud.name, orig_name);
+        assert_eq!(app.cloud.points.len(), orig_pts);
+        drop(std::fs::remove_file(&garbage_e57));
 
         let mut app_multi = test_app(false);
         let dropped = vec![
@@ -1516,6 +1544,130 @@ mod tests {
             app_multi.status_msg
         );
         if let Some(load) = app_multi.loading.take() {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn multi_drop_first_tile_load_failure_clears_pending_appends_and_preserves_cloud() {
+        let mut app = test_app(false);
+        let orig_name = app.cloud.name.clone();
+        let orig_pts = app.cloud.points.len();
+        let dropped = vec![
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_missing_first_tile.e57")),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_queued_second_tile.laz")),
+                ..Default::default()
+            },
+        ];
+        app.handle_dropped_files(&dropped);
+        assert_eq!(app.tiles.pending_append_paths.len(), 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading.is_some() && std::time::Instant::now() < deadline {
+            app.poll_background_load();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.loading.is_none());
+        assert!(app.tiles.pending_append_paths.is_empty());
+        assert!(app.status_msg.starts_with("Load error:"));
+        assert_eq!(app.cloud.name, orig_name);
+        assert_eq!(app.cloud.points.len(), orig_pts);
+    }
+
+    #[test]
+    fn multi_drop_while_loading_does_not_mutate_pending_queue() {
+        let mut app = test_app(false);
+        let (_tx, rx) = mpsc::channel();
+        app.loading = Some(crate::loaders::InFlightLoad {
+            started: std::time::Instant::now(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+            expected_points: 10,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        let existing = vec![PathBuf::from("/tmp/existing_pending.laz")];
+        app.tiles.pending_append_paths = existing.clone();
+
+        let dropped = vec![
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/new_a.laz")),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/new_b.e57")),
+                ..Default::default()
+            },
+        ];
+        app.handle_dropped_files(&dropped);
+        assert_eq!(app.tiles.pending_append_paths, existing);
+        assert_eq!(app.status_msg, CLOUD_LOADING_BLOCK_MSG);
+    }
+
+    #[test]
+    fn mixed_multi_drop_reports_ignored_files_in_status() {
+        let mut app = test_app(false);
+        let dropped = vec![
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_mixed_tile.laz")),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_mixed_overlay.dxf")),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_mixed_notes.txt")),
+                ..Default::default()
+            },
+        ];
+        app.handle_dropped_files(&dropped);
+        assert!(
+            app.status_msg
+                .contains("Only the first readable of 3 dropped files was opened"),
+            "unexpected status_msg: {}",
+            app.status_msg
+        );
+        if let Some(load) = app.loading.take() {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn multi_drop_with_pathless_entry_skips_it_and_reports_count() {
+        let mut app = test_app(false);
+        let dropped = vec![
+            egui::DroppedFile {
+                path: None,
+                name: "virtual.e57".into(),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_valid_a.e57")),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(PathBuf::from("/tmp/pcc_valid_b.laz")),
+                ..Default::default()
+            },
+        ];
+        app.handle_dropped_files(&dropped);
+        assert_eq!(
+            app.tiles.pending_append_paths,
+            vec![PathBuf::from("/tmp/pcc_valid_b.laz")]
+        );
+        assert!(
+            app.status_msg
+                .contains("Skipped 1 item(s) without a readable local file path"),
+            "unexpected status_msg: {}",
+            app.status_msg
+        );
+        if let Some(load) = app.loading.take() {
             load.cancel.store(true, Ordering::Relaxed);
         }
     }
