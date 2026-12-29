@@ -438,6 +438,7 @@ pub fn append_cloud_to_composite(
     base.has_rgb |= incoming.has_rgb;
     base.has_classifications |= incoming.has_classifications;
     base.is_demo = base.is_demo && incoming.is_demo;
+    base.id = crate::next_cloud_id();
 
     let next_id = tiles.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
     let record = TileRecord {
@@ -542,6 +543,7 @@ mod tests {
             points.push(CloudPointGpu::from_raw_intensity(pos, 1234, rgba, cls));
         }
         PointCloud {
+            id: crate::next_cloud_id(),
             source_path: Some(PathBuf::from(format!("/tmp/{}.laz", name))),
             input_sha256: sha.map(str::to_string),
             name: name.to_string(),
@@ -586,8 +588,13 @@ mod tests {
             true,
         );
 
+        let prev_id = base.id;
         let mut tiles = Vec::new();
         let rec = append_cloud_to_composite(&mut base, &mut tiles, incoming).unwrap();
+        assert_ne!(
+            base.id, prev_id,
+            "append must rotate cloud.id to invalidate downstream caches"
+        );
 
         assert_eq!(tiles.len(), 2);
         assert_eq!(tiles[0].id, 0);
