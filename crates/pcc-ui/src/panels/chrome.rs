@@ -306,10 +306,12 @@ impl PccApp {
                         ui.horizontal(|ui| {
                             if ui.small_button("Show All").clicked() {
                                 self.class_mask = u32::MAX;
+                                self.sync_gcp_class_mask();
                             }
                             if self.class_counts[2] > 0 && ui.small_button("Ground Only").clicked()
                             {
                                 self.class_mask = 1u32 << 2;
+                                self.sync_gcp_class_mask();
                             }
                             if (self.class_counts[2] > 0 || self.class_counts[11] > 0)
                                 && ui.small_button("Ground+Road").clicked()
@@ -328,6 +330,7 @@ impl PccApp {
                         });
                         ui.separator();
                         let mut any_shown = false;
+                        let mut mask_changed = false;
                         for (code, &count) in self.class_counts.iter().enumerate() {
                             if count == 0 {
                                 continue;
@@ -347,7 +350,11 @@ impl PccApp {
                                 } else {
                                     self.class_mask &= !bit;
                                 }
+                                mask_changed = true;
                             }
+                        }
+                        if mask_changed {
+                            self.sync_gcp_class_mask();
                         }
                         if !any_shown {
                             ui.label(

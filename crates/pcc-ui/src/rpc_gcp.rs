@@ -2,8 +2,8 @@
 
 use crate::PccApp;
 use pcc_core::{
-    GcpCoordOrder, DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER,
-    GCP_ERR_EMPTY_PATH, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
+    validate_gcp_params, GcpCoordOrder, DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE,
+    GCP_DISCLAIMER, GCP_ERR_EMPTY_PATH, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -45,18 +45,22 @@ impl PccApp {
         let search_radius = match params.get("search_radius") {
             None | Some(Value::Null) => DEFAULT_GCP_SEARCH_RADIUS,
             Some(v) => match v.as_f64() {
-                Some(r) if r.is_finite() && r > 0.0 => r,
-                _ => return err(-32602, GCP_ERR_INVALID_RADIUS),
+                Some(r) => r,
+                None => return err(-32602, GCP_ERR_INVALID_RADIUS),
             },
         };
 
         let tolerance = match params.get("tolerance") {
             None | Some(Value::Null) => DEFAULT_GCP_TOLERANCE,
             Some(v) => match v.as_f64() {
-                Some(t) if t.is_finite() && t > 0.0 => t,
-                _ => return err(-32602, GCP_ERR_INVALID_TOLERANCE),
+                Some(t) => t,
+                None => return err(-32602, GCP_ERR_INVALID_TOLERANCE),
             },
         };
+
+        if let Err(e) = validate_gcp_params(search_radius, tolerance) {
+            return err(-32602, &e.to_string());
+        }
 
         match self.load_gcp_from_path(Path::new(path_str), order, search_radius, tolerance) {
             Ok(report) => {
@@ -160,7 +164,37 @@ mod tests {
         assert!(resp["error"].is_null(), "unexpected error: {}", resp);
         assert_eq!(resp["result"]["loaded"], true);
         assert_eq!(resp["result"]["summary"]["count"], 1);
+        assert_eq!(resp["result"]["summary"]["class_mask"], u32::MAX);
+        assert!((resp["result"]["summary"]["search_radius"].as_f64().unwrap() - 2.0).abs() < 1e-9);
         assert!(app.gcp.show_window);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_load_gcp_rejects_radius_above_max() {
+        let mut app = test_app(false);
+        for bad in [
+            0.0,
+            0.01,
+            pcc_core::MIN_GCP_SEARCH_RADIUS - 0.001,
+            pcc_core::MAX_GCP_SEARCH_RADIUS + 0.01,
+            1000.0,
+        ] {
+            let resp = app
+                .handle_control_rpc(
+                    json!(99),
+                    "pcc.load_gcp",
+                    &json!({ "path": "/tmp/ok.csv", "search_radius": bad }),
+                )
+                .unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "bad={bad}: {resp}");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(GCP_ERR_INVALID_RADIUS),
+                "bad={bad}: {resp}"
+            );
+        }
     }
 }

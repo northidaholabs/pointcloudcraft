@@ -632,10 +632,22 @@ mod tests {
             max_abs_dz: 0.05,
             tolerance: 0.05,
             within_tolerance: 2,
+            class_mask: 1u32 << 2,
+            search_radius: 0.5,
         });
         let gcp_json = serde_json::to_string(&with_gcp).unwrap();
         assert!(gcp_json.contains("gcp_summary"));
         let roundtrip: Receipt = serde_json::from_str(&gcp_json).unwrap();
         assert_eq!(roundtrip.gcp_summary, with_gcp.gcp_summary);
+
+        // Legacy gcp_summary JSON missing class_mask/search_radius still deserializes.
+        let legacy_summary_json = r#"{
+            "count": 1, "matched": 1, "mean_dz": 0.0, "std_dz": 0.0,
+            "rmse_z": 0.0, "nssda_95_z": 0.0, "max_abs_dz": 0.0,
+            "tolerance": 0.05, "within_tolerance": 1
+        }"#;
+        let legacy_summary: crate::GcpSummary = serde_json::from_str(legacy_summary_json).unwrap();
+        assert_eq!(legacy_summary.class_mask, 0);
+        assert_eq!(legacy_summary.search_radius, 0.0);
     }
 }

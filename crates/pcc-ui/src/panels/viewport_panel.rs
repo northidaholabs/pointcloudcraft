@@ -394,6 +394,7 @@ impl PccApp {
                                             .clicked()
                                         {
                                             self.class_mask = u32::MAX;
+                                            self.sync_gcp_class_mask();
                                         }
                                     });
                                 });

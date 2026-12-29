@@ -76,7 +76,7 @@ pub(crate) fn mcp_input_schema() -> Value {
         "properties": {
             "path": { "type": "string", "description": "Path to GCP / check-shot .csv or .txt file" },
             "order": { "type": "string", "enum": ["auto", "pnezd", "penzd"], "description": "Coordinate column order (default auto)" },
-            "search_radius": { "type": "number", "description": "XY search radius around each check-shot (default 0.5)" },
+            "search_radius": { "type": "number", "minimum": 0.05, "maximum": 25.0, "description": "XY search radius around each check-shot (0.05..=25.0, default 0.5)" },
             "tolerance": { "type": "number", "description": "Vertical residual tolerance threshold (default 0.05)" }
         }
     })

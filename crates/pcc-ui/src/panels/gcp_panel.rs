@@ -8,7 +8,7 @@ use eframe::egui;
 use pcc_core::{
     evaluate_gcps_with_tolerance, parse_gcp_csv, validate_gcp_params, write_gcp_report_csv,
     write_gcp_report_json, GcpCoordOrder, GcpPoint, GcpReport, DEFAULT_GCP_SEARCH_RADIUS,
-    DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER,
+    DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER, MAX_GCP_SEARCH_RADIUS, MIN_GCP_SEARCH_RADIUS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -134,6 +134,20 @@ impl PccApp {
             report.summary.nssda_95_z
         );
         self.gcp.report = Some(report);
+    }
+
+    pub(crate) fn sync_gcp_class_mask(&mut self) {
+        if self.gcp.points.is_empty() {
+            return;
+        }
+        if self
+            .gcp
+            .report
+            .as_ref()
+            .is_some_and(|r| r.summary.class_mask != self.class_mask)
+        {
+            self.recompute_gcp_residuals();
+        }
     }
 
     pub(crate) fn focus_gcp_point(&mut self, idx: usize) {
@@ -500,7 +514,7 @@ impl PccApp {
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut self.gcp.search_radius)
-                                        .range(0.05..=25.0)
+                                        .range(MIN_GCP_SEARCH_RADIUS..=MAX_GCP_SEARCH_RADIUS)
                                         .speed(0.05)
                                         .fixed_decimals(2),
                                 )
@@ -722,5 +736,68 @@ impl PccApp {
         if export_json {
             self.export_gcp_json_dialog_async();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+    use serde_json::json;
+
+    #[test]
+    fn toggling_class_mask_recomputes_gcp_summary_and_records_mask_and_radius() {
+        let mut app = test_app(false);
+        let first_pt = app.cloud.points.first().copied().unwrap();
+        let cls = first_pt.classification().min(31);
+        let o = app.cloud.origin_world;
+        let dir = std::env::temp_dir().join(format!("pcc_gcp_mask_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("pts.csv");
+        std::fs::write(
+            &csv_path,
+            format!(
+                "id,easting,northing,z,desc\nP1,{:.6},{:.6},{:.6},Test\n",
+                o.x + first_pt.pos[0] as f64,
+                o.y + first_pt.pos[1] as f64,
+                o.z + first_pt.pos[2] as f64,
+            ),
+        )
+        .unwrap();
+
+        let report = app
+            .load_gcp_from_path(&csv_path, GcpCoordOrder::Auto, 0.75, 0.05)
+            .unwrap();
+        assert_eq!(report.summary.class_mask, u32::MAX);
+        assert!((report.summary.search_radius - 0.75).abs() < 1e-9);
+        assert_eq!(report.summary.matched, 1);
+
+        // Hide the point's class via RPC (`pcc.ui`) and verify summary auto-updates.
+        let bit = 1u32 << (cls as u32);
+        let resp = app
+            .handle_control_rpc(json!(1), "pcc.ui", &json!({ "toggle_class_bits": bit }))
+            .unwrap();
+        assert!(resp["error"].is_null(), "unexpected error: {resp}");
+        let expected_mask = u32::MAX ^ bit;
+        assert_eq!(app.class_mask, expected_mask);
+        let updated = app.gcp.report.as_ref().unwrap();
+        assert_eq!(updated.summary.class_mask, expected_mask);
+        assert!((updated.summary.search_radius - 0.75).abs() < 1e-9);
+
+        // Solo an empty/unused class (31) -> matched drops to 0 and records mask = 1<<31.
+        let resp2 = app
+            .handle_control_rpc(
+                json!(2),
+                "pcc.ui",
+                &json!({ "solo_class_bits": 1u32 << 31 }),
+            )
+            .unwrap();
+        assert!(resp2["error"].is_null(), "unexpected error: {resp2}");
+        let hidden = app.gcp.report.as_ref().unwrap();
+        assert_eq!(hidden.summary.class_mask, 1u32 << 31);
+        assert_eq!(hidden.summary.matched, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

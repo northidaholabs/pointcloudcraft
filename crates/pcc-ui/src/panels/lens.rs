@@ -48,6 +48,7 @@ impl PccApp {
                                     .clicked()
                             {
                                 self.class_mask = u32::MAX;
+                                self.sync_gcp_class_mask();
                             }
                         });
                         if !self.cloud.has_classifications {
@@ -103,8 +104,10 @@ impl PccApp {
                                     || (resp.clicked() && ctx.input(|i| i.modifiers.shift))
                                 {
                                     self.class_mask = solo_class_bits(self.class_mask, bits);
+                                    self.sync_gcp_class_mask();
                                 } else if resp.clicked() {
                                     self.class_mask = toggle_class_bits(self.class_mask, bits);
+                                    self.sync_gcp_class_mask();
                                 }
                             }
                         }

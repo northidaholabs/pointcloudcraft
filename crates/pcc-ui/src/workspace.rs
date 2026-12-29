@@ -738,6 +738,7 @@ impl PccApp {
         self.camera.yaw = ws.camera_yaw;
         self.camera.pitch = ws.camera_pitch.clamp(-1.52, 1.52);
         self.class_mask = ws.class_mask;
+        self.sync_gcp_class_mask();
         self.show_grid = ws.show_grid;
         self.overlay_hidden_layers = ws.overlay_hidden_layers.clone();
         self.qa_queue = ws.qa_queue.clone();

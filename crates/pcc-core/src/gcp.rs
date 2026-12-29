@@ -12,6 +12,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub const MIN_GCP_SEARCH_RADIUS: f64 = 0.05;
+pub const MAX_GCP_SEARCH_RADIUS: f64 = 25.0;
 pub const DEFAULT_GCP_SEARCH_RADIUS: f64 = 0.5;
 pub const DEFAULT_GCP_TOLERANCE: f64 = 0.05;
 pub const NSSDA_Z_95_FACTOR: f64 = 1.96;
@@ -29,7 +31,7 @@ pub const GCP_ERR_EMPTY_FILE: &str = "GCP CSV contains no valid check-shot point
 pub const GCP_ERR_EMPTY_REPORT: &str = "Cannot export empty GCP report (0 check-shots)";
 pub const GCP_ERR_INVALID_ORDER: &str = "Invalid GCP coordinate order (expected auto|pnezd|penzd)";
 pub const GCP_ERR_INVALID_RADIUS: &str =
-    "Invalid GCP search_radius: expected a finite positive number";
+    "Invalid GCP search_radius: expected a finite number between 0.05 and 25.0";
 pub const GCP_ERR_INVALID_TOLERANCE: &str =
     "Invalid GCP tolerance: expected a finite positive number";
 
@@ -104,6 +106,10 @@ pub struct GcpSummary {
     pub max_abs_dz: f64,
     pub tolerance: f64,
     pub within_tolerance: usize,
+    #[serde(default)]
+    pub class_mask: u32,
+    #[serde(default)]
+    pub search_radius: f64,
 }
 
 impl GcpSummary {
@@ -123,6 +129,8 @@ impl GcpSummary {
             max_abs_dz: 0.0,
             tolerance: safe_tol,
             within_tolerance: 0,
+            class_mask: u32::MAX,
+            search_radius: DEFAULT_GCP_SEARCH_RADIUS,
         }
     }
 }
@@ -139,9 +147,12 @@ pub struct GcpReport {
     pub disclaimer: String,
 }
 
-/// Validate `search_radius` and `tolerance` are finite positive numbers.
+/// Validate `search_radius` is within `MIN_GCP_SEARCH_RADIUS..=MAX_GCP_SEARCH_RADIUS` and
+/// `tolerance` is a finite positive number.
 pub fn validate_gcp_params(search_radius: f64, tolerance: f64) -> Result<()> {
-    if !search_radius.is_finite() || search_radius <= 0.0 {
+    if !search_radius.is_finite()
+        || !(MIN_GCP_SEARCH_RADIUS..=MAX_GCP_SEARCH_RADIUS).contains(&search_radius)
+    {
         return Err(PccError::InvalidData(GCP_ERR_INVALID_RADIUS.into()));
     }
     if !tolerance.is_finite() || tolerance <= 0.0 {
@@ -207,23 +218,34 @@ struct ColumnMap {
     desc: Option<usize>,
 }
 
-fn detect_delimiter(line: &str) -> char {
-    if line.contains(',') {
-        ','
-    } else if line.contains('\t') {
-        '\t'
-    } else if line.contains(';') {
-        ';'
-    } else {
-        ','
+fn detect_delimiter(line: &str) -> Option<char> {
+    let mut in_quotes = false;
+    let (mut comma, mut tab, mut semi) = (false, false, false);
+    for ch in line.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes {
+            match ch {
+                ',' => comma = true,
+                '\t' => tab = true,
+                ';' => semi = true,
+                _ => {}
+            }
+        }
     }
+    comma
+        .then_some(',')
+        .or_else(|| tab.then_some('\t'))
+        .or_else(|| semi.then_some(';'))
 }
 
-fn split_delimited_line(line: &str, delim: char) -> std::result::Result<Vec<String>, String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
+fn split_delimited_line(
+    line: &str,
+    delim: Option<char>,
+) -> std::result::Result<Vec<String>, String> {
+    let (mut fields, mut cur) = (Vec::new(), String::new());
     let mut chars = line.chars().peekable();
-    let mut in_quotes = false;
+    let (mut in_quotes, mut in_ws) = (false, false);
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
@@ -237,29 +259,49 @@ fn split_delimited_line(line: &str, delim: char) -> std::result::Result<Vec<Stri
             } else {
                 cur.push(ch);
             }
-        } else if ch == '"' && cur.trim().is_empty() {
+        } else if ch == '"'
+            && ((delim.is_some() && cur.trim().is_empty()) || (delim.is_none() && !in_ws))
+        {
             cur.clear();
             in_quotes = true;
-        } else if ch == delim {
-            fields.push(cur.trim().to_string());
-            cur.clear();
+            in_ws = true;
+        } else if let Some(d) = delim {
+            if ch == d {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            if in_ws {
+                fields.push(std::mem::take(&mut cur));
+                in_ws = false;
+            }
         } else {
             cur.push(ch);
+            in_ws = true;
         }
     }
     if in_quotes {
         return Err("Unterminated quoted field in GCP CSV".into());
     }
-    fields.push(cur.trim().to_string());
+    if delim.is_some() {
+        fields.push(cur.trim().to_string());
+    } else if in_ws {
+        fields.push(cur);
+    }
     Ok(fields)
 }
 
+fn header_matches_order(detected: ColumnMap, expected: ColumnMap) -> bool {
+    detected.id == expected.id
+        && detected.easting == expected.easting
+        && detected.northing == expected.northing
+        && detected.z == expected.z
+}
+
 fn parse_header_columns(fields: &[String]) -> Option<ColumnMap> {
-    let mut id = None;
-    let mut easting = None;
-    let mut northing = None;
-    let mut z = None;
-    let mut desc = None;
+    let (mut id, mut easting, mut northing, mut z, mut desc) = (None, None, None, None, None);
 
     for (idx, raw) in fields.iter().enumerate() {
         let key = raw
@@ -358,7 +400,7 @@ pub fn parse_gcp_csv_str(text: &str, order_hint: GcpCoordOrder) -> Result<Vec<Gc
         desc: Some(4),
     };
 
-    let mut delim: Option<char> = None;
+    let mut delim: Option<Option<char>> = None;
     let mut col_map: Option<ColumnMap> = None;
     let mut points = Vec::new();
 
@@ -374,11 +416,19 @@ pub fn parse_gcp_csv_str(text: &str, order_hint: GcpCoordOrder) -> Result<Vec<Gc
 
         if col_map.is_none() {
             if let Some(detected) = parse_header_columns(&fields) {
-                col_map = Some(match order_hint {
-                    GcpCoordOrder::Auto => detected,
-                    GcpCoordOrder::Pnezd => pnezd_map,
-                    GcpCoordOrder::Penzd => penzd_map,
-                });
+                let conflict = match order_hint {
+                    GcpCoordOrder::Auto => false,
+                    GcpCoordOrder::Pnezd => !header_matches_order(detected, pnezd_map),
+                    GcpCoordOrder::Penzd => !header_matches_order(detected, penzd_map),
+                };
+                if conflict {
+                    return Err(PccError::InvalidData(format!(
+                        "GCP header columns ({}) conflict with explicit order '{}' — use order=auto or match the header",
+                        trimmed,
+                        order_hint.as_str()
+                    )));
+                }
+                col_map = Some(detected);
                 continue;
             }
             if line_looks_like_header(&fields) {
@@ -478,7 +528,7 @@ pub fn evaluate_gcps_with_tolerance(
     class_mask: u32,
     tolerance: f64,
 ) -> GcpReport {
-    let safe_radius = if search_radius.is_finite() && search_radius > 0.0 {
+    let safe_radius = if validate_gcp_params(search_radius, DEFAULT_GCP_TOLERANCE).is_ok() {
         search_radius
     } else {
         DEFAULT_GCP_SEARCH_RADIUS
@@ -495,7 +545,11 @@ pub fn evaluate_gcps_with_tolerance(
             order: GcpCoordOrder::Auto,
             search_radius: safe_radius,
             tolerance: safe_tol,
-            summary: GcpSummary::empty(0, safe_tol),
+            summary: GcpSummary {
+                class_mask,
+                search_radius: safe_radius,
+                ..GcpSummary::empty(0, safe_tol)
+            },
             residuals: Vec::new(),
             disclaimer: GCP_DISCLAIMER.into(),
         };
@@ -601,39 +655,41 @@ pub fn evaluate_gcps_with_tolerance(
     }
 
     let summary = if matched_dzs.is_empty() {
-        GcpSummary::empty(gcps.len(), safe_tol)
+        GcpSummary {
+            class_mask,
+            search_radius: safe_radius,
+            ..GcpSummary::empty(gcps.len(), safe_tol)
+        }
     } else {
         let n = matched_dzs.len() as f64;
         let mean_dz = matched_dzs.iter().sum::<f64>() / n;
-        let variance = matched_dzs
-            .iter()
-            .map(|d| {
-                let diff = d - mean_dz;
-                diff * diff
-            })
-            .sum::<f64>()
-            / n;
-        let std_dz = variance.sqrt();
+        let std_dz = if matched_dzs.len() >= 2 {
+            let sum_sq = matched_dzs
+                .iter()
+                .map(|d| {
+                    let diff = d - mean_dz;
+                    diff * diff
+                })
+                .sum::<f64>();
+            (sum_sq / (n - 1.0)).sqrt()
+        } else {
+            0.0
+        };
         let rmse_z = (matched_dzs.iter().map(|d| d * d).sum::<f64>() / n).sqrt();
         let nssda_95_z = NSSDA_Z_95_FACTOR * rmse_z;
+        let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
         GcpSummary {
             count: gcps.len(),
             matched: matched_dzs.len(),
-            mean_dz: if mean_dz.is_finite() { mean_dz } else { 0.0 },
-            std_dz: if std_dz.is_finite() { std_dz } else { 0.0 },
-            rmse_z: if rmse_z.is_finite() { rmse_z } else { 0.0 },
-            nssda_95_z: if nssda_95_z.is_finite() {
-                nssda_95_z
-            } else {
-                0.0
-            },
-            max_abs_dz: if max_abs_dz.is_finite() {
-                max_abs_dz
-            } else {
-                0.0
-            },
+            mean_dz: fin(mean_dz),
+            std_dz: fin(std_dz),
+            rmse_z: fin(rmse_z),
+            nssda_95_z: fin(nssda_95_z),
+            max_abs_dz: fin(max_abs_dz),
             tolerance: safe_tol,
             within_tolerance: within_tol,
+            class_mask,
+            search_radius: safe_radius,
         }
     };
 
@@ -920,6 +976,113 @@ mod tests {
         let json_val: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
         assert_eq!(json_val["summary"]["matched"], 0);
+        assert_eq!(json_val["summary"]["class_mask"], u32::MAX);
+        assert!((json_val["summary"]["search_radius"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_gcp_params_rejects_huge_radius() {
+        assert!(validate_gcp_params(MIN_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE).is_ok());
+        assert!(validate_gcp_params(MAX_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE).is_ok());
+        assert!(validate_gcp_params(DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE).is_ok());
+        for bad in [
+            0.0,
+            -1.0,
+            MIN_GCP_SEARCH_RADIUS - 0.001,
+            MAX_GCP_SEARCH_RADIUS + 0.001,
+            1000.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let err = validate_gcp_params(bad, DEFAULT_GCP_TOLERANCE)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(GCP_ERR_INVALID_RADIUS), "bad={bad}: {err}");
+        }
+        // evaluate_gcps clamps/falls back invalid huge radius to DEFAULT_GCP_SEARCH_RADIUS.
+        let origin = DVec3::new(0.0, 0.0, 0.0);
+        let cloud = make_flat_cloud(origin, 0.0, 2);
+        let r = evaluate_gcps(&cloud, &[], 10_000.0, 1u32 << 2);
+        assert!((r.search_radius - DEFAULT_GCP_SEARCH_RADIUS).abs() < 1e-9);
+        assert!((r.summary.search_radius - DEFAULT_GCP_SEARCH_RADIUS).abs() < 1e-9);
+        assert_eq!(r.summary.class_mask, 1u32 << 2);
+    }
+
+    #[test]
+    fn parse_header_conflicts_with_explicit_order() {
+        let penzd_hdr = "id,easting,northing,z,desc\nCS1,500001.0,4500002.0,100.5,Curb\n";
+        let err = parse_gcp_csv_str(penzd_hdr, GcpCoordOrder::Pnezd)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("conflict"), "unexpected error: {err}");
+        assert!(parse_gcp_csv_str(penzd_hdr, GcpCoordOrder::Penzd).is_ok());
+        assert!(parse_gcp_csv_str(penzd_hdr, GcpCoordOrder::Auto).is_ok());
+
+        let pnezd_hdr = "id,northing,easting,z,desc\nCS1,4500002.0,500001.0,100.5,Curb\n";
+        let err2 = parse_gcp_csv_str(pnezd_hdr, GcpCoordOrder::Penzd)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("conflict"), "unexpected error: {err2}");
+        assert!(parse_gcp_csv_str(pnezd_hdr, GcpCoordOrder::Pnezd).is_ok());
+    }
+
+    #[test]
+    fn parse_whitespace_delimited_txt_pnezd() {
+        let txt = "# Survey export\n1 4500100.25 500200.5 612.3 IP\n2   4500110.0   500210.0   613.25   \"Corner, Nail\"\n";
+        let pts = parse_gcp_csv_str(txt, GcpCoordOrder::Pnezd).unwrap();
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0].id, "1");
+        assert!((pts[0].northing - 4_500_100.25).abs() < 1e-9);
+        assert!((pts[0].easting - 500_200.5).abs() < 1e-9);
+        assert!((pts[0].z - 612.3).abs() < 1e-9);
+        assert_eq!(pts[0].desc, "IP");
+        assert_eq!(pts[1].id, "2");
+        assert_eq!(pts[1].desc, "Corner, Nail");
+
+        let auto_hdr = "id easting northing z desc\n3 500220.0 4500120.0 614.0 Hub\n";
+        let pts = parse_gcp_csv_str(auto_hdr, GcpCoordOrder::Auto).unwrap();
+        assert_eq!(pts.len(), 1);
+        assert!((pts[0].easting - 500_220.0).abs() < 1e-9);
+        assert!((pts[0].northing - 4_500_120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn std_dz_uses_sample_denominator() {
+        let origin = DVec3::new(1000.0, 2000.0, 100.0);
+        let cloud = make_flat_cloud(origin, 0.0, 2);
+        let gcps = vec![
+            GcpPoint {
+                id: "A".into(),
+                easting: origin.x + 1.0,
+                northing: origin.y + 1.0,
+                z: origin.z, // dz = 0.0
+                desc: "Zero".into(),
+            },
+            GcpPoint {
+                id: "B".into(),
+                easting: origin.x + 2.0,
+                northing: origin.y + 2.0,
+                z: origin.z - 0.1, // dz = +0.1
+                desc: "Plus10cm".into(),
+            },
+        ];
+        let report = evaluate_gcps(&cloud, &gcps, 0.5, 1u32 << 2);
+        assert_eq!(report.summary.matched, 2);
+        assert!((report.summary.mean_dz - 0.05).abs() < 1e-9);
+        let expected_sample_std = ((0.05_f64 * 0.05 + 0.05 * 0.05) / 1.0_f64).sqrt();
+        assert!(
+            (report.summary.std_dz - expected_sample_std).abs() < 1e-6,
+            "expected sample std ~0.07071, got {}",
+            report.summary.std_dz
+        );
+        assert_eq!(report.summary.class_mask, 1u32 << 2);
+        assert!((report.summary.search_radius - 0.5).abs() < 1e-9);
+
+        // Single matched point must yield std_dz == 0.0 (never NaN).
+        let single = evaluate_gcps(&cloud, &gcps[..1], 0.5, u32::MAX);
+        assert_eq!(single.summary.matched, 1);
+        assert_eq!(single.summary.std_dz, 0.0);
+        assert!(single.summary.std_dz.is_finite());
     }
 }
