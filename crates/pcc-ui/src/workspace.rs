@@ -913,6 +913,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let v_res = app
             .handle_control_rpc(
@@ -941,6 +942,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(filtered_lines.len() < baseline_lines.len());
@@ -1050,6 +1052,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let rej_lines = build_scene_lines(
             &app.cloud,
@@ -1065,6 +1068,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(rej_lines.len() > norm_lines.len());

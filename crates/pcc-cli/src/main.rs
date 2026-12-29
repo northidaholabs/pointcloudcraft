@@ -1,173 +1,17 @@
 #![recursion_limit = "256"]
 
 mod bug_report;
+mod cli;
 mod commands;
 
-use clap::{Parser, Subcommand};
-use pcc_core::{
-    audit_scan, control_port_from_env, normalize_control_method, parse_ctl_params,
-    send_control_request, DxfDocument, PointCloud, QaQueue, Receipt,
-};
+use pcc_core::{audit_scan, control_port_from_env, send_control_request, PointCloud};
+#[cfg(test)]
+use pcc_core::{normalize_control_method, parse_ctl_params};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-#[derive(Parser)]
-#[command(
-    name = "pcc",
-    version,
-    about = "PointCloudCraft (PCC) headless CLI, desktop control client, and MCP server"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Inspect a .las/.laz point cloud and print a deterministic JSON summary
-    Inspect {
-        /// Path to a .las or .laz file (omit to inspect the built-in demo corridor)
-        path: Option<PathBuf>,
-    },
-    /// Run a deterministic pre-drafting quality audit (density, CRS, spec readiness)
-    Audit {
-        /// Path to a .las or .laz file (omit to audit the built-in demo corridor)
-        path: Option<PathBuf>,
-    },
-    /// Export the synthetic demo corridor DXF + cryptographic receipt.json
-    DemoExport {
-        /// Output .dxf file path
-        #[arg(short, long, default_value = "pcc_demo_corridor.dxf")]
-        out: PathBuf,
-    },
-    /// Send a live JSON-RPC command to a running PointCloudCraft desktop window (127.0.0.1)
-    Ctl {
-        /// Method name (e.g. ping, state, audit, open, view, ui, extract, screenshot — with or without `pcc.` prefix)
-        method: String,
-        /// Optional JSON object parameters (defaults to "{}"), or a bare path for open/screenshot/workspace
-        #[arg(default_value = "{}")]
-        params: String,
-    },
-    /// Run a FIFO batch of Narrow AI workflows (roadway/canopy) across multiple .las/.laz tiles
-    Batch {
-        /// Narrow AI workflows to run (repeatable: roadway|corridor, canopy|trees)
-        #[arg(short, long = "workflow", required = true)]
-        workflows: Vec<String>,
-        /// Execution target (local|cloud|auto) — defaults strictly to local
-        #[arg(long, default_value = "local")]
-        target: String,
-        /// Input .las/.laz point cloud tiles
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-    },
-    /// Show processed AI run history from the local inventory
-    History {
-        /// Maximum number of recent runs to return
-        #[arg(short, long, default_value_t = 50)]
-        limit: usize,
-    },
-    /// Fine-tune a local corridor adapter from reviewed QA decisions (zero cloud upload)
-    Adapt {
-        /// Path to PointCloudCraft receipt.json containing Accepted/Rejected qa_decisions
-        #[arg(long)]
-        receipt: PathBuf,
-        /// Existing local corridor job_id (mutually exclusive with --cloud)
-        #[arg(long)]
-        job_id: Option<String>,
-        /// Explicit local .las/.laz point cloud path (mutually exclusive with --job-id)
-        #[arg(long)]
-        cloud: Option<PathBuf>,
-        /// Optional qa_flags.json matching the receipt decisions
-        #[arg(long)]
-        qa_flags: Option<PathBuf>,
-        /// Optional adapter name (^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$)
-        #[arg(long)]
-        name: Option<String>,
-        /// Save the adapter without activating it as the local engine default
-        #[arg(long)]
-        no_activate: bool,
-    },
-    /// Run 1-click native ONNX corridor extraction (zero Docker, zero Python)
-    #[command(visible_alias = "extract")]
-    ExtractNative {
-        /// Input .las or .laz point cloud file
-        cloud: PathBuf,
-        /// Output R12 3D .dxf file path
-        #[arg(short, long)]
-        out: PathBuf,
-        /// Optional native ONNX model directory containing model-manifest.json
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
-        /// Sensor profile routing: auto (default), mls, or airborne
-        #[arg(long, default_value = "auto")]
-        profile: String,
-    },
-    /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
-    Export(commands::ExportArgs),
-    /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
-    #[command(visible_alias = "bug-report")]
-    ReportBug(bug_report::ReportBugArgs),
-    /// Run the stdio JSON-RPC 2.0 MCP server for external chat windows / AI agents
-    Mcp,
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    match cli.command {
-        Commands::Inspect { path } => {
-            let cloud = match path {
-                Some(p) => PointCloud::from_las_path(&p)?,
-                None => PointCloud::demo_corridor(),
-            };
-            println!("{}", serde_json::to_string_pretty(&cloud.summary())?);
-        }
-        Commands::Audit { path } => {
-            let cloud = match path {
-                Some(p) => PointCloud::from_las_path(&p)?,
-                None => PointCloud::demo_corridor(),
-            };
-            println!("{}", serde_json::to_string_pretty(&audit_scan(&cloud))?);
-        }
-        Commands::DemoExport { out } => {
-            let cloud = PointCloud::demo_corridor();
-            let qa = QaQueue::demo_corridor_flags();
-            let doc = DxfDocument::from_cloud_and_qa(&cloud, &qa)?;
-            doc.write_dxf(&out)?;
-            let receipt_path = out.with_extension("receipt.json");
-            let receipt = Receipt::build_and_write(&cloud, &out, &qa, &receipt_path)?;
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
-        }
-        Commands::Ctl { method, params } => {
-            let canonical_method = normalize_control_method(&method);
-            let parsed = parse_ctl_params(&canonical_method, &params)?;
-            let res = send_control_request(control_port_from_env(), &canonical_method, parsed)?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-        }
-        Commands::Batch {
-            workflows,
-            target,
-            files,
-        } => commands::run_batch_cmd(workflows, target, files)?,
-        Commands::History { limit } => commands::run_history_cmd(limit)?,
-        Commands::Adapt {
-            receipt,
-            job_id,
-            cloud,
-            qa_flags,
-            name,
-            no_activate,
-        } => commands::run_adapt_cmd(receipt, job_id, cloud, qa_flags, name, no_activate)?,
-        Commands::ExtractNative {
-            cloud,
-            out,
-            model_dir,
-            profile,
-        } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
-        Commands::Export(args) => commands::run_export_cmd(args)?,
-        Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
-        Commands::Mcp => commands::run_mcp_stdio(handle_mcp_line)?,
-    }
-    Ok(())
+    cli::run(|| commands::run_mcp_stdio(handle_mcp_line))
 }
 
 use commands::mcp_tool_result;

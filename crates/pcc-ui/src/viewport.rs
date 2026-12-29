@@ -785,6 +785,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let hi = build_scene_lines(
             &cloud,
@@ -801,6 +802,7 @@ mod tests {
             false,
             &[],
             Some(fid.as_str()),
+            None,
         );
         assert!(
             hi.len() > base.len(),

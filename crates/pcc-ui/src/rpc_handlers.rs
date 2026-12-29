@@ -945,6 +945,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let mut hidden = BTreeSet::new();
         hidden.insert("CURB".to_string());
@@ -962,6 +963,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(filtered_lines.len() < all_lines.len());
@@ -2176,6 +2178,7 @@ mod tests {
             app.profile_center_x,
             app.profile_depth,
             app.profile_sync_3d,
+            u32::MAX,
             Some(&align),
             100,
         );

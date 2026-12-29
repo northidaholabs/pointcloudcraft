@@ -112,6 +112,41 @@ impl PccApp {
                             .small()
                             .color(theme::TEXT_MUTED),
                         );
+                        ui.add_space(8.0);
+                        let can_reset =
+                            self.section.alignment.is_some() || self.section.pick_active;
+                        if ui
+                            .add_enabled(can_reset, egui::Button::new("Reset Axis").small())
+                            .clicked()
+                        {
+                            self.reset_profile_alignment();
+                        }
+                        let pick_label = if self.section.pick_active {
+                            "Picking 2-Pt…"
+                        } else {
+                            "Pick 2-Pt Line"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(pick_label)
+                                    .small()
+                                    .selected(self.section.pick_active),
+                            )
+                            .clicked()
+                        {
+                            self.section.pick_active = !self.section.pick_active;
+                            self.section.pick_first_xyz = None;
+                            if self.section.pick_active {
+                                self.measure_mode = false;
+                                self.draft_mode = false;
+                                self.drop_point_mode = false;
+                                self.inline_edit.clear_active_tools();
+                                self.status_msg =
+                                    "Pick 2-Pt Baseline: click first point in 3D viewport".into();
+                            } else {
+                                self.status_msg = "Cancelled 2-Pt baseline pick".into();
+                            }
+                        }
                     });
                 });
                 ui.separator();
@@ -299,6 +334,7 @@ impl PccApp {
 
                     // Right column (25%): Pix4Dsurvey-style Profile Controls
                     let ctrl = &mut cols[3];
+                    ctrl.spacing_mut().item_spacing.y = 2.0;
                     if let Some(align) = self.section.alignment {
                         let (min_s, max_s) = align.station_bounds_for_aabb(
                             self.cloud.bounds.min_local,
@@ -370,39 +406,7 @@ impl PccApp {
                             self.refresh_lines();
                         }
                     }
-                    ctrl.add_space(4.0);
-                    ctrl.horizontal(|ui| {
-                        let pick_label = if self.section.pick_active {
-                            "Picking 2-Pt…"
-                        } else {
-                            "Pick 2-Pt Line"
-                        };
-                        if ui
-                            .selectable_label(self.section.pick_active, pick_label)
-                            .clicked()
-                        {
-                            self.section.pick_active = !self.section.pick_active;
-                            self.section.pick_first_xyz = None;
-                            if self.section.pick_active {
-                                self.measure_mode = false;
-                                self.draft_mode = false;
-                                self.drop_point_mode = false;
-                                self.inline_edit.clear_active_tools();
-                                self.status_msg =
-                                    "Pick 2-Pt Baseline: click first point in 3D viewport".into();
-                            } else {
-                                self.status_msg = "Cancelled 2-Pt baseline pick".into();
-                            }
-                        }
-                        let can_reset =
-                            self.section.alignment.is_some() || self.section.pick_active;
-                        if ui
-                            .add_enabled(can_reset, egui::Button::new("Reset Axis"))
-                            .clicked()
-                        {
-                            self.reset_profile_alignment();
-                        }
-                    });
+                    ctrl.add_space(1.0);
                     ctrl.horizontal(|ui| {
                         if ui.button("< Prev [").clicked() {
                             self.step_profile(-self.profile_step);

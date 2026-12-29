@@ -10,6 +10,7 @@ mod palette;
 mod panels;
 mod profile;
 mod profile_dxf;
+mod profile_rpc;
 mod rpc_actions;
 mod rpc_export;
 mod rpc_handlers;
