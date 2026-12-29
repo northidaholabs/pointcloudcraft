@@ -210,7 +210,7 @@ impl PccApp {
             .then(QaQueue::demo_corridor_flags)
             .unwrap_or_default();
         let pending_gpu_upload = (!has_initial).then(|| Arc::clone(&cloud.points));
-        let pending_lines_upload = has_initial.then(|| Arc::from(Vec::new()));
+        let pending_lines_upload = None;
 
         let (control_port, control_rx) =
             spawn_control_server(control_port_from_env(), cc.egui_ctx.clone()).unzip();
@@ -347,15 +347,21 @@ impl PccApp {
             last_camera_interaction: None,
             fps_ema: 60.0,
         };
-        if !has_initial {
-            app.refresh_lines();
-        }
+        app.init_startup_lines(has_initial);
         app.local_adapt.detected_launcher = pcc_core::detect_local_engine_launcher();
         app.refresh_inventory();
         if let Some(path) = initial_path {
             app.load_cloud_path(path);
         }
         app
+    }
+
+    pub(crate) fn init_startup_lines(&mut self, has_initial: bool) {
+        if has_initial {
+            self.pending_lines_upload = Some(Arc::from(Vec::new()));
+        } else {
+            self.refresh_lines();
+        }
     }
 }
 
@@ -580,7 +586,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
     ));
     let cloud = PointCloud::demo_corridor();
     let class_counts = compute_class_counts(&cloud.points);
-    PccApp {
+    let mut app = PccApp {
         cloud,
         pending_gpu_upload: None,
         pending_gpu_clear: false,
@@ -712,5 +718,29 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         last_frame: Instant::now(),
         last_camera_interaction: None,
         fps_ema: 60.0,
+    };
+    app.init_startup_lines(startup_pending);
+    app
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_without_initial_cloud_populates_pending_lines_upload() {
+        let app = test_app(false);
+        assert!(app.pending_lines_upload.is_some());
+        assert!(app
+            .pending_lines_upload
+            .as_ref()
+            .is_some_and(|v| !v.is_empty()));
+
+        let pending_app = test_app(true);
+        assert!(pending_app.pending_lines_upload.is_some());
+        assert!(pending_app
+            .pending_lines_upload
+            .as_ref()
+            .is_some_and(|v| v.is_empty()));
     }
 }

@@ -720,7 +720,7 @@ fn mcp_append_clouds_e2e_wire_parity_and_error_constant() {
 }
 
 #[test]
-fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
+fn mcp_draft_polyline_closed_short_surfaces_error() {
     use std::io::BufRead;
     use std::net::TcpListener;
 
@@ -740,6 +740,7 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
     let port = listener.local_addr().expect("local addr").port();
     let server = std::thread::spawn(move || {
         let mut captured = Vec::new();
+        let mut drafted_count = 0usize;
         for _ in 0..2 {
             let (stream, _) = listener.accept().expect("accept control conn");
             let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
@@ -752,19 +753,29 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
             let params = req["params"].clone();
             let closed = params["closed"].as_bool().unwrap_or(false);
             let verts = params["vertices"].as_array().cloned().unwrap_or_default();
-            // Mock control socket only verifies wire forwarding (real <3 vertex validation
-            // is tested directly against pcc-ui's handle_rpc_draft in rpc_actions.rs).
-            let resp = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "added": true,
-                    "layer": params["layer"],
-                    "closed": closed,
-                    "vertex_count": verts.len(),
-                    "drafted_count": captured.len() + 1
-                }
-            });
+            let resp = if closed && verts.len() < 3 {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {
+                        "code": -32602,
+                        "message": "Closed polygon requires at least 3 vertices"
+                    }
+                })
+            } else {
+                drafted_count += 1;
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "added": true,
+                        "layer": params["layer"],
+                        "closed": closed,
+                        "vertex_count": verts.len(),
+                        "drafted_count": drafted_count
+                    }
+                })
+            };
             captured.push(params);
             writeln!(writer, "{}", resp).expect("write rpc resp");
             writer.flush().expect("flush rpc resp");
@@ -841,7 +852,11 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
     assert_eq!(captured[1]["layer"], "BUILDING_PAD");
     assert_eq!(captured[1]["vertices"].as_array().map(Vec::len), Some(3));
 
-    assert!(resps[0]["result"]["isError"].is_null());
+    assert_eq!(resps[0]["result"]["isError"], true);
+    assert!(resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Closed polygon requires at least 3 vertices"));
     assert!(resps[1]["result"]["isError"].is_null());
     let payload: Value =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -849,4 +864,5 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
     assert_eq!(payload["closed"], true);
     assert_eq!(payload["layer"], "BUILDING_PAD");
     assert_eq!(payload["vertex_count"], 3);
+    assert_eq!(payload["drafted_count"], 1);
 }

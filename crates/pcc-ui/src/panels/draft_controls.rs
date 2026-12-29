@@ -3,6 +3,10 @@ use crate::viewport::{clean_units, DRAFT_LAYERS, DROP_POINT_LAYERS};
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{polygon_area_2d, validate_layer_name, DxfDocument};
+use std::collections::HashSet;
+
+pub(crate) const MAX_CUSTOM_LAYERS: usize = 256;
+const CLOSING_VERTEX_EPS: f64 = 1e-9;
 
 pub(crate) fn draft_min_vertices(closed: bool) -> usize {
     if closed {
@@ -12,14 +16,39 @@ pub(crate) fn draft_min_vertices(closed: bool) -> usize {
     }
 }
 
+/// Remove trailing vertices that duplicate the opening vertex within `1e-9` (or exactly).
+/// Returns `true` if at least one repeated closing vertex was stripped.
+pub(crate) fn strip_closing_vertex(verts: &mut Vec<[f64; 3]>) -> bool {
+    let mut stripped = false;
+    while verts.len() >= 2 {
+        let (Some(first), Some(last)) = (verts.first().copied(), verts.last().copied()) else {
+            break;
+        };
+        let dist = (last[0] - first[0])
+            .hypot(last[1] - first[1])
+            .hypot(last[2] - first[2]);
+        if last == first || dist <= CLOSING_VERTEX_EPS {
+            verts.pop();
+            stripped = true;
+        } else {
+            break;
+        }
+    }
+    stripped
+}
+
 pub(crate) fn merged_layer_options(defaults: &[&str], custom: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = defaults.iter().map(|s| (*s).to_string()).collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(defaults.len() + custom.len());
+    let mut out: Vec<String> = Vec::with_capacity(defaults.len() + custom.len());
+    for layer in defaults {
+        let norm = layer.to_ascii_uppercase();
+        if seen.insert(norm) {
+            out.push((*layer).to_string());
+        }
+    }
     for layer in custom {
         let norm = layer.to_ascii_uppercase();
-        if !out
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&norm))
-        {
+        if seen.insert(norm.clone()) {
             out.push(norm);
         }
     }
@@ -27,15 +56,20 @@ pub(crate) fn merged_layer_options(defaults: &[&str], custom: &[String]) -> Vec<
 }
 
 pub(crate) fn validate_custom_layers(layers: &[String]) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::new();
+    if layers.len() > MAX_CUSTOM_LAYERS {
+        return Err(format!(
+            "Too many custom layers ({}; maximum allowed is {})",
+            layers.len(),
+            MAX_CUSTOM_LAYERS
+        ));
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(layers.len());
+    let mut out: Vec<String> = Vec::with_capacity(layers.len());
     for layer in layers {
         validate_layer_name(layer)
             .map_err(|e| format!("Invalid custom layer {:?}: {}", layer, e))?;
         let norm = layer.to_ascii_uppercase();
-        if !out
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&norm))
-        {
+        if seen.insert(norm.clone()) {
             out.push(norm);
         }
     }
@@ -74,6 +108,12 @@ impl PccApp {
                 .iter()
                 .any(|l| l.eq_ignore_ascii_case(&name))
             {
+                if self.custom_layers.len() >= MAX_CUSTOM_LAYERS {
+                    return Err(format!(
+                        "Maximum of {} custom layers reached",
+                        MAX_CUSTOM_LAYERS
+                    ));
+                }
                 self.custom_layers.push(name.clone());
             }
             name
@@ -89,27 +129,38 @@ impl PccApp {
     }
 
     pub(crate) fn finish_active_draft(&mut self) -> bool {
+        let mut verts = self.draft_active.clone();
+        let stripped = if self.draft_closed {
+            strip_closing_vertex(&mut verts)
+        } else {
+            false
+        };
         let min_verts = draft_min_vertices(self.draft_closed);
-        if self.draft_active.len() < min_verts {
+        if verts.len() < min_verts {
             if self.draft_closed {
-                self.status_msg = format!(
-                    "Closed polygon requires at least 3 vertices (currently {})",
-                    self.draft_active.len()
-                );
+                self.status_msg = if stripped {
+                    format!(
+                        "Closed polygon requires at least 3 vertices after removing repeated closing vertex (currently {})",
+                        verts.len()
+                    )
+                } else {
+                    format!(
+                        "Closed polygon requires at least 3 vertices (currently {})",
+                        verts.len()
+                    )
+                };
             }
             return false;
         }
         let mut check_doc = DxfDocument::default();
-        if let Err(e) = check_doc.add_polyline(
-            self.draft_layer.clone(),
-            self.draft_active.clone(),
-            self.draft_closed,
-        ) {
+        if let Err(e) =
+            check_doc.add_polyline(self.draft_layer.clone(), verts.clone(), self.draft_closed)
+        {
             self.status_msg = format!("Draft error: {}", e);
             return false;
         }
         let area_note = if self.draft_closed {
-            let area = polygon_area_2d(&self.draft_active);
+            let area = polygon_area_2d(&verts);
             format!(
                 " · {}",
                 format_draft_area_readout(area, &self.cloud.crs.units)
@@ -124,8 +175,9 @@ impl PccApp {
         };
         self.push_undo_snapshot();
         self.drafted_polylines.extend(check_doc.polylines);
-        let n_verts = self.draft_active.len();
+        let n_verts = verts.len();
         self.draft_active.clear();
+        self.draft_closed = false;
         self.refresh_lines();
         self.status_msg = format!(
             "Finished {} {} ({} vertices{}; {} total drafted)",
@@ -354,15 +406,89 @@ mod tests {
 
         assert!(!app.finish_active_draft());
         assert!(app.drafted_polylines.is_empty());
+        assert!(app.draft_closed);
         assert!(app.status_msg.contains("3 vertices"));
 
         app.draft_active.push([10.0, 5.0, 0.0]);
         assert!(app.finish_active_draft());
         assert_eq!(app.drafted_polylines.len(), 1);
         assert!(app.drafted_polylines[0].closed);
+        assert!(!app.draft_closed);
         assert_eq!(app.drafted_polylines[0].layer, "BUILDING_PAD");
         assert!(app.draft_active.is_empty());
         assert!(app.status_msg.contains("25.00"));
+    }
+
+    #[test]
+    fn finish_active_draft_closed_strips_repeated_closing_vertex_and_rejects_degenerate() {
+        let mut app = test_app(false);
+        app.draft_mode = true;
+        app.draft_closed = true;
+        app.draft_layer = "BUILDING_PAD".into();
+        // [[A], [B], [A]] collapses to 2 vertices and must be rejected without clearing draft state.
+        app.draft_active = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5e-10, 0.0, 0.0]];
+        assert!(!app.finish_active_draft());
+        assert!(app.drafted_polylines.is_empty());
+        assert_eq!(app.draft_active.len(), 3);
+        assert!(app.draft_closed);
+        assert!(app.status_msg.contains("3 vertices"));
+
+        // [[A], [B], [C], [A]] strips the repeated closing vertex and commits 3 vertices.
+        app.draft_active = vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 5.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        assert!(app.finish_active_draft());
+        assert_eq!(app.drafted_polylines.len(), 1);
+        assert!(app.drafted_polylines[0].closed);
+        assert_eq!(app.drafted_polylines[0].vertices.len(), 3);
+        assert!(app.draft_active.is_empty());
+        assert!(!app.draft_closed);
+        assert!(app.status_msg.contains("25.00"));
+    }
+
+    #[test]
+    fn finish_active_draft_resets_draft_closed_after_commit() {
+        let mut app = test_app(false);
+        app.draft_mode = true;
+        app.draft_closed = true;
+        app.draft_active = vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 3.0, 0.0]];
+        assert!(app.finish_active_draft());
+        assert!(!app.draft_closed);
+
+        // Next 2-vertex draft starts cleanly open unless toggled again.
+        app.draft_active = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        assert!(app.finish_active_draft());
+        assert_eq!(app.drafted_polylines.len(), 2);
+        assert!(!app.drafted_polylines[1].closed);
+    }
+
+    #[test]
+    fn validate_custom_layers_rejects_oversized_list() {
+        let at_cap: Vec<String> = (0..MAX_CUSTOM_LAYERS)
+            .map(|i| format!("LAYER_{}", i))
+            .collect();
+        let validated = validate_custom_layers(&at_cap).unwrap();
+        assert_eq!(validated.len(), MAX_CUSTOM_LAYERS);
+
+        let mut over_cap = at_cap.clone();
+        over_cap.push("LAYER_OVER".into());
+        let err = validate_custom_layers(&over_cap).unwrap_err();
+        assert!(err.contains(&MAX_CUSTOM_LAYERS.to_string()));
+
+        // Duplicate entries above the cap are also rejected before dedup.
+        let dup_over_cap: Vec<String> = (0..=MAX_CUSTOM_LAYERS).map(|_| "DUP".into()).collect();
+        assert!(validate_custom_layers(&dup_over_cap).is_err());
+
+        // Interactive add_custom_layer enforces the same cap while allowing re-selecting existing entries.
+        let mut app = test_app(false);
+        app.custom_layers = at_cap;
+        assert!(app.add_custom_layer("LAYER_OVER", false).is_err());
+        assert_eq!(app.custom_layers.len(), MAX_CUSTOM_LAYERS);
+        assert_eq!(app.add_custom_layer("layer_0", false).unwrap(), "LAYER_0");
+        assert_eq!(app.custom_layers.len(), MAX_CUSTOM_LAYERS);
     }
 
     #[test]

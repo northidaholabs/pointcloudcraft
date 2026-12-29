@@ -598,6 +598,19 @@ impl PccApp {
             }
             vertices.push([x, y, z]);
         }
+        let stripped = if closed {
+            crate::panels::draft_controls::strip_closing_vertex(&mut vertices)
+        } else {
+            false
+        };
+        if closed && vertices.len() < 3 {
+            let msg = if stripped {
+                "Invalid params: closed polygon requires at least 3 vertices after removing repeated closing vertex"
+            } else {
+                "Invalid params: closed polygon requires at least 3 vertices"
+            };
+            return err(-32602, msg);
+        }
         let area_2d = closed.then(|| pcc_core::polygon_area_2d(&vertices));
         let mut check = DxfDocument::default();
         if let Err(e) = check.add_polyline(layer, vertices, closed) {
@@ -850,6 +863,58 @@ mod tests {
         assert_eq!(ok["result"]["vertex_count"], 3);
         assert!((ok["result"]["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
         assert_eq!(app.drafted_polylines.len(), 1);
+        assert!(app.drafted_polylines[0].closed);
+    }
+
+    #[test]
+    fn handle_rpc_draft_closed_strips_repeated_closing_vertex_and_rejects_degenerate() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        // [[A], [B], [A]] collapses to 2 vertices and must be rejected.
+        let degen = app
+            .handle_rpc_draft(
+                json!(10),
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [
+                        [o.x, o.y, o.z],
+                        [o.x + 10.0, o.y, o.z],
+                        [o.x + 5e-10, o.y, o.z]
+                    ],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(degen["error"]["code"], -32602);
+        assert!(degen["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("3 vertices"));
+        assert!(app.drafted_polylines.is_empty());
+
+        // [[A], [B], [C], [A]] strips the repeated closing vertex and records 3 vertices.
+        let ok = app
+            .handle_rpc_draft(
+                json!(11),
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [
+                        [o.x, o.y, o.z],
+                        [o.x + 10.0, o.y, o.z],
+                        [o.x + 10.0, o.y + 5.0, o.z],
+                        [o.x, o.y, o.z]
+                    ],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"]["added"], true);
+        assert_eq!(ok["result"]["closed"], true);
+        assert_eq!(ok["result"]["vertex_count"], 3);
+        assert!((ok["result"]["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+        assert_eq!(app.drafted_polylines.len(), 1);
+        assert_eq!(app.drafted_polylines[0].vertices.len(), 3);
         assert!(app.drafted_polylines[0].closed);
     }
 }
