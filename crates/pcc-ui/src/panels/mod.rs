@@ -2,6 +2,8 @@ mod chrome;
 mod dxf_geometry;
 pub(crate) mod extract;
 mod hud;
+pub(crate) mod inline_edit;
+pub(crate) mod inline_edit_rpc;
 mod lens;
 pub(crate) mod mcp_connect;
 mod profile_pane;

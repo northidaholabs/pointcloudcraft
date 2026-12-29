@@ -632,6 +632,7 @@ impl PccApp {
                             if self.measure_mode {
                                 self.draft_mode = false;
                                 self.drop_point_mode = false;
+                                self.inline_edit.clear_active_tools();
                             }
                         }
                         if ui
@@ -643,6 +644,7 @@ impl PccApp {
                             if self.draft_mode {
                                 self.measure_mode = false;
                                 self.drop_point_mode = false;
+                                self.inline_edit.clear_active_tools();
                             }
                         }
                         let slice_active = self.show_slicer || self.slice.enabled;

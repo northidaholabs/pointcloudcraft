@@ -20,8 +20,14 @@ impl PccApp {
                 let rect = ui.max_rect();
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
+                let modal_open = self.show_narrow_ai
+                    || self.show_mcp_connect
+                    || self.x9_scanner.show_window
+                    || self.show_palette;
                 let mut camera_moved = false;
-                if response.dragged_by(egui::PointerButton::Primary) {
+                let vertex_drag_consumed =
+                    !modal_open && self.handle_vertex_drag_input(ui, rect, &response);
+                if !vertex_drag_consumed && response.dragged_by(egui::PointerButton::Primary) {
                     let d = response.drag_delta();
                     if d.length_sq() > 1e-6 {
                         if ui.input(|i| i.modifiers.shift) {
@@ -122,7 +128,10 @@ impl PccApp {
                     self.cloud.points.len(),
                 );
                 if response.clicked_by(egui::PointerButton::Primary)
-                    && (self.measure_mode || self.draft_mode || self.drop_point_mode)
+                    && (self.measure_mode
+                        || self.draft_mode
+                        || self.drop_point_mode
+                        || self.inline_edit.pick_move_target.is_some())
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
@@ -141,7 +150,9 @@ impl PccApp {
                             .camera
                             .orthographic
                             .then(|| (self.camera.ortho_half_height() * 0.015).clamp(0.05, 3.0));
-                        if self.measure_mode {
+                        if self.handle_pick_move_click(orig, dir) {
+                            // Consumed by inline QA / point asset Pick-on-Cloud move.
+                        } else if self.measure_mode {
                             let dxf_hit = if self.measure_dxf_snap {
                                 let (polylines, points) = self.visible_dxf_geometry();
                                 pick_nearest_dxf_to_ray_ex(
@@ -290,7 +301,10 @@ impl PccApp {
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
-                self.draw_3d_qa_pins(ui, rect);
+                if !modal_open {
+                    self.draw_3d_qa_pins(ui, rect);
+                    self.draw_vertex_drag_handles(ui, rect);
+                }
 
                 if hovering_files {
                     let painter = ui.painter_at(rect);
@@ -439,10 +453,11 @@ impl PccApp {
 
         if let Some(idx) = clicked_idx {
             self.qa_queue.active_index = idx;
+            self.inline_edit.clear_active_tools();
             self.focus_active_qa();
         }
 
-        // Draw a glowing cyan/white 3D halo around the active feature in `All Features` punchcard mode.
+        // Draw a glowing cyan/white 3D halo + label pill around the active feature in `All Features` punchcard mode.
         if self.review_tab == ReviewTab::AllFeatures {
             if let Some(active_id) = &self.active_feature_id {
                 if let Some(item) = self
@@ -467,6 +482,24 @@ impl PccApp {
                                 19.0,
                                 egui::Stroke::new(1.2_f32, theme::BORDER_CYAN_ACTIVE),
                             );
+                            let galley = painter.layout_no_wrap(
+                                item.label.clone(),
+                                egui::FontId::proportional(11.5),
+                                theme::TEXT_PRIMARY,
+                            );
+                            let tag_pos = egui::pos2(sp.x + 22.0, sp.y - galley.size().y * 0.5);
+                            let tag_rect = egui::Rect::from_min_size(
+                                tag_pos - egui::vec2(6.0, 2.5),
+                                galley.size() + egui::vec2(12.0, 5.0),
+                            );
+                            painter.rect_filled(tag_rect, 6.0, theme::GLASS_STRONG);
+                            painter.rect_stroke(
+                                tag_rect,
+                                6.0,
+                                egui::Stroke::new(1.2_f32, theme::ACCENT_CYAN),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(tag_pos, galley, theme::TEXT_PRIMARY);
                         }
                     }
                 }

@@ -75,6 +75,7 @@ impl PccApp {
                 self.added_points.clear();
                 self.feature_reviews.clear();
                 self.active_feature_id = None;
+                self.inline_edit.clear_active_tools();
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.profile_center_x = (c.bounds.min_local[0] + c.bounds.max_local[0]) * 0.5;
@@ -159,6 +160,7 @@ impl PccApp {
                     self.added_points.clear();
                     self.feature_reviews.clear();
                     self.active_feature_id = None;
+                    self.inline_edit.clear_active_tools();
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     self.profile_center_x = (bounds.min_local[0] + bounds.max_local[0]) * 0.5;

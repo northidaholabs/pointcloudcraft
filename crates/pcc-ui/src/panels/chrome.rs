@@ -386,6 +386,7 @@ impl PccApp {
                         if self.drop_point_mode {
                             self.measure_mode = false;
                             self.draft_mode = false;
+                            self.inline_edit.clear_active_tools();
                         }
                     }
                     if self.drop_point_mode {

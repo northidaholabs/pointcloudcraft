@@ -15,10 +15,10 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 | Statistical Outlier Removal (SOR, bit 8) + 1-click Noise-Class (`7`, `18`) hide | Suppress atmospheric spray, multipath, and moving-car ghost points in GPU shaders | `feat/practitioner-quick-wins` |
 | Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`) | Pop faded road markings and wet asphalt faster with perceptually uniform ramps | `feat/practitioner-quick-wins` |
 | 1-click `Ground+Road` (`2, 11`) class isolation preset in top bar & palette | Isolate pavement markings and curb lines without opening the `Classes` menu | `feat/practitioner-quick-wins` |
+| Inline `Modify / Edit` in `QA Flags` & on point assets (`POLE`, `SIGN`, `SIGNAL`) + 3D vertex drag | Fix ~80%-right AI hits in place (move/nudge, Pick-on-Cloud, reclassify, 3D vertex drag) with full Undo/Redo for cleaner Local Adapt truth | Merged (PR #55) |
 
 ## Open Ranked Gaps
 
 | Priority | Gap | Surveyor Workflow & Impact |
 |---:|---|---|
-| 1 | **Inline `Modify / Edit` inside `QA Flags` review and on point assets (`POLE`, `SIGN`, `SIGNAL`)** | Fix ~80%-right AI hits in place (move/nudge, reclassify, 3D vertex drag) instead of Reject + redraw. |
-| 2 | **DXF overlay + click-to-measure inside the 2D Cross-Section pane** | Checking curb flowline elevation error is fastest by snapping directly to the DXF vertex inside the vertical slice pane. |
+| 1 | **DXF overlay + click-to-measure inside the 2D Cross-Section pane** | Checking curb flowline elevation error is fastest by snapping directly to the DXF vertex inside the vertical slice pane. |

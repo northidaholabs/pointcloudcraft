@@ -528,3 +528,33 @@ fn mcp_tools_list_advertises_practitioner_view_params() {
         .unwrap_or("")
         .contains("top_ortho"));
 }
+
+#[test]
+fn mcp_tools_list_advertises_inline_qa_edit_actions() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }).to_string(),
+    ];
+    let resps = run_mcp_session(&reqs, &[]);
+    let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
+    let edit = tools
+        .iter()
+        .find(|t| t["name"] == "pcc_edit_feature")
+        .expect("pcc_edit_feature present");
+    let props = edit["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties object");
+    for key in ["point_idx", "flag_id", "flag_idx", "pos_local", "pos_world"] {
+        assert!(props.contains_key(key), "pcc_edit_feature missing {}", key);
+    }
+    let desc = props["action"]["description"].as_str().unwrap_or("");
+    for act in [
+        "move_point",
+        "reclassify_point",
+        "move_qa_flag",
+        "reclassify_qa_flag",
+        "move_qa_vertex",
+    ] {
+        assert!(desc.contains(act), "action description missing {}", act);
+    }
+}

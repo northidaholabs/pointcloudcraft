@@ -68,6 +68,7 @@ struct PccApp {
     feature_reviews: BTreeMap<String, FeatureReviewStatus>,
     review_tab: ReviewTab,
     active_feature_id: Option<String>,
+    inline_edit: panels::inline_edit::InlineEditState,
     scroll_to_active_review: bool,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -216,6 +217,7 @@ impl PccApp {
                 QaStatusFilter::All,
                 &[],
                 &[],
+                None,
             ))
         };
 
@@ -254,6 +256,7 @@ impl PccApp {
             feature_reviews: BTreeMap::new(),
             review_tab: ReviewTab::QaFlags,
             active_feature_id: None,
+            inline_edit: Default::default(),
             scroll_to_active_review: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -475,6 +478,7 @@ impl eframe::App for PccApp {
                     egui::Key::Escape,
                     egui::Key::Q,
                     egui::Key::A,
+                    egui::Key::E,
                     egui::Key::R,
                     egui::Key::Space,
                     egui::Key::Backspace,
@@ -633,6 +637,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         feature_reviews: BTreeMap::new(),
         review_tab: ReviewTab::QaFlags,
         active_feature_id: None,
+        inline_edit: Default::default(),
         scroll_to_active_review: false,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),

@@ -125,6 +125,7 @@ pub(crate) fn build_scene_lines(
     status_filter: QaStatusFilter,
     draft_active: &[[f64; 3]],
     measure_points: &[PointMeasurement],
+    active_feature_id: Option<&str>,
 ) -> Arc<[LineVertexGpu]> {
     let mut lines = if show_grid {
         build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local)
@@ -167,6 +168,46 @@ pub(crate) fn build_scene_lines(
             header_comment: None,
         };
         lines.extend(build_dxf_overlay_lines(&filtered, cloud.origin_world));
+        if let Some(active_id) = active_feature_id {
+            let o = cloud.origin_world;
+            let hi = [0.20, 0.96, 1.0, 1.0];
+            for pl in &filtered.polylines {
+                if feature_id_for_polyline(&pl.layer, &pl.vertices) == active_id {
+                    for seg in pl.vertices.windows(2) {
+                        let a = [
+                            (seg[0][0] - o.x) as f32,
+                            (seg[0][1] - o.y) as f32,
+                            (seg[0][2] - o.z) as f32 + 0.08,
+                        ];
+                        let b = [
+                            (seg[1][0] - o.x) as f32,
+                            (seg[1][1] - o.y) as f32,
+                            (seg[1][2] - o.z) as f32 + 0.08,
+                        ];
+                        push_segment_lines(&mut lines, a, b, hi, false);
+                    }
+                    if pl.closed && pl.vertices.len() >= 3 {
+                        let last = pl.vertices[pl.vertices.len() - 1];
+                        let first = pl.vertices[0];
+                        push_segment_lines(
+                            &mut lines,
+                            [
+                                (last[0] - o.x) as f32,
+                                (last[1] - o.y) as f32,
+                                (last[2] - o.z) as f32 + 0.08,
+                            ],
+                            [
+                                (first[0] - o.x) as f32,
+                                (first[1] - o.y) as f32,
+                                (first[2] - o.z) as f32 + 0.08,
+                            ],
+                            hi,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     if !drafted_polylines.is_empty() || !added_points.is_empty() {
@@ -196,6 +237,46 @@ pub(crate) fn build_scene_lines(
             header_comment: None,
         };
         lines.extend(build_dxf_overlay_lines(&draft_doc, cloud.origin_world));
+        if let Some(active_id) = active_feature_id {
+            let o = cloud.origin_world;
+            let hi = [0.20, 0.96, 1.0, 1.0];
+            for pl in &draft_doc.polylines {
+                if feature_id_for_polyline(&pl.layer, &pl.vertices) == active_id {
+                    for seg in pl.vertices.windows(2) {
+                        let a = [
+                            (seg[0][0] - o.x) as f32,
+                            (seg[0][1] - o.y) as f32,
+                            (seg[0][2] - o.z) as f32 + 0.08,
+                        ];
+                        let b = [
+                            (seg[1][0] - o.x) as f32,
+                            (seg[1][1] - o.y) as f32,
+                            (seg[1][2] - o.z) as f32 + 0.08,
+                        ];
+                        push_segment_lines(&mut lines, a, b, hi, false);
+                    }
+                    if pl.closed && pl.vertices.len() >= 3 {
+                        let last = pl.vertices[pl.vertices.len() - 1];
+                        let first = pl.vertices[0];
+                        push_segment_lines(
+                            &mut lines,
+                            [
+                                (last[0] - o.x) as f32,
+                                (last[1] - o.y) as f32,
+                                (last[2] - o.z) as f32 + 0.08,
+                            ],
+                            [
+                                (first[0] - o.x) as f32,
+                                (first[1] - o.y) as f32,
+                                (first[2] - o.z) as f32 + 0.08,
+                            ],
+                            hi,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     if draft_active.len() >= 2 {
@@ -604,5 +685,52 @@ mod tests {
         assert_eq!(format_grouped_count(1_000), "1,000");
         assert_eq!(format_grouped_count(12_345), "12,345");
         assert_eq!(format_grouped_count(15_263_334), "15,263,334");
+    }
+
+    #[test]
+    fn active_feature_polyline_emits_highlighted_3d_segments() {
+        let cloud = PointCloud::demo_corridor();
+        let o = cloud.origin_world;
+        let verts = vec![[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z]];
+        let mut ov = DxfDocument::default();
+        ov.add_polyline("CURB", verts.clone(), false).unwrap();
+        let fid = feature_id_for_polyline("CURB", &verts);
+        let base = build_scene_lines(
+            &cloud,
+            &QaQueue::default(),
+            &SliceBox::default(),
+            Some(&ov),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            &[],
+            None,
+        );
+        let hi = build_scene_lines(
+            &cloud,
+            &QaQueue::default(),
+            &SliceBox::default(),
+            Some(&ov),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            QaStatusFilter::All,
+            &[],
+            &[],
+            Some(fid.as_str()),
+        );
+        assert!(
+            hi.len() > base.len(),
+            "active polyline should emit extra highlight vertices"
+        );
+        assert!(hi
+            .iter()
+            .any(|v| (v.color[0] - 0.20).abs() < 0.01 && (v.color[1] - 0.96).abs() < 0.01));
     }
 }
