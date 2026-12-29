@@ -4,6 +4,7 @@ use eframe::egui;
 use pcc_core::{
     export_cloud_las_laz, export_geojson, export_scope_for_cloud, export_survey_csv,
     feature_id_for_point, feature_id_for_polyline, receipt_path_for_export, receipt_tile_inputs,
+    validate_export_path,
     write_export_receipt_with_meta, CloudPointGpu, CsvCoordOrder, DxfDocument, DxfPoint3d,
     DxfPolyline3d, ExportReceiptMeta, FeatureReviewStatus, LoadStreamEvent, PointCloud, QaQueue,
     Receipt, SurveyExportFormat, TileRecord, DEFAULT_INCLUDE_POLYLINE_VERTICES,
@@ -660,6 +661,25 @@ impl PccApp {
         self.start_background_survey_export(SurveyExportFormat::Dxf, out_path, false, true, false);
     }
 
+    /// Append `fmt.extension()` when a save-dialog path has no extension, then always
+    /// enforce `validate_export_path` (rejects mismatches, control chars, and symlinks).
+    pub(crate) fn prepare_dialog_export_path(
+        fmt: SurveyExportFormat,
+        out_path: PathBuf,
+    ) -> Result<PathBuf, String> {
+        let is_blank = out_path.to_string_lossy().trim().is_empty();
+        let candidate =
+            if !is_blank && out_path.file_name().is_some() && out_path.extension().is_none() {
+                let mut s = out_path.into_os_string();
+                s.push(".");
+                s.push(fmt.extension());
+                PathBuf::from(s)
+            } else {
+                out_path
+            };
+        validate_export_path(&candidate, fmt).map_err(|e| format!("Export path rejected: {}", e))
+    }
+
     pub(crate) fn start_background_survey_export(
         &mut self,
         fmt: SurveyExportFormat,
@@ -668,6 +688,13 @@ impl PccApp {
         apply_class_mask: bool,
         include_polyline_vertices: bool,
     ) {
+        let out_path = match Self::prepare_dialog_export_path(fmt, out_path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_msg = err;
+                return;
+            }
+        };
         let cloud = self.cloud.clone();
         let qa = self.qa_queue.clone();
         let overlay = self.overlay_dxf.clone();
@@ -1184,6 +1211,88 @@ mod tests {
         assert_eq!(app.cloud.points.len(), 12);
         assert_eq!(app.tiles.records[0].name, "stream_first.ply");
         assert_eq!(app.tiles.records[1].name, "stream_second.ply");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_dialog_appends_missing_extension_and_validates_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("pcc_save_dialog_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Extensionless paths get fmt.extension() appended for every format.
+        for (fmt, expected_name) in [
+            (SurveyExportFormat::Laz, "out.laz"),
+            (SurveyExportFormat::Las, "out.las"),
+            (SurveyExportFormat::CsvPnezd, "out.csv"),
+            (SurveyExportFormat::CsvPenzd, "out.csv"),
+            (SurveyExportFormat::GeoJson, "out.geojson"),
+            (SurveyExportFormat::Dxf, "out.dxf"),
+        ] {
+            let resolved =
+                PccApp::prepare_dialog_export_path(fmt, dir.join("out")).expect("append ext");
+            assert_eq!(resolved, dir.join(expected_name));
+        }
+
+        // 2. Feeding an extensionless path through save_file_rx writes <path>.laz + receipt.
+        let mut app = test_app(false);
+        app.cloud = PointCloud::demo_corridor();
+        let (tx, rx) = mpsc::channel();
+        app.save_file_rx = Some(rx);
+        let bare_path = dir.join("dialog_export");
+        tx.send(Some((SurveyExportFormat::Laz, bare_path.clone())))
+            .unwrap();
+        app.poll_file_dialogs();
+        assert!(app.export_rx.is_some());
+        for _ in 0..200 {
+            app.poll_background_export();
+            if app.export_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.export_rx.is_none());
+        let expected_laz = dir.join("dialog_export.laz");
+        assert!(expected_laz.is_file());
+        assert!(receipt_path_for_export(&expected_laz).is_file());
+
+        // 3. Mismatched extension is rejected before spawning a worker.
+        let bad_ext = dir.join("wrong.csv");
+        let (tx, rx) = mpsc::channel();
+        app.save_file_rx = Some(rx);
+        tx.send(Some((SurveyExportFormat::Laz, bad_ext.clone())))
+            .unwrap();
+        app.poll_file_dialogs();
+        assert!(app.export_rx.is_none());
+        assert!(app.status_msg.contains("Export path rejected"));
+        assert!(!bad_ext.exists());
+
+        // 4. Symlink target path is rejected without modifying the destination file.
+        #[cfg(unix)]
+        {
+            let real_target = dir.join("real.laz");
+            std::fs::write(&real_target, b"untouched").unwrap();
+            let link_path = dir.join("link.laz");
+            std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+
+            assert!(
+                PccApp::prepare_dialog_export_path(SurveyExportFormat::Laz, link_path.clone())
+                    .is_err()
+            );
+
+            let (tx, rx) = mpsc::channel();
+            app.save_file_rx = Some(rx);
+            tx.send(Some((SurveyExportFormat::Laz, link_path))).unwrap();
+            app.poll_file_dialogs();
+            assert!(app.export_rx.is_none());
+            assert!(app.status_msg.contains("symlink"));
+            assert_eq!(std::fs::read(&real_target).unwrap(), b"untouched");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

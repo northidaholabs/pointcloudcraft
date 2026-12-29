@@ -404,6 +404,13 @@ pub(crate) fn run_export_cmd(args: ExportArgs) -> Result<(), Box<dyn std::error:
                     DxfDocument::from_cloud_and_qa(&cloud, &qa)?
                 }
             };
+            if doc.points.is_empty() && doc.polylines.is_empty() {
+                return Err(format!(
+                    "Nothing to export for format '{}': resulting document has 0 points and 0 polylines (pass --dxf with extracted vector geometry)",
+                    fmt.as_str()
+                )
+                .into());
+            }
             match fmt {
                 SurveyExportFormat::CsvPnezd => export_survey_csv(
                     &doc,

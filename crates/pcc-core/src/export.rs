@@ -139,12 +139,22 @@ impl SurveyExportFormat {
 
 /// Companion `receipt.json` provenance path for an exported deliverable.
 ///
-/// Appends `.receipt.json` to the full filename (e.g. `survey.laz.receipt.json`,
-/// `survey.csv.receipt.json`) so multiple formats sharing a stem never collide.
+/// Keeps the legacy `<stem>.receipt.json` convention for `.dxf` exports (matching existing
+/// DXF receipt expectations) and appends `.receipt.json` to the full filename for non-DXF
+/// formats (e.g. `survey.laz.receipt.json`, `survey.csv.receipt.json`,
+/// `survey.geojson.receipt.json`) so multi-format exports sharing a stem never collide.
 pub fn receipt_path_for_export(out_path: &Path) -> PathBuf {
-    let mut name = out_path.as_os_str().to_os_string();
-    name.push(".receipt.json");
-    PathBuf::from(name)
+    let is_dxf = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
+    if is_dxf {
+        out_path.with_extension("receipt.json")
+    } else {
+        let mut name = out_path.as_os_str().to_os_string();
+        name.push(".receipt.json");
+        PathBuf::from(name)
+    }
 }
 
 fn is_symlink_path(path: &Path) -> bool {
@@ -372,66 +382,14 @@ fn point_matches_filters(
     true
 }
 
-fn extract_epsg_code(label: &str) -> Option<u32> {
-    let upper = label.to_ascii_uppercase();
-    let idx = upper.find("EPSG:")?;
-    let digits: String = label[idx + 5..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let code = digits.parse::<u32>().ok()?;
-    (code > 0).then_some(code)
-}
-
-fn wkt_unit_clause(units: &str) -> &'static str {
-    match units.trim().to_ascii_lowercase().as_str() {
-        "us-ft" | "ftus" | "foot_us" => r#"UNIT["US survey foot",0.3048006096012192]"#,
-        "ft" | "foot" | "feet" => r#"UNIT["foot",0.3048]"#,
-        "m" | "meter" | "meters" | "metre" | "metres" => r#"UNIT["metre",1]"#,
-        _ => "",
-    }
-}
-
-/// Build an OGC WKT CRS string for LAS 1.4 export from `CrsInfo`.
-/// Prefers `crs.wkt` when present; otherwise emits a minimal `PROJCS` (with `AUTHORITY["EPSG",...]`)
-/// for EPSG-tagged labels or `LOCAL_CS` for non-EPSG labels so CRS metadata is never silently dropped.
+/// Return the verbatim OGC WKT CRS string for LAS 1.4 export only when `crs.wkt` is present
+/// and non-empty. Never synthesizes partial `PROJCS` or bare `LOCAL_CS` WKT strings.
 fn build_crs_wkt(crs: &CrsInfo) -> Option<String> {
-    if let Some(wkt) = &crs.wkt {
-        let trimmed = wkt.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    let label = crs.label.trim();
-    if label.is_empty()
-        || label.eq_ignore_ascii_case("unknown")
-        || label.eq_ignore_ascii_case("local / unknown")
-        || label.eq_ignore_ascii_case("local / unknown crs")
-    {
-        return None;
-    }
-    let esc_label = label.replace('"', "'");
-    let unit_wkt = wkt_unit_clause(&crs.units);
-    if let Some(epsg) = extract_epsg_code(label) {
-        if unit_wkt.is_empty() {
-            Some(format!(
-                r#"PROJCS["{}",AUTHORITY["EPSG","{}"]]"#,
-                esc_label, epsg
-            ))
-        } else {
-            Some(format!(
-                r#"PROJCS["{}",{},AUTHORITY["EPSG","{}"]]"#,
-                esc_label, unit_wkt, epsg
-            ))
-        }
-    } else if unit_wkt.is_empty() {
-        Some(format!(r#"LOCAL_CS["{}"]"#, esc_label))
-    } else {
-        Some(format!(r#"LOCAL_CS["{}",{}]"#, esc_label, unit_wkt))
-    }
+    crs.wkt
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
 }
 
 fn write_las_laz_atomic<I>(out_path: &Path, header: las::Header, points: I) -> Result<usize>
@@ -688,9 +646,18 @@ pub fn export_survey_csv(
     Ok(count)
 }
 
-/// Export a `DxfDocument` as a 3D GeoJSON `FeatureCollection` in source/projected survey
-/// coordinates (not reprojected to WGS84 lon/lat) with `Point`, `LineString`, and closed
-/// `Polygon` geometries plus `layer` and `crs_label` properties.
+/// Signed 2D shoelace area of a closed ring (`> 0` is CCW, `< 0` is CW).
+fn ring_signed_area_2d(ring: &[[f64; 3]]) -> f64 {
+    let mut sum = 0.0;
+    for pair in ring.windows(2) {
+        sum += pair[0][0] * pair[1][1] - pair[1][0] * pair[0][1];
+    }
+    0.5 * sum
+}
+
+/// Export a `DxfDocument` as a 3D Survey-Coordinate GeoJSON `FeatureCollection`
+/// (source/projected coordinates, not WGS84 lon/lat) with `Point`, `LineString`, and closed
+/// `Polygon` geometries (exterior rings enforced CCW) plus `layer` and `crs_label` properties.
 ///
 /// Third-party DXF layer names (including spaces) are serialized directly as JSON strings.
 /// Writes atomically via a sibling temp file + rename.
@@ -728,6 +695,9 @@ pub fn export_geojson(doc: &DxfDocument, crs: &CrsInfo, out_path: &Path) -> Resu
                 }
             }
             if ring.len() >= 4 {
+                if ring_signed_area_2d(&ring) < 0.0 {
+                    ring.reverse();
+                }
                 features.push(json!({
                     "type": "Feature",
                     "geometry": {
@@ -1041,6 +1011,57 @@ mod tests {
     }
 
     #[test]
+    fn geojson_polygon_ring_enforces_ccw_winding() {
+        let mut doc = DxfDocument::default();
+        // Clockwise square (signed area = -100) without repeated closing vertex.
+        doc.add_polyline(
+            "CW_LOT",
+            vec![
+                [0.0, 0.0, 10.0],
+                [0.0, 10.0, 10.0],
+                [10.0, 10.0, 10.0],
+                [10.0, 0.0, 10.0],
+            ],
+            true,
+        )
+        .unwrap();
+        let crs = CrsInfo {
+            label: "EPSG:2243".into(),
+            units: "us-ft".into(),
+            wkt: None,
+        };
+        let out = unique_tmp("cw_poly.geojson");
+        let n = export_geojson(&doc, &crs, &out).unwrap();
+        assert_eq!(n, 1);
+
+        let val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let ring_json = val["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .unwrap();
+        assert_eq!(ring_json.len(), 5);
+        assert_eq!(ring_json[0], ring_json[4]);
+        let ring: Vec<[f64; 3]> = ring_json
+            .iter()
+            .map(|c| {
+                [
+                    c[0].as_f64().unwrap(),
+                    c[1].as_f64().unwrap(),
+                    c[2].as_f64().unwrap(),
+                ]
+            })
+            .collect();
+        let area = ring_signed_area_2d(&ring);
+        assert!(
+            area > 0.0,
+            "expected CCW exterior ring with positive signed area, got {}",
+            area
+        );
+        assert!((area - 100.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&out);
+    }
+    #[test]
     fn write_export_receipt_hashes_exported_deliverable() {
         let cloud = make_state_plane_cloud();
         let qa = QaQueue::default();
@@ -1122,23 +1143,31 @@ mod tests {
     #[test]
     fn receipts_for_same_stem_different_formats_do_not_collide() {
         let dir = Path::new("/tmp/deliverables");
+        let dxf = receipt_path_for_export(&dir.join("survey.dxf"));
+        let dxf_upper = receipt_path_for_export(&dir.join("survey.DXF"));
         let laz = receipt_path_for_export(&dir.join("survey.laz"));
         let las = receipt_path_for_export(&dir.join("survey.las"));
         let csv = receipt_path_for_export(&dir.join("survey.csv"));
         let gj = receipt_path_for_export(&dir.join("survey.geojson"));
-        let dxf = receipt_path_for_export(&dir.join("survey.dxf"));
-        let bare = receipt_path_for_export(&dir.join("survey"));
 
+        // Legacy DXF receipt naming stays `<stem>.receipt.json`.
+        assert_eq!(dxf, dir.join("survey.receipt.json"));
+        assert_eq!(dxf_upper, dir.join("survey.receipt.json"));
+        // Non-DXF formats append `.receipt.json` to the full filename.
         assert_eq!(laz, dir.join("survey.laz.receipt.json"));
         assert_eq!(las, dir.join("survey.las.receipt.json"));
         assert_eq!(csv, dir.join("survey.csv.receipt.json"));
         assert_eq!(gj, dir.join("survey.geojson.receipt.json"));
-        assert_eq!(dxf, dir.join("survey.dxf.receipt.json"));
-        assert_eq!(bare, dir.join("survey.receipt.json"));
 
-        let distinct: std::collections::BTreeSet<_> =
-            [laz, las, csv, gj, dxf, bare].into_iter().collect();
-        assert_eq!(distinct.len(), 6);
+        let distinct_four: std::collections::BTreeSet<_> =
+            [dxf.clone(), laz.clone(), csv.clone(), gj.clone()]
+                .into_iter()
+                .collect();
+        assert_eq!(distinct_four.len(), 4);
+
+        let distinct_all: std::collections::BTreeSet<_> =
+            [dxf, laz, las, csv, gj].into_iter().collect();
+        assert_eq!(distinct_all.len(), 5);
     }
 
     #[test]
@@ -1229,18 +1258,18 @@ mod tests {
 
     #[test]
     fn laz_export_sets_wkt_global_encoding_bit_and_preserves_epsg_only_crs() {
-        // 1. EPSG-only CRS (wkt: None)
+        // 1. Real crs.wkt sets LAS 1.4 global_encoding bit 4 (1 << 4 = 16) and round-trips.
+        let real_wkt = r#"PROJCS["NAD83 / Idaho West (ftUS)",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",41.6666666666667],PARAMETER["central_meridian",-115.75],PARAMETER["scale_factor",0.999933333333333],PARAMETER["false_easting",2624666.66666667],PARAMETER["false_northing",0],UNIT["US survey foot",0.3048006096012192],AUTHORITY["EPSG","2243"]]"#;
         let mut cloud = make_state_plane_cloud();
         cloud.crs = CrsInfo {
-            label: "EPSG:2243".into(),
+            label: "NAD83 / Idaho West (ftUS)".into(),
             units: "us-ft".into(),
-            wkt: None,
+            wkt: Some(real_wkt.to_string()),
         };
-        let out = unique_tmp("epsg_only.laz");
-        export_cloud_las_laz(&cloud, &out, u32::MAX, None).unwrap();
+        let wkt_out = unique_tmp("real_wkt.laz");
+        export_cloud_las_laz(&cloud, &wkt_out, u32::MAX, None).unwrap();
 
-        // Check raw LAS 1.4 header bytes at offset 6..8 (global_encoding LE u16), bit 4 (1 << 4 = 16).
-        let raw_bytes = std::fs::read(&out).unwrap();
+        let raw_bytes = std::fs::read(&wkt_out).unwrap();
         assert_eq!(&raw_bytes[0..4], b"LASF");
         let raw_global_encoding = u16::from_le_bytes([raw_bytes[6], raw_bytes[7]]);
         assert_ne!(
@@ -1250,29 +1279,38 @@ mod tests {
             raw_global_encoding
         );
 
-        let reader = las::Reader::from_path(&out).unwrap();
+        let reader = las::Reader::from_path(&wkt_out).unwrap();
         assert!(reader.header().has_wkt_crs());
         let wkt_bytes = reader
             .header()
             .get_wkt_crs_bytes()
-            .expect("WKT CRS VLR bytes must be present");
+            .expect("WKT CRS VLR bytes must be present for real crs.wkt");
         let wkt_str = String::from_utf8_lossy(wkt_bytes);
-        assert!(wkt_str.contains("EPSG"), "WKT missing EPSG: {}", wkt_str);
-        assert!(wkt_str.contains("2243"), "WKT missing 2243: {}", wkt_str);
-        assert!(
-            wkt_str.to_ascii_lowercase().contains("us survey foot"),
-            "WKT missing US survey foot: {}",
-            wkt_str
-        );
+        assert_eq!(wkt_str.trim_end_matches('\0'), real_wkt);
         drop(reader);
 
-        let reloaded = PointCloud::from_las_path(&out).unwrap();
-        assert_eq!(reloaded.crs.label, "EPSG:2243");
-        assert_eq!(reloaded.crs.units, "us-ft");
-        assert!(reloaded.crs.wkt.is_some());
-        let _ = std::fs::remove_file(&out);
+        let reloaded = PointCloud::from_las_path(&wkt_out).unwrap();
+        assert_eq!(reloaded.crs.wkt.as_deref(), Some(real_wkt));
+        let _ = std::fs::remove_file(&wkt_out);
 
-        // 2. Non-EPSG label preserves label & units via LOCAL_CS without inventing an EPSG code.
+        // 2. EPSG-only CRS (wkt: None) emits NO fabricated WKT VLR (zero fake PROJCS/LOCAL_CS).
+        cloud.crs = CrsInfo {
+            label: "EPSG:2243".into(),
+            units: "us-ft".into(),
+            wkt: None,
+        };
+        let epsg_out = unique_tmp("epsg_only.laz");
+        export_cloud_las_laz(&cloud, &epsg_out, u32::MAX, None).unwrap();
+        let epsg_reader = las::Reader::from_path(&epsg_out).unwrap();
+        assert!(epsg_reader.header().has_wkt_crs());
+        assert!(
+            epsg_reader.header().get_wkt_crs_bytes().is_none(),
+            "must not emit fabricated PROJCS WKT VLR when crs.wkt is None"
+        );
+        drop(epsg_reader);
+        let _ = std::fs::remove_file(&epsg_out);
+
+        // 3. Non-EPSG label with wkt: None emits NO fabricated LOCAL_CS WKT VLR.
         cloud.crs = CrsInfo {
             label: "Local / Trimble X9 Levelled".into(),
             units: "m".into(),
@@ -1280,24 +1318,35 @@ mod tests {
         };
         let local_out = unique_tmp("local_label.laz");
         export_cloud_las_laz(&cloud, &local_out, u32::MAX, None).unwrap();
-        let reloaded_local = PointCloud::from_las_path(&local_out).unwrap();
-        assert_eq!(reloaded_local.crs.label, "Local / Trimble X9 Levelled");
-        assert_eq!(reloaded_local.crs.units, "m");
-        assert!(reloaded_local
-            .crs
-            .wkt
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("LOCAL_CS["));
+        let local_reader = las::Reader::from_path(&local_out).unwrap();
+        assert!(local_reader.header().has_wkt_crs());
+        assert!(
+            local_reader.header().get_wkt_crs_bytes().is_none(),
+            "must not emit fabricated LOCAL_CS WKT VLR when crs.wkt is None"
+        );
+        drop(local_reader);
         let _ = std::fs::remove_file(&local_out);
 
-        // 3. Unknown CRS does not fabricate a WKT VLR, while still setting LAS 1.4 bit 4.
+        // 4. Unknown/default CRS and whitespace-only wkt emit NO WKT VLR.
         cloud.crs = CrsInfo::default();
         let unk_out = unique_tmp("unknown_crs.laz");
         export_cloud_las_laz(&cloud, &unk_out, u32::MAX, None).unwrap();
         let unk_reader = las::Reader::from_path(&unk_out).unwrap();
         assert!(unk_reader.header().has_wkt_crs());
         assert!(unk_reader.header().get_wkt_crs_bytes().is_none());
+        drop(unk_reader);
         let _ = std::fs::remove_file(&unk_out);
+
+        cloud.crs = CrsInfo {
+            label: "Whitespace WKT".into(),
+            units: "m".into(),
+            wkt: Some("   ".into()),
+        };
+        let ws_out = unique_tmp("ws_wkt.laz");
+        export_cloud_las_laz(&cloud, &ws_out, u32::MAX, None).unwrap();
+        let ws_reader = las::Reader::from_path(&ws_out).unwrap();
+        assert!(ws_reader.header().get_wkt_crs_bytes().is_none());
+        drop(ws_reader);
+        let _ = std::fs::remove_file(&ws_out);
     }
 }

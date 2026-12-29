@@ -1194,3 +1194,57 @@ fn cli_export_rejects_format_extension_mismatch() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_export_empty_doc_without_dxf_errors() {
+    let dir = std::env::temp_dir().join(format!("pcc_cli_export_empty_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+
+    let las_in = dir.join("input_epsg2243.las");
+    write_synthetic_epsg2243_usft_las(&las_in);
+
+    for (fmt, name) in [
+        ("csv_pnezd", "empty_pnezd.csv"),
+        ("csv_penzd", "empty_penzd.csv"),
+        ("geojson", "empty.geojson"),
+        ("dxf", "empty.dxf"),
+    ] {
+        let out_path = dir.join(name);
+        let out = Command::new(pcc_bin())
+            .args([
+                "export",
+                &las_in.to_string_lossy(),
+                "--out",
+                &out_path.to_string_lossy(),
+                "--format",
+                fmt,
+            ])
+            .output()
+            .expect("run pcc export empty doc");
+        assert!(
+            !out.status.success(),
+            "CLI should fail for empty {} export without --dxf",
+            fmt
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("0 points and 0 polylines"),
+            "unexpected stderr for {}: {}",
+            fmt,
+            stderr
+        );
+        assert!(
+            !out_path.exists(),
+            "empty deliverable should not be written for {}",
+            fmt
+        );
+        assert!(
+            !pcc_core::receipt_path_for_export(&out_path).exists(),
+            "receipt should not be written for empty {}",
+            fmt
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
