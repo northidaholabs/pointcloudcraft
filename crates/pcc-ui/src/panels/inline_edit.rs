@@ -5,8 +5,9 @@ use eframe::egui;
 use glam::Vec3;
 use pcc_core::{
     feature_id_for_point, move_point, move_polyline_vertex, move_qa_flag, move_qa_polyline_vertex,
-    pick_nearest_point_to_ray, reclassify_point, reclassify_qa_flag,
+    pick_nearest_point_to_ray, reassign_polyline_layer, reclassify_point, reclassify_qa_flag,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const POINT_ASSET_LAYERS: &[&str] = &["POLE", "SIGN", "SIGNAL"];
 pub(crate) const QA_RECLASSIFY_LAYERS: &[&str] = &[
@@ -21,6 +22,39 @@ pub(crate) const QA_RECLASSIFY_LAYERS: &[&str] = &[
 ];
 pub(crate) const NUDGE_STEPS_M: &[f32] = &[0.05, 0.10, 0.25];
 pub(crate) const VERTEX_HANDLE_HIT_PX: f32 = 10.0;
+pub(crate) const ALL_FEATURES_ACTION_BAR_RESERVE: f32 = 40.0;
+pub(crate) const ALL_FEATURES_POLYLINE_EDIT_RESERVE: f32 = 76.0;
+pub(crate) const ALL_FEATURES_POINT_EDIT_RESERVE: f32 = 116.0;
+pub(crate) const ALL_FEATURES_MIN_LIST_H: f32 = 56.0;
+
+/// Compute `(list_scroll_h, optional_edit_scroll_h)` for the All Features tab.
+/// When space allows, returns `(remaining_list_h, None)` so inline edit controls
+/// and Verify/Reject stay visible without scrolling. In compact viewports, splits
+/// the body height so both list and edit block scroll while Verify/Reject stays pinned.
+pub(crate) fn all_features_layout_heights(
+    available_height: f32,
+    selected: Option<FeatureRef>,
+) -> (f32, Option<f32>) {
+    let body_h = (available_height - ALL_FEATURES_ACTION_BAR_RESERVE).max(0.0);
+    let edit_reserve = match selected {
+        Some(FeatureRef::OverlayPoint(_) | FeatureRef::AddedPoint(_)) => {
+            ALL_FEATURES_POINT_EDIT_RESERVE
+        }
+        Some(FeatureRef::OverlayPolyline(_) | FeatureRef::DraftedPolyline(_)) => {
+            ALL_FEATURES_POLYLINE_EDIT_RESERVE
+        }
+        None => 0.0,
+    };
+    if edit_reserve == 0.0 {
+        return (body_h, None);
+    }
+    if body_h >= edit_reserve + ALL_FEATURES_MIN_LIST_H {
+        return (body_h - edit_reserve, None);
+    }
+    let list_h = (body_h * 0.45).min(body_h);
+    let edit_h = (body_h - list_h).max(0.0);
+    (list_h, Some(edit_h))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MovePickTarget {
@@ -407,6 +441,56 @@ impl PccApp {
                 }
             }
         });
+    }
+
+    pub(crate) fn draw_polyline_layer_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &ReviewFeatureItem,
+        target: PolylineEditTarget,
+        poly_idx: usize,
+        layer_counts: &BTreeMap<String, (usize, usize, usize)>,
+    ) {
+        let mut layer_choices: BTreeSet<String> = crate::panels::review::STANDARD_SURVEY_LAYERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        layer_choices.extend(layer_counts.keys().cloned());
+        let mut chosen_layer: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Layer:")
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+            egui::ComboBox::from_id_salt("pcc_edit_poly_layer")
+                .selected_text(&sel.layer)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for lyr in &layer_choices {
+                        if ui.selectable_label(sel.layer == *lyr, lyr).clicked()
+                            && *lyr != sel.layer
+                        {
+                            chosen_layer = Some(lyr.clone());
+                        }
+                    }
+                });
+        });
+        if let Some(new_lyr) = chosen_layer {
+            let old_id = sel.id.clone();
+            match self.apply_polyline_edit(target, |doc| {
+                reassign_polyline_layer(doc, poly_idx, &new_lyr)
+            }) {
+                Ok(()) => {
+                    if let Some(new_id) = self.polyline_id_at(target, poly_idx) {
+                        self.reconcile_polyline_edit_metadata(&[old_id], &[new_id]);
+                        self.refresh_lines();
+                    }
+                    self.status_msg = format!("Reassigned polyline to {}", new_lyr);
+                }
+                Err(e) => self.status_msg = format!("Edit error: {}", e),
+            }
+        }
     }
 
     pub(crate) fn draw_point_asset_inline_edit(
@@ -998,5 +1082,31 @@ mod tests {
         // Undo clears stale agent_toast immediately.
         assert!(app.undo());
         assert!(app.agent_toast.is_none());
+    }
+
+    #[test]
+    fn all_features_layout_heights_reserves_inline_edit_and_splits_when_tight() {
+        // No selection: full body height minus action bar, no edit scroll.
+        assert_eq!(all_features_layout_heights(340.0, None), (300.0, None));
+
+        // Normal viewport with point asset selected: reserves point edit block cleanly.
+        assert_eq!(
+            all_features_layout_heights(340.0, Some(FeatureRef::OverlayPoint(0))),
+            (300.0 - ALL_FEATURES_POINT_EDIT_RESERVE, None)
+        );
+
+        // Normal viewport with polyline selected: reserves polyline edit block cleanly.
+        assert_eq!(
+            all_features_layout_heights(340.0, Some(FeatureRef::OverlayPolyline(0))),
+            (300.0 - ALL_FEATURES_POLYLINE_EDIT_RESERVE, None)
+        );
+
+        // Tight viewport where body_h < point_edit + min_list: never exceeds available height.
+        let (list_h, edit_scroll) =
+            all_features_layout_heights(106.0, Some(FeatureRef::AddedPoint(0)));
+        let edit_h = edit_scroll.expect("tight viewport should bound inline edit block in scroll");
+        assert!(list_h + edit_h <= 106.0 - ALL_FEATURES_ACTION_BAR_RESERVE + 1e-3);
+        assert!(list_h > 0.0);
+        assert!(edit_h > 0.0);
     }
 }
