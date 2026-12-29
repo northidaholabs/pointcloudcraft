@@ -45,6 +45,8 @@ pub(crate) struct ReviewFeatureItem {
 #[derive(Debug, Clone)]
 pub(crate) struct UndoSnapshot {
     pub(crate) overlay_polylines: Option<Vec<DxfPolyline3d>>,
+    pub(crate) overlay_points: Option<Vec<DxfPoint3d>>,
+    pub(crate) overlay_header_comment: Option<String>,
     pub(crate) drafted_polylines: Vec<DxfPolyline3d>,
     pub(crate) added_points: Vec<DxfPoint3d>,
     pub(crate) qa_flags: Vec<QaFlag>,
@@ -112,6 +114,7 @@ impl PccApp {
             self.qa_status_filter,
             &self.draft_active,
             &self.measure_points,
+            self.active_feature_id.as_deref(),
         ));
     }
 
@@ -265,8 +268,16 @@ impl PccApp {
     pub(crate) fn focus_review_feature(&mut self, item: &ReviewFeatureItem) {
         self.active_feature_id = Some(item.id.clone());
         self.camera.focus_on(item.center_local, item.focus_dist);
+        if matches!(
+            item.source,
+            FeatureRef::OverlayPoint(_) | FeatureRef::AddedPoint(_)
+        ) && self.camera.pitch > 1.15
+        {
+            self.camera.pitch = 0.45;
+        }
         self.profile_center_x = item.center_local[0];
         self.sync_slice_to_profile();
+        self.refresh_lines();
         self.scroll_to_active_review = true;
     }
 
@@ -404,14 +415,8 @@ impl PccApp {
     }
 
     pub(crate) fn push_undo_snapshot(&mut self) {
-        self.undo_stack.push(UndoSnapshot {
-            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
-            drafted_polylines: self.drafted_polylines.clone(),
-            added_points: self.added_points.clone(),
-            qa_flags: self.qa_queue.flags.clone(),
-            feature_reviews: self.feature_reviews.clone(),
-            active_feature_id: self.active_feature_id.clone(),
-        });
+        let snap = self.capture_undo_snapshot();
+        self.undo_stack.push(snap);
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
@@ -446,29 +451,6 @@ impl PccApp {
         }
         if active_matched {
             self.active_feature_id = new_ids.first().cloned();
-        }
-    }
-
-    fn restore_overlay_polylines(&mut self, overlay_polylines: Option<Vec<DxfPolyline3d>>) {
-        match overlay_polylines {
-            Some(pls) => {
-                if let Some(ov) = &mut self.overlay_dxf {
-                    ov.polylines = pls;
-                } else {
-                    self.overlay_dxf = Some(DxfDocument {
-                        polylines: pls,
-                        ..DxfDocument::default()
-                    });
-                }
-            }
-            None => {
-                if let Some(ov) = &mut self.overlay_dxf {
-                    ov.polylines.clear();
-                    if ov.points.is_empty() {
-                        self.overlay_dxf = None;
-                    }
-                }
-            }
         }
     }
 
@@ -578,19 +560,33 @@ impl PccApp {
         true
     }
 
-    pub(crate) fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
-            return false;
-        };
-        self.redo_stack.push(UndoSnapshot {
-            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
+    fn capture_undo_snapshot(&self) -> UndoSnapshot {
+        let ov = self.overlay_dxf.as_ref();
+        UndoSnapshot {
+            overlay_polylines: ov.map(|d| d.polylines.clone()),
+            overlay_points: ov.map(|d| d.points.clone()),
+            overlay_header_comment: ov.and_then(|d| d.header_comment.clone()),
             drafted_polylines: self.drafted_polylines.clone(),
             added_points: self.added_points.clone(),
             qa_flags: self.qa_queue.flags.clone(),
             feature_reviews: self.feature_reviews.clone(),
             active_feature_id: self.active_feature_id.clone(),
-        });
-        self.restore_overlay_polylines(prev.overlay_polylines);
+        }
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_undo_snapshot();
+        self.redo_stack.push(cur);
+        self.restore_overlay(
+            prev.overlay_polylines,
+            prev.overlay_points,
+            prev.overlay_header_comment,
+        );
+        self.inline_edit.clear_active_tools();
+        self.agent_toast = None;
         self.drafted_polylines = prev.drafted_polylines;
         self.added_points = prev.added_points;
         self.qa_queue.flags = prev.qa_flags;
@@ -605,15 +601,15 @@ impl PccApp {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(UndoSnapshot {
-            overlay_polylines: self.overlay_dxf.as_ref().map(|d| d.polylines.clone()),
-            drafted_polylines: self.drafted_polylines.clone(),
-            added_points: self.added_points.clone(),
-            qa_flags: self.qa_queue.flags.clone(),
-            feature_reviews: self.feature_reviews.clone(),
-            active_feature_id: self.active_feature_id.clone(),
-        });
-        self.restore_overlay_polylines(next.overlay_polylines);
+        let cur = self.capture_undo_snapshot();
+        self.undo_stack.push(cur);
+        self.restore_overlay(
+            next.overlay_polylines,
+            next.overlay_points,
+            next.overlay_header_comment,
+        );
+        self.inline_edit.clear_active_tools();
+        self.agent_toast = None;
         self.drafted_polylines = next.drafted_polylines;
         self.added_points = next.added_points;
         self.qa_queue.flags = next.qa_flags;
@@ -766,6 +762,7 @@ impl PccApp {
         self.feature_reviews = ws.feature_reviews.clone();
         self.active_feature_id = None;
         self.draft_active.clear();
+        self.inline_edit.clear_active_tools();
         self.refresh_lines();
         Ok(ws)
     }
@@ -786,6 +783,9 @@ impl PccApp {
         if let Some(f) = self.qa_queue.active() {
             let pos = f.pos_local;
             self.camera.focus_on(pos, 14.0);
+            if self.camera.pitch > 1.15 {
+                self.camera.pitch = 0.45;
+            }
             self.profile_center_x = pos[0];
             self.sync_slice_to_profile();
         }
@@ -922,6 +922,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         let v_res = app
             .handle_control_rpc(
@@ -949,6 +950,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         assert!(filtered_lines.len() < baseline_lines.len());
 
@@ -1055,6 +1057,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         let rej_lines = build_scene_lines(
             &app.cloud,
@@ -1069,6 +1072,7 @@ mod tests {
             QaStatusFilter::Rejected,
             &[],
             &[],
+            None,
         );
         assert!(rej_lines.len() > norm_lines.len());
 
@@ -1192,5 +1196,32 @@ mod tests {
         assert!(!app.undo());
         assert_eq!(app.drafted_polylines.len(), 1);
         assert!(!app.show_grid);
+    }
+
+    #[test]
+    fn focusing_point_or_qa_from_top_view_tilts_to_oblique_pitch() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let mut ov = DxfDocument::default();
+        ov.add_point("POLE", [o.x + 5.0, o.y + 3.0, o.z]).unwrap();
+        app.overlay_dxf = Some(ov);
+
+        // Top-down view on QA flag tilts obliquely so vertical poles remain visible.
+        app.camera.set_top_view();
+        assert!(app.camera.pitch > 1.15);
+        app.focus_active_qa();
+        assert!((app.camera.pitch - 0.45).abs() < 1e-4);
+
+        // Top-down view on All Features point tilts obliquely and refreshes lines.
+        app.camera.set_top_view();
+        app.pending_lines_upload = None;
+        let item = app
+            .all_review_features()
+            .into_iter()
+            .find(|it| it.layer == "POLE")
+            .unwrap();
+        app.focus_review_feature(&item);
+        assert!((app.camera.pitch - 0.45).abs() < 1e-4);
+        assert!(app.pending_lines_upload.is_some());
     }
 }

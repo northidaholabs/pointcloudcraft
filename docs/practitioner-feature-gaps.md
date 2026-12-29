@@ -12,12 +12,12 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 | Sibling `*-asprs-grid.bin` auto-load in `pcc.load_overlay` | Open classified corridor scans immediately without manual class import | PR #48 |
 | `intensity_range`, `edl`, `point_size`, `auto_point_size`, `slice_z`, `road_z_slab` RPC/MCP controls | Script repeatable, low-noise practitioner views via CLI/MCP | PR #48 |
 | DXF overlay + click-to-measure inside 2D Cross-Section pane | Snap directly to DXF curb/breakline piercings or cloud points inside the vertical slice for instant ΔZ / grade% checks | `feat/profile-dxf-overlay-measure` |
+| True Orthographic projection toggle (`O` / `Top Ortho`) + ortho-aware EDL | Zero perspective tilt on tall poles and curb edges during planimetric QA | Merged (PR #56) |
+| Statistical Outlier Removal (SOR, bit 8) + 1-click Noise-Class (`7`, `18`) hide | Suppress atmospheric spray, multipath, and moving-car ghost points in GPU shaders | Merged (PR #56) |
+| Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`) | Pop faded road markings and wet asphalt faster with perceptually uniform ramps | Merged (PR #56) |
+| 1-click `Ground+Road` (`2, 11`) class isolation preset in top bar & palette | Isolate pavement markings and curb lines without opening the `Classes` menu | Merged (PR #56) |
+| Inline `Modify / Edit` in `QA Flags` & on point assets (`POLE`, `SIGN`, `SIGNAL`) + 3D vertex drag | Fix ~80%-right AI hits in place (move/nudge, Pick-on-Cloud, reclassify, 3D vertex drag) with full Undo/Redo for cleaner Local Adapt truth | Merged (PR #55) |
 
 ## Open Ranked Gaps
 
-| Priority | Gap | Surveyor Workflow & Impact |
-|---:|---|---|
-| 1 | **True Orthographic projection toggle (`O` / `Top Ortho`)** | Perspective distortion tilts tall poles and slightly offsets curb edges away from viewport center during planimetric QA. |
-| 2 | **Statistical Outlier Removal (SOR) / Noise-Class (`7`, `18`) 1-click hide** | Multi-pass urban MLS scans carry atmospheric spray, multipath, and moving-car ghost points that add visual static. |
-| 3 | **Intensity colormap presets (`Grayscale`, `Paint`, `Ironbow`)** | Faded paint markings and wet asphalt separate faster under perceptually uniform ramps than plain grayscale. |
-| 4 | **1-click `Ground + Road` (`2, 11`) class isolation preset in top bar** | Eliminates opening the `Classes` dropdown on every corridor tile when inspecting pavement markings and curb lines. |
+None currently open — log newly observed surveyor gaps here with workflow, impact, and status.

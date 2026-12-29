@@ -461,6 +461,9 @@ impl PccApp {
                 if (self.class_mask & cls_bit) == 0 {
                     continue;
                 }
+                if self.practitioner_fx.hide_sor_outliers && pt.is_sor_outlier() {
+                    continue;
+                }
                 if let Some((mn, mx)) = slice_bounds {
                     if pt.pos[0] < mn[0]
                         || pt.pos[0] > mx[0]

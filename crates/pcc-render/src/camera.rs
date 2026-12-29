@@ -8,6 +8,7 @@ pub struct OrbitCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub fov_y_rad: f32,
+    pub orthographic: bool,
 }
 
 impl Default for OrbitCamera {
@@ -18,6 +19,7 @@ impl Default for OrbitCamera {
             yaw: -0.75,
             pitch: 0.55,
             fov_y_rad: 50.0f32.to_radians(),
+            orthographic: false,
         }
     }
 }
@@ -43,6 +45,17 @@ impl OrbitCamera {
         self.pitch = 1.50;
     }
 
+    pub fn set_top_ortho_view(&mut self) {
+        self.yaw = -std::f32::consts::FRAC_PI_2;
+        self.pitch = std::f32::consts::FRAC_PI_2;
+        self.orthographic = true;
+    }
+
+    pub fn toggle_orthographic(&mut self) -> bool {
+        self.orthographic = !self.orthographic;
+        self.orthographic
+    }
+
     pub fn set_front_view(&mut self) {
         self.yaw = -std::f32::consts::FRAC_PI_2;
         self.pitch = 0.08;
@@ -51,6 +64,12 @@ impl OrbitCamera {
     pub fn set_iso_view(&mut self) {
         self.yaw = -0.75;
         self.pitch = 0.52;
+    }
+
+    /// Half-height of the orthographic frustum derived from camera distance and vertical FOV
+    /// so toggling perspective <-> orthographic preserves visual framing scale.
+    pub fn ortho_half_height(&self) -> f32 {
+        (self.distance * (self.fov_y_rad * 0.5).tan()).max(0.5)
     }
 
     /// Project a 3D local-space point into 2D screen coordinates inside `viewport_size`.
@@ -76,6 +95,7 @@ impl OrbitCamera {
     }
 
     /// Unproject a 2D viewport pixel `(sx, sy)` into a 3D local-space ray `(origin, unit_dir)`.
+    /// In orthographic mode the ray origin is `p_near` (varying per pixel) with parallel direction.
     pub fn screen_ray(&self, sx: f32, sy: f32, width: f32, height: f32) -> ([f32; 3], [f32; 3]) {
         let aspect = (width / height.max(1.0)).max(0.1);
         let ndc_x = (sx / width.max(1.0)) * 2.0 - 1.0;
@@ -86,18 +106,36 @@ impl OrbitCamera {
         let p_near = near_h.truncate() / near_h.w.max(1e-6);
         let p_far = far_h.truncate() / far_h.w.max(1e-6);
         let dir = (p_far - p_near).normalize_or_zero();
-        (self.eye().to_array(), dir.to_array())
+        let origin = if self.orthographic {
+            p_near
+        } else {
+            self.eye()
+        };
+        (origin.to_array(), dir.to_array())
     }
 
     pub fn orbit(&mut self, delta_x: f32, delta_y: f32) {
         self.yaw -= delta_x * 0.006;
-        self.pitch = (self.pitch + delta_y * 0.006).clamp(-1.52, 1.52);
+        self.pitch = (self.pitch + delta_y * 0.006)
+            .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+    }
+
+    fn view_up(&self) -> Vec3 {
+        if self.pitch.cos().abs() < 1e-4 {
+            // At straight-down (+PI/2) or straight-up (-PI/2), derive horizon-aligned screen up
+            // from yaw so look_at_rh and pan() stay singularity-free (yaw = -PI/2 -> +Y north).
+            let sign = if self.pitch >= 0.0 { -1.0 } else { 1.0 };
+            Vec3::new(sign * self.yaw.cos(), sign * self.yaw.sin(), 0.0).normalize_or(Vec3::Y)
+        } else {
+            Vec3::Z
+        }
     }
 
     pub fn pan(&mut self, delta_x: f32, delta_y: f32) {
         let eye = self.eye();
         let forward = (self.target - eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Z).normalize_or_zero();
+        let world_up = self.view_up();
+        let right = forward.cross(world_up).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
         let scale = self.distance * 0.0015;
         self.target += (-right * delta_x + up * delta_y) * scale;
@@ -118,12 +156,41 @@ impl OrbitCamera {
         self.target + offset
     }
 
+    pub fn ortho_depth_range(&self) -> f32 {
+        2.0 * (self.distance * 20.0).max(2_500.0)
+    }
+
+    pub fn ortho_edl_scale(&self) -> f32 {
+        if self.orthographic {
+            // Scale linear ortho depth diffs to match world-space contrast regardless of depth span.
+            (self.ortho_depth_range() / self.ortho_half_height().max(1.0)).clamp(1.0, 2000.0)
+        } else {
+            0.0
+        }
+    }
+
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Z);
-        // Adaptive near/far keeps Depth32Float precision crisp across close-up and overview zooms.
-        let near = (self.distance * 0.005).clamp(0.05, 5.0);
-        let far = (self.distance * 40.0).max(5_000.0);
-        let proj = Mat4::perspective_rh(self.fov_y_rad, aspect.max(0.1), near, far);
+        let aspect = aspect.max(0.1);
+        let view = Mat4::look_at_rh(self.eye(), self.target, self.view_up());
+        let proj = if self.orthographic {
+            let half_h = self.ortho_half_height();
+            let half_w = half_h * aspect;
+            // Generous symmetric depth range around target keeps tall poles/hills unclipped.
+            let half_depth = self.ortho_depth_range() * 0.5;
+            Mat4::orthographic_rh(
+                -half_w,
+                half_w,
+                -half_h,
+                half_h,
+                self.distance - half_depth,
+                self.distance + half_depth,
+            )
+        } else {
+            // Adaptive near/far keeps Depth32Float precision crisp across close-up and overview zooms.
+            let near = (self.distance * 0.005).clamp(0.05, 5.0);
+            let far = (self.distance * 40.0).max(5_000.0);
+            Mat4::perspective_rh(self.fov_y_rad, aspect, near, far)
+        };
         proj * view
     }
 }
@@ -153,5 +220,146 @@ mod tests {
         let (orig, dir) = cam.screen_ray(500.0, 250.0, 1000.0, 500.0);
         let expected_dir = (cam.target - Vec3::from_array(orig)).normalize();
         assert!(Vec3::from_array(dir).dot(expected_dir) > 0.9999);
+    }
+
+    #[test]
+    fn top_ortho_projects_vertical_pole_without_tilt() {
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 40.0,
+            ..Default::default()
+        };
+        cam.set_top_ortho_view();
+        assert!(cam.orthographic);
+
+        let base = cam
+            .project_to_viewport([10.0, 6.8, 0.0], 1200.0, 800.0)
+            .unwrap();
+        let top = cam
+            .project_to_viewport([10.0, 6.8, 7.5], 1200.0, 800.0)
+            .unwrap();
+        assert!(
+            (base[0] - top[0]).abs() < 0.01 && (base[1] - top[1]).abs() < 0.01,
+            "ortho pole base {:?} and top {:?} must align vertically",
+            base,
+            top
+        );
+
+        let world_lean = 7.5 * (std::f32::consts::FRAC_PI_2 - cam.pitch).tan().abs();
+        assert!(world_lean < 1e-4);
+
+        // Panning in straight-down Top Ortho must shift target cleanly in XY without NaN.
+        let t0 = cam.target;
+        cam.pan(100.0, -50.0);
+        assert!(cam.target.is_finite());
+        assert!((cam.target - t0).length() > 1.0);
+        assert!((cam.target.z - t0.z).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ortho_screen_ray_is_parallel_and_hits_off_center_world_point() {
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 30.0,
+            ..Default::default()
+        };
+        cam.set_top_ortho_view();
+
+        let p_world = [12.0, -4.5, 1.2];
+        let sp = cam.project_to_viewport(p_world, 1000.0, 800.0).unwrap();
+        let (o_center, d_center) = cam.screen_ray(500.0, 400.0, 1000.0, 800.0);
+        let (o_off, d_off) = cam.screen_ray(sp[0], sp[1], 1000.0, 800.0);
+
+        // Parallel directions and distinct pixel-shifted ray origins.
+        assert!(Vec3::from_array(d_center).dot(Vec3::from_array(d_off)) > 0.99999);
+        assert!(
+            (Vec3::from_array(o_off) - Vec3::from_array(o_center)).length() > 5.0,
+            "ortho ray origin must shift per pixel"
+        );
+
+        // Distance from the off-center ray to `p_world` must be near zero.
+        let to_p = Vec3::from_array(p_world) - Vec3::from_array(o_off);
+        let d_v = Vec3::from_array(d_off);
+        let closest = Vec3::from_array(o_off) + d_v * to_p.dot(d_v);
+        assert!((closest - Vec3::from_array(p_world)).length() < 0.02);
+    }
+
+    #[test]
+    fn ortho_toggle_pan_and_zoom_stay_finite() {
+        let mut cam = OrbitCamera::default();
+        assert!(!cam.orthographic);
+        assert!(cam.toggle_orthographic());
+        let h0 = cam.ortho_half_height();
+        let expected_h0 = (cam.distance * (cam.fov_y_rad * 0.5).tan()).max(0.5);
+        assert!((h0 - expected_h0).abs() < 1e-5);
+        cam.zoom(100.0);
+        let h1 = cam.ortho_half_height();
+        assert!(h1 < h0 && h1.is_finite());
+        assert!((cam.distance - 55.0 * (1.0 - 100.0 * 0.0015)).abs() < 1e-4);
+
+        let t0 = cam.target;
+        cam.pan(80.0, -40.0);
+        assert!((cam.target - t0).length() > 0.5 && cam.target.is_finite());
+        assert!(!cam.toggle_orthographic());
+    }
+
+    #[test]
+    fn top_ortho_orientation_pan_direction_orbit_and_bottom_view() {
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 40.0,
+            ..Default::default()
+        };
+        cam.set_top_ortho_view();
+        // North (+Y) must project above South (-Y), East (+X) right of West (-X).
+        let north = cam
+            .project_to_viewport([0.0, 10.0, 0.0], 800.0, 600.0)
+            .unwrap();
+        let south = cam
+            .project_to_viewport([0.0, -10.0, 0.0], 800.0, 600.0)
+            .unwrap();
+        let east = cam
+            .project_to_viewport([10.0, 0.0, 0.0], 800.0, 600.0)
+            .unwrap();
+        let west = cam
+            .project_to_viewport([-10.0, 0.0, 0.0], 800.0, 600.0)
+            .unwrap();
+        assert!(
+            north[1] < south[1],
+            "north {:?} must be above south {:?}",
+            north,
+            south
+        );
+        assert!(
+            east[0] > west[0],
+            "east {:?} must be right of west {:?}",
+            east,
+            west
+        );
+
+        // Dragging right (delta_x > 0) pans scene right -> camera target shifts left (-X).
+        cam.pan(100.0, 0.0);
+        assert!(cam.target.x < -1.0 && cam.target.y.abs() < 1e-4);
+        // Dragging down (delta_y > 0) pans scene down -> camera target shifts north (+Y).
+        cam.pan(0.0, 100.0);
+        assert!(cam.target.y > 1.0);
+
+        // Bottom-looking singularity (-PI/2) must also stay finite and pan cleanly.
+        cam.target = Vec3::ZERO;
+        cam.orbit(0.0, -10_000.0);
+        assert!((cam.pitch + std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(cam.view_proj(1.5).is_finite());
+        let t_before = cam.target;
+        cam.pan(50.0, 50.0);
+        assert!(cam.target.is_finite() && (cam.target - t_before).length() > 0.5);
+
+        // Points behind near plane in perspective are clipped.
+        cam.orthographic = false;
+        cam.set_front_view();
+        cam.target = Vec3::ZERO;
+        cam.distance = 20.0;
+        assert!(cam
+            .project_to_viewport([0.0, -40.0, 0.0], 800.0, 600.0)
+            .is_none());
     }
 }

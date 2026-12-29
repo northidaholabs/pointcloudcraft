@@ -12,7 +12,7 @@ struct Uniforms {
     class_mask: u32,
     intensity_min: f32,
     intensity_max: f32,
-    _pad3: u32,
+    render_flags: u32,
 };
 
 @group(0) @binding(0)
@@ -54,6 +54,32 @@ fn elevation_ramp(t: f32) -> vec3<f32> {
     return vec3<f32>(r, g, b);
 }
 
+fn intensity_ramp(t: f32, cmap: u32) -> vec3<f32> {
+    let x = clamp(t, 0.0, 1.0);
+    let v = mix(0.05, 1.0, x);
+    var col = vec3<f32>(v, v, v);
+    if (cmap == 1u) {
+        // Paint: suppress dark asphalt below 0.25, pop road markings in continuous cyan -> pale -> amber.
+        if (x < 0.25) {
+            col = mix(vec3<f32>(0.02, 0.03, 0.05), vec3<f32>(0.08, 0.14, 0.22), x / 0.25);
+        } else if (x < 0.65) {
+            col = mix(vec3<f32>(0.08, 0.52, 0.80), vec3<f32>(0.96, 0.98, 0.85), (x - 0.25) / 0.40);
+        } else {
+            col = mix(vec3<f32>(0.96, 0.98, 0.85), vec3<f32>(1.00, 0.72, 0.14), (x - 0.65) / 0.35);
+        }
+    } else if (cmap == 2u) {
+        // Ironbow: dark indigo -> magenta -> orange -> bright yellow-white.
+        if (x < 0.33) {
+            col = mix(vec3<f32>(0.06, 0.02, 0.18), vec3<f32>(0.48, 0.08, 0.52), x / 0.33);
+        } else if (x < 0.66) {
+            col = mix(vec3<f32>(0.48, 0.08, 0.52), vec3<f32>(0.94, 0.42, 0.12), (x - 0.33) / 0.33);
+        } else {
+            col = mix(vec3<f32>(0.94, 0.42, 0.12), vec3<f32>(1.00, 0.97, 0.76), (x - 0.66) / 0.34);
+        }
+    }
+    return col;
+}
+
 @vertex
 fn vs_points(
     @builtin(vertex_index) vid: u32,
@@ -64,6 +90,14 @@ fn vs_points(
     // GPU-side ASPRS class visibility filter (32-bit mask for classes 0..=31)
     let cls_check = inst.packed_ic & 0xFFu;
     if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec3<f32>(0.0);
+        out.quad_uv = vec2<f32>(0.0);
+        return out;
+    }
+
+    // GPU-side Statistical Outlier Removal (SOR) filter (bit 8 in both render_flags & packed_ic)
+    if ((u.render_flags & 0x100u) != 0u && (inst.packed_ic & 0x100u) != 0u) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.color = vec3<f32>(0.0);
         out.quad_uv = vec2<f32>(0.0);
@@ -105,8 +139,7 @@ fn vs_points(
     } else if (u.color_mode == 1u) {
         let span = max(u.intensity_max - u.intensity_min, 0.001);
         let t = clamp((intensity - u.intensity_min) / span, 0.0, 1.0);
-        let v = mix(0.05, 1.0, t);
-        base_color = vec3<f32>(v, v, v);
+        base_color = intensity_ramp(t, u.render_flags & 0xFFu);
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
         base_color = elevation_ramp((inst.pos.z - u.z_min) / denom);
@@ -167,7 +200,7 @@ struct BlitUniforms {
     edl_strength: f32,
     tex_width: f32,
     tex_height: f32,
-    _pad: f32,
+    ortho_edl_scale: f32,
 };
 
 @group(0) @binding(0)
@@ -210,22 +243,26 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
     if (d_c >= 0.9999) {
         return col;
     }
-    // Linearize perspective depth (`z_lin ∝ 1 / (1 - d)`) so log-depth EDL contrast is
-    // scale-invariant across close-up and far views instead of compressed near 1.0.
+    // Single loop with branchless depth-diff mix avoids NVIDIA glvkspirv compiler crash
+    // when textureLoad sits inside a uniform if/else block.
+    // ortho_edl_scale > 0 signals linear orthographic depth AND supplies world-normalized gain.
     let log_c = -log2(max(1.0 - d_c, 1e-6));
-    var response = 0.0;
+    let ortho_t = step(1e-4, blit_u.ortho_edl_scale);
     let offsets = array<vec2<i32>, 4>(
         vec2<i32>(-1,  0),
         vec2<i32>( 1,  0),
         vec2<i32>( 0, -1),
         vec2<i32>( 0,  1),
     );
+    var response = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         let np = clamp(px + offsets[i], vec2<i32>(0), max_c);
         let d_n = textureLoad(depth_tex, np, 0);
         if (d_n < 0.9999) {
             let log_n = -log2(max(1.0 - d_n, 1e-6));
-            response += max(0.0, log_c - log_n);
+            let persp_diff = log_c - log_n;
+            let ortho_diff = (d_c - d_n) * blit_u.ortho_edl_scale;
+            response += max(0.0, mix(persp_diff, ortho_diff, ortho_t));
         }
     }
     let shade = exp(-blit_u.edl_strength * 2.2 * response);

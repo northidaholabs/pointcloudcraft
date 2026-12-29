@@ -188,6 +188,7 @@ mod tests {
         }
 
         let make_cloud = |origin: DVec3, units: &str, pts: Vec<CloudPointGpu>| PointCloud {
+            id: crate::next_cloud_id(),
             source_path: None,
             input_sha256: None,
             name: format!("synth_{units}"),

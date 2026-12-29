@@ -102,6 +102,7 @@ impl PccApp {
                     let hc = self.cloud.has_classifications;
                     m.insert("has_classifications".into(), json!(hc));
                     self.extend_state_with_profile_measure(m);
+                    self.extend_state_with_practitioner_fx(m);
                 }
                 ok(state)
             }
@@ -469,6 +470,14 @@ impl PccApp {
             }))
         };
 
+        let Some(action_raw) = params.get("action").and_then(|v| v.as_str()) else {
+            return err(-32602, "Invalid params: expected string 'action'");
+        };
+        let action = action_raw.trim().to_ascii_lowercase();
+        if crate::panels::inline_edit_rpc::is_point_or_qa_action(&action) {
+            return self.handle_rpc_point_and_qa_edit(id, &action, params);
+        }
+
         let target = match params.get("target") {
             None | Some(Value::Null) => {
                 if self
@@ -492,14 +501,6 @@ impl PccApp {
             PolylineEditTarget::Overlay => "overlay",
             PolylineEditTarget::Drafted => "drafted",
         };
-
-        let Some(action_raw) = params.get("action").and_then(|v| v.as_str()) else {
-            return err(
-                -32602,
-                "Invalid params: expected string 'action' (move_vertex|delete_vertex|split|join|reassign_layer)",
-            );
-        };
-        let action = action_raw.trim().to_ascii_lowercase();
 
         let parse_usize = |key: &str| -> std::result::Result<usize, String> {
             let val = params.get(key).and_then(|v| v.as_u64()).ok_or_else(|| {
@@ -723,10 +724,7 @@ impl PccApp {
                     Err(e) => err(-32602, &e),
                 }
             }
-            _ => err(
-                -32602,
-                "Invalid action (expected move_vertex|delete_vertex|split|join|reassign_layer)",
-            ),
+            other => self.handle_rpc_point_and_qa_edit(id, other, params),
         }
     }
 
@@ -997,6 +995,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         let mut hidden = BTreeSet::new();
         hidden.insert("CURB".to_string());
@@ -1013,6 +1012,7 @@ mod tests {
             QaStatusFilter::All,
             &[],
             &[],
+            None,
         );
         assert!(filtered_lines.len() < all_lines.len());
     }
@@ -1815,6 +1815,8 @@ mod tests {
         app.overlay_dxf = None;
         app.undo_stack.push(crate::workspace::UndoSnapshot {
             overlay_polylines: None,
+            overlay_points: None,
+            overlay_header_comment: None,
             drafted_polylines: Vec::new(),
             added_points: Vec::new(),
             feature_reviews: BTreeMap::new(),
@@ -1859,5 +1861,135 @@ mod tests {
 
         let _ = std::fs::remove_file(&dxf_path);
         let _ = std::fs::remove_file(&grid_path);
+    }
+
+    #[test]
+    fn rpc_view_ortho_colormap_ground_road_noise_and_sor_atomic() {
+        let mut app = test_app(false);
+
+        // Atomic validation rejects bad colormap, conflicting ground_road_preset + hidden_classes, and top_ortho + orthographic:false.
+        assert_eq!(
+            app.handle_control_rpc(
+                json!(801),
+                "pcc.view",
+                &json!({"orthographic": true, "intensity_colormap": "neon"}),
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert!(!app.camera.orthographic);
+        assert_eq!(
+            app.handle_control_rpc(
+                json!(802),
+                "pcc.view",
+                &json!({"ground_road_preset": true, "hidden_classes": [5]}),
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            app.handle_control_rpc(
+                json!(803),
+                "pcc.view",
+                &json!({"camera": "top_ortho", "orthographic": false}),
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+
+        let ok = app
+            .handle_control_rpc(
+                json!(804),
+                "pcc.view",
+                &json!({
+                    "camera": "top_ortho",
+                    "lens": "intensity",
+                    "intensity_colormap": "ironbow",
+                    "ground_road_preset": true,
+                    "hide_noise": true,
+                    "sor_filter": true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"]["updated"], true);
+        let st = app
+            .handle_control_rpc(json!(805), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(st["result"]["orthographic"], true);
+        assert_eq!(st["result"]["intensity_colormap"], "ironbow");
+        assert_eq!(st["result"]["hide_sor_outliers"], true);
+        assert_eq!(st["result"]["noise_classes_hidden"], true);
+        assert_eq!(st["result"]["class_mask"], (1u32 << 2) | (1u32 << 11));
+
+        // Toggle back off cleanly.
+        let off = app
+            .handle_control_rpc(
+                json!(806),
+                "pcc.view",
+                &json!({
+                    "orthographic": false,
+                    "ground_road_preset": false,
+                    "hide_noise": false,
+                    "sor_filter": false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(off["result"]["updated"], true);
+        assert!(!app.camera.orthographic);
+        assert!(!app.practitioner_fx.hide_sor_outliers);
+        assert_eq!(app.class_mask, u32::MAX);
+
+        // RPC pcc.measure snap_from_cloud must skip hidden SOR outliers.
+        let o = app.cloud.origin_world;
+        let mut outlier = pcc_core::CloudPointGpu::new([0.0, 0.0, 0.0], 0.9, [255, 0, 0, 255], 11);
+        outlier.set_sor_outlier(true);
+        let inlier = pcc_core::CloudPointGpu::new([0.8, 0.0, 0.0], 0.5, [200, 200, 200, 255], 11);
+        app.cloud.points = Arc::new(vec![outlier, inlier]);
+        app.practitioner_fx.sor_cloud_key =
+            Some(crate::panels::quick_controls::PractitionerFxState::cloud_key(&app.cloud));
+        app.practitioner_fx.hide_sor_outliers = true;
+        let m_res = app
+            .handle_control_rpc(
+                json!(807),
+                "pcc.measure",
+                &json!({
+                    "nearest_dxf_from": [o.x, o.y, o.z],
+                    "snap_from_cloud": true,
+                    "show_in_ui": false,
+                }),
+            )
+            .unwrap();
+        let snapped_x = m_res["result"]["from"]["world_xyz"][0].as_f64().unwrap();
+        assert!(
+            (snapped_x - (o.x + 0.8)).abs() < 1e-3,
+            "snap_from_cloud must skip hidden SOR outlier; got x={} vs expected {}",
+            snapped_x,
+            o.x + 0.8
+        );
+
+        // RPC intensity_colormap:"paint" applies UI Paint preset defaults unless explicitly overridden.
+        app.intensity_range = [0.0, 1.0];
+        app.edl_enabled = true;
+        let paint_res = app
+            .handle_control_rpc(
+                json!(808),
+                "pcc.view",
+                &json!({"intensity_colormap": "paint"}),
+            )
+            .unwrap();
+        assert_eq!(paint_res["result"]["updated"], true);
+        assert_eq!(app.intensity_range, [0.20, 0.72]);
+        assert!(!app.edl_enabled);
+
+        let override_res = app
+            .handle_control_rpc(
+                json!(809),
+                "pcc.view",
+                &json!({"intensity_colormap": "paint", "intensity_range": [0.1, 0.9], "edl": true}),
+            )
+            .unwrap();
+        assert_eq!(override_res["result"]["updated"], true);
+        assert_eq!(app.intensity_range, [0.1, 0.9]);
+        assert!(app.edl_enabled);
     }
 }

@@ -230,52 +230,15 @@ impl PccApp {
                 // Whisper-quiet secondary precision strip: Point Size, EDL, Engine, Classes,
                 // active drafting sub-controls, Undo, and Spotlight chip.
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
                     ui.add(egui::Slider::new(&mut self.point_size, 1.0..=8.0).text("Pt px"));
                     ui.checkbox(&mut self.auto_point_size, "Auto")
                         .on_hover_text("Automatically scale point size with camera zoom distance");
                     ui.checkbox(&mut self.edl_enabled, "EDL")
                         .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
-                    if self.color_mode == pcc_render::ColorMode::Intensity {
-                        ui.separator();
-                        let min_cap = (self.intensity_range[1] - 0.02).max(0.0);
-                        ui.add(
-                            egui::DragValue::new(&mut self.intensity_range[0])
-                                .range(0.0..=min_cap)
-                                .speed(0.01)
-                                .fixed_decimals(2)
-                                .prefix("Int "),
-                        )
-                        .on_hover_text("Clip low intensity floor to suppress dark asphalt noise");
-                        let max_floor = (self.intensity_range[0] + 0.02).min(1.0);
-                        ui.add(
-                            egui::DragValue::new(&mut self.intensity_range[1])
-                                .range(max_floor..=1.0)
-                                .speed(0.01)
-                                .fixed_decimals(2)
-                                .prefix("–"),
-                        )
-                        .on_hover_text("Upper intensity ceiling for contrast stretch");
-                        if ui
-                            .small_button("Paint")
-                            .on_hover_text(
-                                "High-contrast road-marking stretch (0.20–0.72) with EDL off",
-                            )
-                            .clicked()
-                        {
-                            self.intensity_range = [0.20, 0.72];
-                            self.edl_enabled = false;
-                        }
-                        if ui
-                            .small_button("Reset")
-                            .on_hover_text("Reset intensity range to 0.00–1.00 and restore EDL")
-                            .clicked()
-                        {
-                            self.intensity_range = [0.0, 1.0];
-                            self.edl_enabled = true;
-                        }
-                    }
+                    self.draw_intensity_colormap_controls(ui);
+                    self.draw_practitioner_strip_pills(ui);
                     ui.menu_button("Engine", |ui| {
                         ui.checkbox(&mut self.compute_raster, "Compute Rasterizer")
                             .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");
@@ -333,6 +296,20 @@ impl PccApp {
                             if self.class_counts[2] > 0 && ui.small_button("Ground Only").clicked()
                             {
                                 self.class_mask = 1u32 << 2;
+                            }
+                            if (self.class_counts[2] > 0 || self.class_counts[11] > 0)
+                                && ui.small_button("Ground+Road").clicked()
+                            {
+                                self.class_mask = crate::panels::quick_controls::GROUND_ROAD_MASK;
+                            }
+                            if (self.class_counts[7] > 0 || self.class_counts[18] > 0)
+                                && ui.small_button("Hide Noise").clicked()
+                            {
+                                self.class_mask =
+                                    crate::panels::quick_controls::set_noise_classes_hidden(
+                                        self.class_mask,
+                                        true,
+                                    );
                             }
                         });
                         ui.separator();
@@ -409,6 +386,7 @@ impl PccApp {
                         if self.drop_point_mode {
                             self.measure_mode = false;
                             self.draft_mode = false;
+                            self.inline_edit.clear_active_tools();
                         }
                     }
                     if self.drop_point_mode {
@@ -596,6 +574,18 @@ impl PccApp {
                             .small()
                             .color(theme::TEXT_MUTED),
                         );
+                        if let Some(hash) =
+                            self.cloud.input_sha256.as_deref().filter(|s| !s.is_empty())
+                        {
+                            ui.separator();
+                            let short: String = hash.chars().take(8).collect();
+                            ui.label(
+                                egui::RichText::new(format!("SHA256: {short}"))
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .on_hover_text(format!("Input file SHA-256: {hash}"));
+                        }
                     });
                 });
             });

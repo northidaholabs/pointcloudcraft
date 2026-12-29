@@ -37,8 +37,13 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "Processed History (Recent AI Runs)",
     "guide",
     "view:top",
+    "view:top-ortho",
+    "view:ortho",
     "view:iso",
     "view:front",
+    "classes:ground-road",
+    "classes:hide-noise",
+    "filter:sor",
     "fit",
     "export dxf",
 ];
@@ -107,11 +112,20 @@ impl PccApp {
                 self.camera
                     .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
             }
+            egui::Key::O => {
+                let on = self.camera.toggle_orthographic();
+                self.status_msg = if on {
+                    "Orthographic projection ON (zero perspective tilt)".into()
+                } else {
+                    "Perspective projection ON".into()
+                };
+            }
             egui::Key::M => {
                 self.measure_mode = !self.measure_mode;
                 if self.measure_mode {
                     self.draft_mode = false;
                     self.drop_point_mode = false;
+                    self.inline_edit.clear_active_tools();
                     self.status_msg =
                         "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
                             .into();
@@ -124,6 +138,7 @@ impl PccApp {
                 if self.draft_mode {
                     self.measure_mode = false;
                     self.drop_point_mode = false;
+                    self.inline_edit.clear_active_tools();
                     self.status_msg = format!(
                         "Draft mode ON ({}) · Left-click points, Enter to finish polyline",
                         self.draft_layer
@@ -137,6 +152,7 @@ impl PccApp {
                 if self.drop_point_mode {
                     self.measure_mode = false;
                     self.draft_mode = false;
+                    self.inline_edit.clear_active_tools();
                     self.status_msg = format!(
                         "Drop Point mode ON ({}) · Left-click cloud to add human-verified point",
                         self.drop_point_layer
@@ -149,7 +165,9 @@ impl PccApp {
                 self.finish_active_draft();
             }
             egui::Key::Escape => {
-                if self.draft_mode && !self.draft_active.is_empty() {
+                if self.inline_edit.clear_active_tools() {
+                    self.status_msg = "Cancelled inline edit tool".into();
+                } else if self.draft_mode && !self.draft_active.is_empty() {
                     self.draft_active.clear();
                     self.refresh_lines();
                     self.status_msg = "Cleared active draft vertices".into();
@@ -160,6 +178,16 @@ impl PccApp {
                 }
             }
             egui::Key::Q => self.show_qa = !self.show_qa,
+            egui::Key::E
+                if self.show_qa
+                    && self.review_tab == ReviewTab::QaFlags
+                    && !self.qa_queue.flags.is_empty() =>
+            {
+                self.inline_edit.modify_open = !self.inline_edit.modify_open;
+                if !self.inline_edit.modify_open {
+                    self.inline_edit.clear_active_tools();
+                }
+            }
             egui::Key::A if self.show_qa => match self.review_tab {
                 ReviewTab::QaFlags => {
                     qa_changed = self.set_active_qa_status_with_undo(QaStatus::Accepted);
@@ -208,7 +236,23 @@ impl PccApp {
             };
             self.pending_gpu_upload = Some(Arc::clone(&demo.points));
             self.qa_queue = QaQueue::demo_corridor_flags();
+            self.inline_edit.clear_active_tools();
             self.class_mask = u32::MAX;
+            self.overlay_dxf = None;
+            self.overlay_hidden_layers.clear();
+            self.draft_active.clear();
+            self.drafted_polylines.clear();
+            self.added_points.clear();
+            self.feature_reviews.clear();
+            self.active_feature_id = None;
+            self.measure_points.clear();
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.camera.orthographic = false;
+            self.highlight_class = None;
+            self.intensity_range = [0.0, 1.0];
+            self.edl_enabled = true;
+            self.practitioner_fx = Default::default();
             self.class_counts = compute_class_counts(&demo.points);
             self.cloud = demo;
             self.refresh_lines();
@@ -234,11 +278,15 @@ impl PccApp {
             self.measure_mode = !self.measure_mode;
             if self.measure_mode {
                 self.draft_mode = false;
+                self.drop_point_mode = false;
+                self.inline_edit.clear_active_tools();
             }
         } else if c == "draft" {
             self.draft_mode = !self.draft_mode;
             if self.draft_mode {
                 self.measure_mode = false;
+                self.drop_point_mode = false;
+                self.inline_edit.clear_active_tools();
             }
         } else if c == "undo" {
             self.undo();
@@ -275,6 +323,19 @@ impl PccApp {
             self.show_guide = !self.show_guide;
         } else if c == "view:top" {
             self.camera.set_top_view();
+        } else if c == "view:top-ortho" {
+            self.camera.set_top_ortho_view();
+        } else if c == "view:ortho" {
+            self.camera.toggle_orthographic();
+        } else if c == "classes:ground-road" {
+            self.class_mask =
+                crate::panels::quick_controls::toggle_ground_road_mask(self.class_mask);
+        } else if c == "classes:hide-noise" {
+            let hidden = crate::panels::quick_controls::are_noise_classes_hidden(self.class_mask);
+            self.class_mask =
+                crate::panels::quick_controls::set_noise_classes_hidden(self.class_mask, !hidden);
+        } else if c == "filter:sor" {
+            self.toggle_sor_filter();
         } else if c == "view:front" {
             self.camera.set_front_view();
         } else if c == "view:iso" {
@@ -333,5 +394,40 @@ mod tests {
         // Plain unmodified A accepts QA-001.
         app.handle_unmodified_key(egui::Key::A, egui::Modifiers::NONE);
         assert_eq!(app.qa_queue.counts(), (2, 1, 0));
+    }
+
+    #[test]
+    fn demo_command_clears_overlay_undo_ortho_and_practitioner_fx() {
+        let mut app = test_app(false);
+        app.overlay_dxf = Some(pcc_core::DxfDocument::default());
+        app.overlay_hidden_layers.insert("CURB".into());
+        app.drafted_polylines.push(pcc_core::DxfPolyline3d {
+            layer: "CURB".into(),
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            closed: false,
+        });
+        app.push_undo_snapshot();
+        app.camera.orthographic = true;
+        app.highlight_class = Some(15);
+        app.intensity_range = [0.2, 0.72];
+        app.edl_enabled = false;
+        app.practitioner_fx.intensity_colormap = pcc_render::IntensityColormap::Ironbow;
+        app.practitioner_fx.hide_sor_outliers = true;
+
+        app.execute_command("demo");
+        assert!(app.overlay_dxf.is_none());
+        assert!(app.overlay_hidden_layers.is_empty());
+        assert!(app.drafted_polylines.is_empty());
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+        assert!(!app.camera.orthographic);
+        assert!(app.highlight_class.is_none());
+        assert_eq!(app.intensity_range, [0.0, 1.0]);
+        assert!(app.edl_enabled);
+        assert_eq!(
+            app.practitioner_fx.intensity_colormap,
+            pcc_render::IntensityColormap::Grayscale
+        );
+        assert!(!app.practitioner_fx.hide_sor_outliers);
     }
 }

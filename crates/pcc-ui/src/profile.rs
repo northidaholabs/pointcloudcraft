@@ -74,6 +74,7 @@ pub(crate) struct ProfileCacheKey {
     center_x_bits: u32,
     depth_bits: u32,
     sync_3d: bool,
+    class_mask: u32,
 }
 
 impl ProfileCacheKey {
@@ -83,6 +84,7 @@ impl ProfileCacheKey {
         center_x: f32,
         depth: f32,
         sync_3d: bool,
+        class_mask: u32,
     ) -> Self {
         Self {
             cloud_ptr: Arc::as_ptr(&cloud.points) as *const () as usize,
@@ -101,6 +103,7 @@ impl ProfileCacheKey {
             center_x_bits: center_x.to_bits(),
             depth_bits: depth.to_bits(),
             sync_3d,
+            class_mask,
         }
     }
 }
@@ -208,6 +211,7 @@ pub(crate) fn sample_profile_points(
     center_x: f32,
     depth: f32,
     sync_3d: bool,
+    class_mask: u32,
     max_samples: usize,
 ) -> ProfileSample {
     let win = active_profile_window(slice, center_x, depth, sync_3d);
@@ -223,6 +227,10 @@ pub(crate) fn sample_profile_points(
 
     let mut in_window: Vec<ProfilePoint> = Vec::new();
     for p in cloud.points.iter() {
+        let cls_bit = 1u32 << p.classification().min(31);
+        if (class_mask & cls_bit) == 0 {
+            continue;
+        }
         let [px, py, pz] = p.pos;
         if px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz >= z0 && pz <= z1 {
             let cross = if use_x_as_cross_track { px } else { py };
@@ -305,6 +313,7 @@ impl PccApp {
         let center_x = self.profile_center_x;
         let depth = self.profile_depth;
         let sync_3d = self.profile_sync_3d;
+        let class_mask = self.class_mask;
         let (tx, rx) = mpsc::channel();
         let key_worker = key.clone();
         self.profile_inflight = Some(InFlightProfile { key, cancel, rx });
@@ -312,8 +321,15 @@ impl PccApp {
             if cancel_worker.load(Ordering::Relaxed) {
                 return;
             }
-            let sample =
-                sample_profile_points(&cloud, &slice, center_x, depth, sync_3d, max_samples);
+            let sample = sample_profile_points(
+                &cloud,
+                &slice,
+                center_x,
+                depth,
+                sync_3d,
+                class_mask,
+                max_samples,
+            );
             let _ = tx.send((key_worker, sample));
         });
     }
@@ -353,6 +369,7 @@ impl PccApp {
             self.profile_center_x,
             self.profile_depth,
             self.profile_sync_3d,
+            self.class_mask,
         );
         if let Some((cached_key, cached_sample)) = &self.profile_cache {
             if *cached_key == key {
@@ -403,7 +420,7 @@ mod tests {
             .filter(|p| p.pos[0] >= -1.0 && p.pos[0] <= 1.0)
             .count();
         let max_samples = 4_500;
-        let sample = sample_profile_points(&cloud, &slice, 0.0, 2.0, false, max_samples);
+        let sample = sample_profile_points(&cloud, &slice, 0.0, 2.0, false, u32::MAX, max_samples);
         assert_eq!(sample.points.len(), brute_in_window.min(max_samples));
         assert!(sample.points.len() > 1_000);
     }
@@ -423,7 +440,7 @@ mod tests {
             min: [0.0, 2.0, 0.0],
             max: [10.0, 4.0, 10.0],
         };
-        let sample = sample_profile_points(&cloud, &slice, 0.0, 2.0, true, 100);
+        let sample = sample_profile_points(&cloud, &slice, 0.0, 2.0, true, u32::MAX, 100);
         assert_eq!(sample.points.len(), 2);
         assert_eq!((sample.cross_min, sample.cross_max), (0.0, 10.0));
         assert!(
@@ -541,6 +558,7 @@ mod tests {
             app.profile_center_x,
             app.profile_depth,
             app.profile_sync_3d,
+            app.class_mask,
         );
         assert_eq!(
             app.profile_cache.as_ref().map(|(k, _)| k),
@@ -596,5 +614,27 @@ mod tests {
             format_profile_grid_legend(cs2, cm2, zs2, zm2, ""),
             "Major grid: 15 · Minor grid: 3"
         );
+    }
+
+    #[test]
+    fn profile_sampling_and_cache_key_respect_class_mask() {
+        let mut cloud = PointCloud::demo_corridor();
+        cloud.points = Arc::new(vec![
+            CloudPointGpu::new([0.0, 1.0, 0.5], 1.0, [200, 160, 100, 255], 2), // Ground
+            CloudPointGpu::new([0.0, 2.0, 4.0], 1.0, [50, 180, 70, 255], 5),   // High Veg
+            CloudPointGpu::new([0.0, 3.0, 3.0], 1.0, [240, 130, 30, 255], 15), // Pole
+        ]);
+        let slice = SliceBox::default();
+        let all = sample_profile_points(&cloud, &slice, 0.0, 2.0, false, u32::MAX, 100);
+        assert_eq!(all.points.len(), 3);
+
+        let no_veg_mask = !((1u32 << 3) | (1u32 << 4) | (1u32 << 5));
+        let no_veg = sample_profile_points(&cloud, &slice, 0.0, 2.0, false, no_veg_mask, 100);
+        assert_eq!(no_veg.points.len(), 2);
+        assert!(no_veg.points.iter().all(|p| (p.z - 4.0).abs() > 1e-4));
+
+        let k1 = ProfileCacheKey::from_state(&cloud, &slice, 0.0, 2.0, false, u32::MAX);
+        let k2 = ProfileCacheKey::from_state(&cloud, &slice, 0.0, 2.0, false, no_veg_mask);
+        assert_ne!(k1, k2);
     }
 }

@@ -3,7 +3,7 @@ use crate::PccApp;
 use pcc_core::{
     feature_id_for_point, CameraViewArg, DxfDocument, DxfPoint3d, FeatureReviewStatus, QaStatus,
 };
-use pcc_render::ColorMode;
+use pcc_render::{ColorMode, IntensityColormap};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -99,15 +99,69 @@ impl PccApp {
         };
         let parsed_cam = match params.get("camera") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
                 "top" => Some(CameraViewArg::Top),
+                "top_ortho" | "top-ortho" | "ortho" => Some(CameraViewArg::Top),
                 "iso" => Some(CameraViewArg::Iso),
                 "front" => Some(CameraViewArg::Front),
                 "fit" => Some(CameraViewArg::Fit),
-                _ => return err(-32602, "Invalid camera (expected top|iso|front|fit)"),
+                _ => {
+                    return err(
+                        -32602,
+                        "Invalid camera (expected top|top_ortho|iso|front|fit)",
+                    );
+                }
             },
             Some(_) => return err(-32602, "Invalid camera: expected string"),
         };
+        let parsed_top_ortho = params
+            .get("camera")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "top_ortho" | "top-ortho" | "ortho"
+                )
+            });
+        let parsed_orthographic = match params.get("orthographic") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid orthographic: expected boolean"),
+        };
+        let parsed_colormap = match params.get("intensity_colormap") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match IntensityColormap::from_str_loose(s) {
+                Some(c) => Some(c),
+                None => {
+                    return err(
+                        -32602,
+                        "Invalid intensity_colormap (expected grayscale|paint|ironbow)",
+                    );
+                }
+            },
+            Some(_) => return err(-32602, "Invalid intensity_colormap: expected string"),
+        };
+        let parsed_ground_road = match params.get("ground_road_preset") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid ground_road_preset: expected boolean"),
+        };
+        let parsed_hide_noise = match params.get("hide_noise") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid hide_noise: expected boolean"),
+        };
+        let parsed_sor_filter = match params.get("sor_filter") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err(-32602, "Invalid sor_filter: expected boolean"),
+        };
+        if parsed_top_ortho && parsed_orthographic == Some(false) {
+            return err(
+                -32602,
+                "Conflicting params: camera 'top_ortho' cannot be combined with orthographic:false",
+            );
+        }
         let parsed_qa_idx = match params.get("focus_qa") {
             None | Some(Value::Null) => None,
             Some(Value::String(flag_id)) => {
@@ -162,6 +216,26 @@ impl PccApp {
                 );
             }
         };
+        if parsed_ground_road.is_some() && parsed_class_mask.is_some() {
+            return err(
+                -32602,
+                "Conflicting params: 'ground_road_preset' and 'hidden_classes' are mutually exclusive",
+            );
+        }
+        if parsed_hide_noise.is_some() && parsed_class_mask.is_some() {
+            return err(
+                -32602,
+                "Conflicting params: 'hide_noise' and 'hidden_classes' are mutually exclusive",
+            );
+        }
+        if parsed_sor_filter == Some(true)
+            && (self.loading.is_some() || self.cloud.points.is_empty())
+        {
+            return err(
+                -32000,
+                "Cannot enable SOR filter while point cloud is loading or empty",
+            );
+        }
         let parsed_show_grid = match params.get("show_grid") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -332,6 +406,17 @@ impl PccApp {
         if let Some(range) = parsed_intensity_range {
             self.intensity_range = range;
         }
+        if let Some(cmap) = parsed_colormap {
+            self.practitioner_fx.intensity_colormap = cmap;
+            if cmap == IntensityColormap::Paint {
+                if parsed_intensity_range.is_none() {
+                    self.intensity_range = [0.20, 0.72];
+                }
+                if parsed_edl.is_none() {
+                    self.edl_enabled = false;
+                }
+            }
+        }
         if let Some(edl) = parsed_edl {
             self.edl_enabled = edl;
         }
@@ -369,6 +454,24 @@ impl PccApp {
         if let Some(mask) = parsed_class_mask {
             self.class_mask = mask;
         }
+        if let Some(gr) = parsed_ground_road {
+            self.class_mask = if gr {
+                crate::panels::quick_controls::GROUND_ROAD_MASK
+            } else {
+                u32::MAX
+            };
+        }
+        if let Some(hide_noise) = parsed_hide_noise {
+            self.class_mask = crate::panels::quick_controls::set_noise_classes_hidden(
+                self.class_mask,
+                hide_noise,
+            );
+        }
+        if let Some(sor) = parsed_sor_filter {
+            if let Err(msg) = self.set_sor_filter(sor) {
+                return err(-32000, msg);
+            }
+        }
         if let Some(grid) = parsed_show_grid {
             self.show_grid = grid;
             lines_dirty = true;
@@ -383,6 +486,7 @@ impl PccApp {
         }
         if let Some(cam) = parsed_cam {
             match cam {
+                CameraViewArg::Top if parsed_top_ortho => self.camera.set_top_ortho_view(),
                 CameraViewArg::Top => self.camera.set_top_view(),
                 CameraViewArg::Iso => self.camera.set_iso_view(),
                 CameraViewArg::Front => self.camera.set_front_view(),
@@ -390,6 +494,9 @@ impl PccApp {
                     .camera
                     .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local),
             }
+        }
+        if let Some(ortho) = parsed_orthographic {
+            self.camera.orthographic = ortho;
         }
         if let Some(idx) = parsed_qa_idx {
             self.show_qa = true;

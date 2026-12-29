@@ -279,15 +279,20 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_live_view",
-                        "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], edl: bool, point_size: 1-8, auto_point_size: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera, focus_qa, sync_3d, step_profile).",
+                        "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], intensity_colormap: grayscale|paint|ironbow, edl: bool, point_size: 1-8, auto_point_size: bool, orthographic: bool, ground_road_preset: bool, hide_noise: bool, sor_filter: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera: top|top_ortho|iso|front|fit, focus_qa, sync_3d, step_profile).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "lens": { "type": "string" },
                                 "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min <= max - 0.02 and max <= 1.0" },
+                                "intensity_colormap": { "type": "string", "enum": ["grayscale", "paint", "ironbow"], "description": "GPU intensity colormap ramp ('paint' defaults intensity_range to [0.20, 0.72] and edl to false unless overridden)" },
                                 "edl": { "type": "boolean", "description": "Enable/disable Eye-Dome Lighting" },
                                 "point_size": { "type": "number", "description": "Manual point size in logical pixels (1.0-8.0)" },
                                 "auto_point_size": { "type": "boolean", "description": "Enable/disable zoom-adaptive point sizing" },
+                                "orthographic": { "type": "boolean", "description": "Toggle true Orthographic projection (zero perspective tilt)" },
+                                "ground_road_preset": { "type": "boolean", "description": "true: isolate ASPRS Ground (2) + Road (11); false: show all classes" },
+                                "hide_noise": { "type": "boolean", "description": "true: hide ASPRS Low/High Noise classes (7, 18); false: restore them" },
+                                "sor_filter": { "type": "boolean", "description": "true: run & hide Statistical Outlier Removal (k-NN spray/multipath filter); false: show all" },
                                 "slice_enabled": { "type": "boolean", "description": "Enable/disable 3D clip box" },
                                 "slice_z": { "type": "array", "items": { "type": "number" }, "description": "Z clip bounds [z_min, z_max] in local meters (resets X/Y to cloud bounds and clamps to Z bounds)" },
                                 "road_z_slab": { "type": "boolean", "description": "true: ground-anchored road elevation Z-slab (-0.45 m .. +0.65 m); false: disable clip box" },
@@ -296,7 +301,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                                 "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
                                 "qa_status_filter": { "type": "string", "description": "Filter Glass-Box QA queue & 3D pins by status: all | pending | accepted | rejected" },
                                 "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
-                                "camera": { "type": "string" },
+                                "camera": { "type": "string", "description": "top | top_ortho | iso | front | fit" },
                                 "focus_qa": { "type": "string" },
                                 "sync_3d": { "type": "boolean" },
                                 "step_profile": { "type": "number" }
@@ -458,19 +463,24 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_edit_feature",
-                        "description": "Edit 3D survey polylines in full f64 world coordinates with full Undo/Redo: move_vertex, delete_vertex (removes degenerate <2-vertex polylines), split (at interior vertex), join (closest endpoints on same layer), or reassign_layer (R12 validated).",
+                        "description": "Edit 3D survey polylines, point assets (POLE/SIGN/SIGNAL), and QA flags inline with full Undo/Redo: move_vertex, delete_vertex, split, join, reassign_layer, move_point, reclassify_point, move_qa_flag, reclassify_qa_flag, or move_qa_vertex.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["action"],
                             "properties": {
-                                "action": { "type": "string", "description": "move_vertex | delete_vertex | split | join | reassign_layer" },
-                                "target": { "type": "string", "description": "overlay | drafted (optional; defaults to overlay if overlay has polylines, else drafted)" },
+                                "action": { "type": "string", "description": "move_vertex | delete_vertex | split | join | reassign_layer | move_point | reclassify_point | move_qa_flag | reclassify_qa_flag | move_qa_vertex" },
+                                "target": { "type": "string", "description": "overlay | drafted (polylines) or overlay | added (points)" },
                                 "poly_idx": { "type": "integer", "description": "Polyline index (for move_vertex, delete_vertex, split, reassign_layer)" },
-                                "vertex_idx": { "type": "integer", "description": "Vertex index (for move_vertex, delete_vertex, split)" },
-                                "pos": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (for move_vertex)" },
+                                "point_idx": { "type": "integer", "description": "Point asset index (for move_point, reclassify_point)" },
+                                "flag_id": { "type": "string", "description": "QA flag ID such as QA-001 (for move_qa_flag, reclassify_qa_flag, move_qa_vertex)" },
+                                "flag_idx": { "type": "integer", "description": "Alternative 0-based QA flag index" },
+                                "vertex_idx": { "type": "integer", "description": "Vertex index (for move_vertex, delete_vertex, split, move_qa_vertex)" },
+                                "pos": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (for move_vertex, move_point)" },
+                                "pos_local": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] local coordinates (for move_qa_flag, move_qa_vertex)" },
+                                "pos_world": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (alternative for move_qa_flag, move_qa_vertex)" },
                                 "poly_a": { "type": "integer", "description": "First polyline index (for join)" },
                                 "poly_b": { "type": "integer", "description": "Second polyline index (for join)" },
-                                "layer": { "type": "string", "description": "New R12-safe DXF layer name (for reassign_layer)" }
+                                "layer": { "type": "string", "description": "New R12-safe DXF layer name (for reassign_layer, reclassify_point, reclassify_qa_flag)" }
                             }
                         }
                     },
