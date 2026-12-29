@@ -654,7 +654,7 @@ impl PccApp {
                                 self.draft_mode = false;
                                 self.drop_point_mode = false;
                                 self.inline_edit.clear_active_tools();
-                                self.fence.active = false;
+                                self.deactivate_fence();
                             }
                         }
                         if ui
@@ -667,7 +667,7 @@ impl PccApp {
                                 self.measure_mode = false;
                                 self.drop_point_mode = false;
                                 self.inline_edit.clear_active_tools();
-                                self.fence.active = false;
+                                self.deactivate_fence();
                             } else {
                                 self.draft_closed = false;
                             }
@@ -675,7 +675,7 @@ impl PccApp {
                         if ui
                             .add(theme::pill_button("Fence", self.fence.active))
                             .on_hover_text(
-                                "2D polygon fence to reclassify or hide inside/outside points as Class 7 Noise (X)",
+                                "2D polygon fence: reclassify or Hide Inside (→ Class 7 Noise) / Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked) (X)",
                             )
                             .clicked()
                         {

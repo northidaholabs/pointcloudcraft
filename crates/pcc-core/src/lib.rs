@@ -89,10 +89,10 @@ pub use export::{
 };
 pub use fence::{
     apply_world_xy_fence, point_in_polygon_2d, restore_fence_deltas, swap_fence_deltas,
-    FenceAction, FenceEditResult, ERR_FENCE_EMPTY_UNDO, ERR_FENCE_INVALID_ACTION,
+    FenceAction, FenceDelta, FenceEditResult, ERR_FENCE_EMPTY_UNDO, ERR_FENCE_INVALID_ACTION,
     ERR_FENCE_INVALID_CLASS, ERR_FENCE_LOADING, ERR_FENCE_MISSING_POLYGON,
     ERR_FENCE_MISSING_TARGET_CLASS, ERR_FENCE_NON_FINITE, ERR_FENCE_TOO_FEW_VERTICES,
-    FENCE_NOISE_CLASS,
+    ERR_FENCE_TOO_MANY_POINTS, FENCE_NOISE_CLASS,
 };
 pub use gcp::{
     evaluate_gcps, evaluate_gcps_with_tolerance, parse_gcp_csv, parse_gcp_csv_str,

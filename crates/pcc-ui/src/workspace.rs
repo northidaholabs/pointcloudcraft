@@ -713,7 +713,8 @@ impl PccApp {
         let validated_custom_layers =
             crate::panels::draft_controls::validate_custom_layers(&ws.custom_layers)?;
         // Loading a workspace replaces the session cleanly; clear undo/redo so undo never
-        // produces a mixed camera/polyline state, and invalidate in-flight tile appends.
+        // produces a mixed camera/polyline state or applies stale fence point indices,
+        // and invalidate in-flight tile appends.
         self.tiles.bump_generation();
         self.undo_stack.clear();
         self.redo_stack.clear();

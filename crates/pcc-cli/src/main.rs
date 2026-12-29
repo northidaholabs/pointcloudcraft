@@ -341,7 +341,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     },
                     {
                         "name": "pcc_fence_edit",
-                        "description": "Apply a 2D world-XY polygon fence edit to visible cloud points (respecting class_mask and slice box) with exact reversible Undo/Redo. hide_inside and hide_outside reclassify selected points to ASPRS Class 7 (Low Point / Noise) and hide Class 7.",
+                        "description": "Apply a 2D world-XY polygon fence edit to visible cloud points (respecting class_mask and slice box) with exact reversible Undo/Redo. hide_inside performs Hide Inside (→ Class 7 Noise) and hide_outside performs Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked) rather than permanently deleting points.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["action"],

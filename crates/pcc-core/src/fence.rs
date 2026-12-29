@@ -18,19 +18,38 @@ pub const ERR_FENCE_EMPTY_UNDO: &str = "No fence edit available to undo";
 pub const ERR_FENCE_MISSING_POLYGON: &str =
     "Expected 'polygon_xy' array of [x, y] pairs with at least 3 vertices";
 pub const ERR_FENCE_LOADING: &str = "Cannot apply fence edit while a point cloud is loading";
+pub const ERR_FENCE_TOO_MANY_POINTS: &str =
+    "Point cloud exceeds maximum fence index capacity (u32::MAX points)";
+
+/// Compact per-point classification delta (8 bytes on all targets, half of `(usize, u8)` on 64-bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(C)]
+pub struct FenceDelta {
+    pub idx: u32,
+    pub old_class: u8,
+}
+
+impl FenceDelta {
+    /// Construct a compact delta for `idx` carrying its prior ASPRS classification byte.
+    #[inline]
+    pub const fn new(idx: u32, old_class: u8) -> Self {
+        Self { idx, old_class }
+    }
+}
 
 /// Action performed against points selected by a 2D world-XY polygon fence.
 ///
 /// `HideInside` and `HideOutside` map cleanly to reversible reclassification to
 /// ASPRS Class 7 (Low Point / Noise) so existing GPU `class_mask` filtering hides
-/// those points immediately and Undo restores exact prior classification bytes.
+/// those points immediately while points remain in the cloud & exports unless masked.
+/// Undo restores exact prior classification bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FenceAction {
     /// Reclassify visible points inside the polygon to the given ASPRS class (`0..=31`).
     Reclassify(u8),
-    /// Reclassify visible points inside the polygon to ASPRS Class 7 (Low Point / Noise).
+    /// Hide Inside (→ Class 7 Noise; points remain in cloud & exports unless masked).
     HideInside,
-    /// Reclassify visible points outside the polygon to ASPRS Class 7 (Low Point / Noise).
+    /// Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked).
     HideOutside,
 }
 
@@ -51,12 +70,12 @@ impl FenceAction {
     }
 }
 
-/// Result of applying a fence edit, carrying exact per-point deltas for reversible Undo/Redo.
+/// Result of applying a fence edit, carrying exact compact per-point deltas for Undo/Redo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FenceEditResult {
     pub affected_count: usize,
-    /// `(point_index, previous_asprs_class)` for every point whose classification changed.
-    pub deltas: Vec<(usize, u8)>,
+    /// Compact `(idx: u32, old_class: u8)` delta (8 B/pt) for every changed point.
+    pub deltas: Vec<FenceDelta>,
 }
 
 /// Even-odd ray-casting point-in-polygon test in 2D (`f64`), handling concave polygons accurately.
@@ -120,6 +139,9 @@ pub fn apply_world_xy_fence(
     if target_class > 31 {
         return Err(PccError::InvalidData(ERR_FENCE_INVALID_CLASS.into()));
     }
+    if points.len() > u32::MAX as usize {
+        return Err(PccError::InvalidData(ERR_FENCE_TOO_MANY_POINTS.into()));
+    }
     if let Some((bmin, bmax)) = slice_bounds {
         if !bmin.iter().all(|v| v.is_finite()) || !bmax.iter().all(|v| v.is_finite()) {
             return Err(PccError::InvalidData(ERR_FENCE_NON_FINITE.into()));
@@ -128,7 +150,7 @@ pub fn apply_world_xy_fence(
 
     let ox = origin_world.x;
     let oy = origin_world.y;
-    let deltas: Vec<(usize, u8)> = points
+    let deltas: Vec<FenceDelta> = points
         .par_iter_mut()
         .enumerate()
         .filter_map(|(idx, pt)| {
@@ -162,8 +184,9 @@ pub fn apply_world_xy_fence(
             if !selected || old_cls == target_class {
                 return None;
             }
+            let idx_u32 = u32::try_from(idx).ok()?;
             pt.set_classification(target_class);
-            Some((idx, old_cls))
+            Some(FenceDelta::new(idx_u32, old_cls))
         })
         .collect();
 
@@ -176,11 +199,11 @@ pub fn apply_world_xy_fence(
 
 /// Restore prior ASPRS classifications recorded in `deltas`.
 /// Returns the number of valid indices restored.
-pub fn restore_fence_deltas(points: &mut [CloudPointGpu], deltas: &[(usize, u8)]) -> usize {
+pub fn restore_fence_deltas(points: &mut [CloudPointGpu], deltas: &[FenceDelta]) -> usize {
     let mut restored = 0usize;
-    for &(idx, old_cls) in deltas {
-        if let Some(pt) = points.get_mut(idx) {
-            pt.set_classification(old_cls);
+    for &delta in deltas {
+        if let Some(pt) = points.get_mut(delta.idx as usize) {
+            pt.set_classification(delta.old_class);
             restored += 1;
         }
     }
@@ -189,13 +212,13 @@ pub fn restore_fence_deltas(points: &mut [CloudPointGpu], deltas: &[(usize, u8)]
 
 /// Swap current ASPRS classifications at `deltas` with the stored values, returning the
 /// inverse delta list so symmetric Undo/Redo uses exact per-point restoration in O(affected).
-pub fn swap_fence_deltas(points: &mut [CloudPointGpu], deltas: &[(usize, u8)]) -> Vec<(usize, u8)> {
+pub fn swap_fence_deltas(points: &mut [CloudPointGpu], deltas: &[FenceDelta]) -> Vec<FenceDelta> {
     let mut inverse = Vec::with_capacity(deltas.len());
-    for &(idx, stored_cls) in deltas {
-        if let Some(pt) = points.get_mut(idx) {
+    for &delta in deltas {
+        if let Some(pt) = points.get_mut(delta.idx as usize) {
             let current_cls = pt.classification();
-            pt.set_classification(stored_cls);
-            inverse.push((idx, current_cls));
+            pt.set_classification(delta.old_class);
+            inverse.push(FenceDelta::new(delta.idx, current_cls));
         }
     }
     inverse
@@ -391,6 +414,20 @@ mod tests {
         )
         .expect("hide ok");
         assert_eq!(res.affected_count, 1);
-        assert_eq!(res.deltas, vec![(1, 2)]);
+        assert_eq!(res.deltas, vec![FenceDelta::new(1, 2)]);
+    }
+
+    #[test]
+    fn fence_delta_is_compact_8_bytes() {
+        assert_eq!(std::mem::size_of::<FenceDelta>(), 8);
+        assert_eq!(
+            std::mem::size_of::<FenceDelta>(),
+            std::mem::size_of::<(usize, u8)>()
+                / if std::mem::size_of::<usize>() == 8 {
+                    2
+                } else {
+                    1
+                }
+        );
     }
 }

@@ -157,7 +157,7 @@ impl PccApp {
                     self.inline_edit.clear_active_tools();
                     self.section.pick_active = false;
                     self.section.pick_first_xyz = None;
-                    self.fence.active = false;
+                    self.deactivate_fence();
                     self.status_msg =
                         "Measure mode ON · Left-click cloud points for exact f64 E/N/Z & distance"
                             .into();
@@ -173,7 +173,7 @@ impl PccApp {
                     self.inline_edit.clear_active_tools();
                     self.section.pick_active = false;
                     self.section.pick_first_xyz = None;
-                    self.fence.active = false;
+                    self.deactivate_fence();
                     self.status_msg = format!(
                         "Draft mode ON ({}) · Left-click points, C Close Polygon, Enter to finish",
                         self.draft_layer
@@ -200,7 +200,7 @@ impl PccApp {
                     self.inline_edit.clear_active_tools();
                     self.section.pick_active = false;
                     self.section.pick_first_xyz = None;
-                    self.fence.active = false;
+                    self.deactivate_fence();
                     self.status_msg = format!(
                         "Drop Point mode ON ({}) · Left-click cloud to add human-verified point",
                         self.drop_point_layer
@@ -236,7 +236,7 @@ impl PccApp {
                     self.refresh_lines();
                     self.status_msg = "Cleared fence polygon".into();
                 } else if self.fence.active {
-                    self.fence.active = false;
+                    self.fence.reset();
                     self.refresh_lines();
                     self.status_msg = "Fence mode OFF".into();
                 } else if self.draft_mode && !self.draft_active.is_empty() {
@@ -334,6 +334,8 @@ impl PccApp {
             self.edl_enabled = true;
             self.practitioner_fx = Default::default();
             self.class_counts = compute_class_counts(&demo.points);
+            self.undo_stack.clear();
+            self.redo_stack.clear();
             self.fence.reset();
             self.cloud = demo;
             self.refresh_lines();
@@ -361,7 +363,7 @@ impl PccApp {
                 self.draft_mode = false;
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
-                self.fence.active = false;
+                self.deactivate_fence();
             }
         } else if c == "draft" {
             self.draft_mode = !self.draft_mode;
@@ -369,7 +371,7 @@ impl PccApp {
                 self.measure_mode = false;
                 self.drop_point_mode = false;
                 self.inline_edit.clear_active_tools();
-                self.fence.active = false;
+                self.deactivate_fence();
             } else {
                 self.draft_closed = false;
             }
@@ -378,7 +380,7 @@ impl PccApp {
             self.measure_mode = false;
             self.drop_point_mode = false;
             self.inline_edit.clear_active_tools();
-            self.fence.active = false;
+            self.deactivate_fence();
             self.draft_closed = true;
             self.refresh_lines();
             self.status_msg = "Closed polygon mode ON (requires >= 3 vertices)".into();
