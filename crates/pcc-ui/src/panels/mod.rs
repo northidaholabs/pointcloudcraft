@@ -4,6 +4,7 @@ pub(crate) mod extract;
 mod hud;
 pub(crate) mod inline_edit;
 pub(crate) mod inline_edit_rpc;
+pub(crate) mod inline_edit_state;
 mod lens;
 pub(crate) mod mcp_connect;
 mod profile_dxf_panel;

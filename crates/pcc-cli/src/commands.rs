@@ -293,3 +293,41 @@ pub(crate) fn parse_extract_native_mcp_args(
         live,
     })
 }
+
+pub(crate) fn mcp_tool_result(id: Value, res: std::result::Result<Value, String>) -> Value {
+    match res {
+        Ok(val) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                }]
+            }
+        }),
+        Err(msg) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": msg }]
+            }
+        }),
+    }
+}
+
+pub(crate) fn run_mcp_stdio(handle_line: impl Fn(&str) -> Option<Value>) -> std::io::Result<()> {
+    use std::io::{self, BufRead, Write};
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if let Some(resp) = handle_line(&line) {
+            writeln!(stdout, "{}", resp)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}

@@ -9,7 +9,6 @@ use pcc_core::{
     send_control_request, DxfDocument, PointCloud, QaQueue, Receipt,
 };
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -163,33 +162,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             profile,
         } => commands::run_extract_native_cmd(cloud, out, model_dir, profile)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
-        Commands::Mcp => run_mcp_stdio()?,
+        Commands::Mcp => commands::run_mcp_stdio(handle_mcp_line)?,
     }
     Ok(())
 }
 
-fn mcp_tool_result(id: Value, res: std::result::Result<Value, String>) -> Value {
-    match res {
-        Ok(val) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                }]
-            }
-        }),
-        Err(msg) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "isError": true,
-                "content": [{ "type": "text", "text": msg }]
-            }
-        }),
-    }
-}
+use commands::mcp_tool_result;
 
 /// Process a single JSON-RPC 2.0 line for MCP.
 fn handle_mcp_line(line: &str) -> Option<Value> {
@@ -784,20 +762,6 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
         }),
     };
     Some(resp)
-}
-
-fn run_mcp_stdio() -> io::Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if let Some(resp) = handle_mcp_line(&line) {
-            writeln!(stdout, "{}", resp)?;
-            stdout.flush()?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
