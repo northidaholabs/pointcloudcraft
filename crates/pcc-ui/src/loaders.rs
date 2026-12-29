@@ -158,6 +158,7 @@ impl PccApp {
                 self.qa_queue = QaQueue::default();
                 self.local_adapt.reset_for_new_cloud();
                 self.gcp.reset_for_new_cloud();
+                self.surface.reset_for_new_cloud();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
                 self.pending_prior_artifacts = None;
@@ -251,6 +252,7 @@ impl PccApp {
                     self.qa_queue = QaQueue::default();
                     self.local_adapt.reset_for_new_cloud();
                     self.gcp.reset_for_new_cloud();
+                    self.surface.reset_for_new_cloud();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
                     self.pending_prior_artifacts = None;
@@ -464,6 +466,7 @@ impl PccApp {
             || self.native_ai.pick_model_dir_rx.is_some()
             || self.x9_scanner.has_bg_work()
             || self.gcp.has_bg_work()
+            || self.surface.has_bg_work()
             || self.narrow_ai_health_rx.is_some()
             || self.local_adapt.in_flight.is_some()
             || self.local_adapt.adapters_rx.is_some()

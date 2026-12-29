@@ -1,0 +1,258 @@
+use crate::surface::{
+    BareEarthSurface, SURFACE_DISCLAIMER, SURFACE_ERR_EMPTY_SURFACE, SURFACE_ERR_INVALID_OUT_PATH,
+};
+use crate::{CrsInfo, PccError, Result};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Validate a user/RPC/CLI surface output path:
+/// - rejects empty/whitespace strings and control characters
+/// - appends `.<expected_ext>` when no extension is provided
+/// - rejects mismatched extensions (case-insensitive)
+/// - rejects symlinks and directories via `symlink_metadata`
+pub fn validate_surface_output_path(raw: &str, expected_ext: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(PccError::InvalidData(format!(
+            "{}: path is empty or contains control characters",
+            SURFACE_ERR_INVALID_OUT_PATH
+        )));
+    }
+    let ext_clean = expected_ext.trim().trim_start_matches('.');
+    if ext_clean.is_empty() {
+        return Err(PccError::InvalidData(format!(
+            "{}: invalid expected extension",
+            SURFACE_ERR_INVALID_OUT_PATH
+        )));
+    }
+    let mut path = PathBuf::from(trimmed);
+    let Some(base_name) = path.file_name().map(|s| s.to_os_string()) else {
+        return Err(PccError::InvalidData(format!(
+            "{}: missing file name",
+            SURFACE_ERR_INVALID_OUT_PATH
+        )));
+    };
+    match path.extension().and_then(|e| e.to_str()) {
+        None => {
+            let mut file_name = base_name;
+            file_name.push(".");
+            file_name.push(ext_clean);
+            path.set_file_name(file_name);
+        }
+        Some(existing) if existing.eq_ignore_ascii_case(ext_clean) => {}
+        Some(existing) => {
+            return Err(PccError::InvalidData(format!(
+                "{}: expected .{} extension, got .{}",
+                SURFACE_ERR_INVALID_OUT_PATH, ext_clean, existing
+            )));
+        }
+    }
+
+    check_not_symlink_or_dir(&path)?;
+    Ok(path)
+}
+
+fn check_not_symlink_or_dir(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PccError::InvalidData(format!(
+                    "{}: refusing symlink target {}",
+                    SURFACE_ERR_INVALID_OUT_PATH,
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(PccError::InvalidData(format!(
+                    "{}: path is a directory {}",
+                    SURFACE_ERR_INVALID_OUT_PATH,
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PccError::Io(e)),
+    }
+}
+
+fn unique_temp_path(out_path: &Path) -> PathBuf {
+    let dir = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pcc_surface");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{}.{}.{}.tmp", stem, std::process::id(), seq))
+}
+
+/// Atomically write `bytes` to `out_path` via a unique same-directory temp file + `sync_all` + rename.
+/// Never truncates or leaves a partial deliverable at `out_path` on error.
+pub fn atomic_write_bytes(out_path: &Path, bytes: &[u8]) -> Result<()> {
+    check_not_symlink_or_dir(out_path)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = unique_temp_path(out_path);
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        check_not_symlink_or_dir(out_path)?;
+        std::fs::rename(&tmp_path, out_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        drop(std::fs::remove_file(&tmp_path));
+    }
+    write_res
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn landxml_units_element(units: &str) -> Option<&'static str> {
+    match units.trim().to_ascii_lowercase().as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => Some(
+            "  <Units>\n    <Metric areaUnit=\"squareMeter\" linearUnit=\"meter\" volumeUnit=\"cubicMeter\" temperatureUnit=\"celsius\" pressureUnit=\"milliBars\"/>\n  </Units>\n",
+        ),
+        "us-ft" | "us_ft" | "us survey foot" | "usft" => Some(
+            "  <Units>\n    <Imperial areaUnit=\"squareFoot\" linearUnit=\"USSurveyFoot\" volumeUnit=\"cubicYard\" temperatureUnit=\"fahrenheit\" pressureUnit=\"inHG\"/>\n  </Units>\n",
+        ),
+        "ft" | "intl-ft" | "foot" | "feet" => Some(
+            "  <Units>\n    <Imperial areaUnit=\"squareFoot\" linearUnit=\"foot\" volumeUnit=\"cubicYard\" temperatureUnit=\"fahrenheit\" pressureUnit=\"inHG\"/>\n  </Units>\n",
+        ),
+        _ => None,
+    }
+}
+
+/// Write a LandXML 1.2 TIN surface file atomically via temp file + rename.
+///
+/// **Coordinate order:** Per the LandXML 1.2 `<P id>` specification, each vertex is serialized
+/// as **`Northing Easting Elevation` (`Y X Z`)** with 1-indexed `<P id>` and `<F>i j k</F>` IDs.
+pub fn write_landxml_1_2(surface: &BareEarthSurface, crs: &CrsInfo, out_path: &Path) -> Result<()> {
+    if surface.nodes.is_empty() || surface.faces.is_empty() {
+        return Err(PccError::InvalidData(SURFACE_ERR_EMPTY_SURFACE.into()));
+    }
+    let node_count = surface.nodes.len();
+    for node in &surface.nodes {
+        if !node[0].is_finite() || !node[1].is_finite() || !node[2].is_finite() {
+            return Err(PccError::InvalidData(
+                "Surface node coordinates must be finite".into(),
+            ));
+        }
+    }
+    for face in &surface.faces {
+        if face[0] >= node_count || face[1] >= node_count || face[2] >= node_count {
+            return Err(PccError::InvalidData(
+                "Surface face index out of bounds".into(),
+            ));
+        }
+    }
+
+    let mut xml = String::with_capacity(node_count * 48 + surface.faces.len() * 24 + 512);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(
+        "<LandXML xmlns=\"http://www.landxml.org/schema/LandXML-1.2\" version=\"1.2\" language=\"English\" readOnly=\"false\">\n",
+    );
+    if let Some(units_el) = landxml_units_element(&crs.units) {
+        xml.push_str(units_el);
+    }
+    let crs_label = crs.label.trim();
+    if !crs_label.is_empty() || crs.wkt.as_deref().is_some_and(|w| !w.trim().is_empty()) {
+        xml.push_str("  <CoordinateSystem");
+        if !crs_label.is_empty() {
+            xml.push_str(&format!(" desc=\"{}\"", xml_escape(crs_label)));
+        }
+        if let Some(wkt) = crs.wkt.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            xml.push_str(&format!(" ogcWktCode=\"{}\"", xml_escape(wkt)));
+        }
+        xml.push_str("/>\n");
+    }
+    xml.push_str(&format!(
+        "  <Application name=\"PointCloudCraft\" manufacturer=\"North Idaho Labs\" desc=\"{}\" version=\"{}\"/>\n",
+        xml_escape(SURFACE_DISCLAIMER),
+        xml_escape(env!("CARGO_PKG_VERSION"))
+    ));
+    xml.push_str("  <Surfaces>\n");
+    xml.push_str("    <Surface name=\"PCC_DTM\">\n");
+    xml.push_str("      <Definition surfType=\"TIN\">\n");
+    xml.push_str("        <Pnts>\n");
+    // LandXML 1.2 <P id> coordinate order: Northing (Y) Easting (X) Elevation (Z).
+    for (idx, n) in surface.nodes.iter().enumerate() {
+        xml.push_str(&format!(
+            "          <P id=\"{}\">{:.6} {:.6} {:.6}</P>\n",
+            idx + 1,
+            n[1],
+            n[0],
+            n[2]
+        ));
+    }
+    xml.push_str("        </Pnts>\n");
+    xml.push_str("        <Faces>\n");
+    for f in &surface.faces {
+        xml.push_str(&format!(
+            "          <F>{} {} {}</F>\n",
+            f[0] + 1,
+            f[1] + 1,
+            f[2] + 1
+        ));
+    }
+    xml.push_str("        </Faces>\n");
+    xml.push_str("      </Definition>\n");
+    xml.push_str("    </Surface>\n");
+    xml.push_str("  </Surfaces>\n");
+    xml.push_str("</LandXML>\n");
+
+    atomic_write_bytes(out_path, xml.as_bytes())
+}
+
+/// Write extracted 3D contour polylines to an R12 DXF atomically via temp file + rename.
+pub fn write_contours_dxf(surface: &BareEarthSurface, out_path: &Path) -> Result<()> {
+    let doc = surface.to_contours_dxf()?;
+    check_not_symlink_or_dir(out_path)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = unique_temp_path(out_path);
+    let write_res = (|| -> Result<()> {
+        doc.write_dxf(&tmp_path)?;
+        let f = File::open(&tmp_path)?;
+        f.sync_all()?;
+        drop(f);
+        check_not_symlink_or_dir(out_path)?;
+        std::fs::rename(&tmp_path, out_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        drop(std::fs::remove_file(&tmp_path));
+    }
+    write_res
+}

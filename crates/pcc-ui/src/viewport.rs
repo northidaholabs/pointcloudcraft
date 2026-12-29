@@ -513,6 +513,55 @@ pub(crate) fn build_scene_lines_with_fence(
     Arc::from(lines)
 }
 
+/// Append 3D bare-earth contour overlay segments (`CONTOUR_MAJOR` gold, `CONTOUR_MINOR` teal)
+/// onto an existing line buffer without mutating the base `build_scene_lines` signature.
+pub(crate) fn append_contour_overlay_lines(
+    base: Arc<[LineVertexGpu]>,
+    cloud: &PointCloud,
+    surface: Option<&pcc_core::BareEarthSurface>,
+    show_overlay: bool,
+) -> Arc<[LineVertexGpu]> {
+    let Some(surface) = surface.filter(|_| show_overlay) else {
+        return base;
+    };
+    let contours = &surface.contours;
+    if contours.is_empty() {
+        return base;
+    }
+    let mut lines = base.to_vec();
+    let o = cloud.origin_world;
+    for pl in contours {
+        if pl.vertices.len() < 2 {
+            continue;
+        }
+        let col = if pl.layer == pcc_core::CONTOUR_LAYER_MAJOR {
+            [0.98, 0.72, 0.16, 1.0]
+        } else {
+            [0.22, 0.76, 0.84, 0.85]
+        };
+        let to_local = |v: [f64; 3]| -> [f32; 3] {
+            [
+                (v[0] - o.x) as f32,
+                (v[1] - o.y) as f32,
+                (v[2] - o.z) as f32 + 0.03,
+            ]
+        };
+        for seg in pl.vertices.windows(2) {
+            push_segment_lines(&mut lines, to_local(seg[0]), to_local(seg[1]), col, false);
+        }
+        if pl.closed && pl.vertices.len() >= 3 {
+            push_segment_lines(
+                &mut lines,
+                to_local(pl.vertices[pl.vertices.len() - 1]),
+                to_local(pl.vertices[0]),
+                col,
+                false,
+            );
+        }
+    }
+    Arc::from(lines)
+}
+
 pub(crate) fn compute_class_counts(points: &[CloudPointGpu]) -> [usize; 32] {
     let mut counts = [0usize; 32];
     for p in points {

@@ -407,7 +407,7 @@ impl PccApp {
             "pcc.extract_native" => self.handle_rpc_extract_native(id, params),
             "pcc.fence_edit" => self.handle_rpc_fence(id, params),
             "pcc.ui" => self.handle_rpc_ui(id, params, None),
-            _ => err(-32601, "Method not found"),
+            other => self.handle_rpc_surface_or_unknown(id, other, params),
         }
     }
 

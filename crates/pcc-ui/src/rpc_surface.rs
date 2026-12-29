@@ -1,0 +1,244 @@
+use crate::PccApp;
+use pcc_core::{
+    validate_surface_output_path, write_contours_dxf, write_landxml_1_2, SurfaceParams,
+    SURFACE_DISCLAIMER, SURFACE_ERR_INVALID_CELL_SIZE, SURFACE_ERR_INVALID_CONTOUR_INTERVAL,
+    SURFACE_ERR_INVALID_MAJOR_EVERY, SURFACE_ERR_INVALID_PERCENTILE,
+};
+use serde_json::{json, Value};
+
+impl PccApp {
+    pub(crate) fn handle_rpc_surface_or_unknown(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
+        match method {
+            "pcc.build_surface" => self.handle_rpc_build_surface(id, params),
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            })),
+        }
+    }
+
+    pub(crate) fn handle_rpc_build_surface(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+
+        let cell_size = match params.get("cell_size") {
+            None | Some(Value::Null) => 1.0,
+            Some(v) => match v.as_f64() {
+                Some(n) if n.is_finite() && n > 0.0 => n,
+                _ => return err(-32602, SURFACE_ERR_INVALID_CELL_SIZE),
+            },
+        };
+        let contour_interval = match params.get("contour_interval") {
+            None | Some(Value::Null) => 0.5,
+            Some(v) => match v.as_f64() {
+                Some(n) if n.is_finite() && n > 0.0 => n,
+                _ => return err(-32602, SURFACE_ERR_INVALID_CONTOUR_INTERVAL),
+            },
+        };
+        let low_percentile = match params.get("low_percentile") {
+            None | Some(Value::Null) => 0.10_f32,
+            Some(v) => match v.as_f64() {
+                Some(n) if n.is_finite() && (0.0..=1.0).contains(&n) => n as f32,
+                _ => return err(-32602, SURFACE_ERR_INVALID_PERCENTILE),
+            },
+        };
+        let major_every = match params.get("major_every") {
+            None | Some(Value::Null) => 5_usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => n as usize,
+                _ => return err(-32602, SURFACE_ERR_INVALID_MAJOR_EVERY),
+            },
+        };
+        let ground_only = match params.get("ground_only") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err(-32602, "Invalid params: 'ground_only' must be a boolean"),
+        };
+        let use_slice = match params.get("use_slice") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err(-32602, "Invalid params: 'use_slice' must be a boolean"),
+        };
+        let show_overlay = match params.get("show_overlay") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err(-32602, "Invalid params: 'show_overlay' must be a boolean"),
+        };
+
+        let out_landxml = match params.get("out_landxml") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match validate_surface_output_path(s, "xml") {
+                Ok(p) => Some(p),
+                Err(e) => return err(-32602, &e.to_string()),
+            },
+            Some(_) => return err(-32602, "Invalid params: 'out_landxml' must be a string"),
+        };
+        let out_dxf = match params.get("out_dxf") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match validate_surface_output_path(s, "dxf") {
+                Ok(p) => Some(p),
+                Err(e) => return err(-32602, &e.to_string()),
+            },
+            Some(_) => return err(-32602, "Invalid params: 'out_dxf' must be a string"),
+        };
+
+        let surface_params = SurfaceParams {
+            cell_size,
+            low_percentile,
+            ground_classes: if ground_only { vec![2] } else { Vec::new() },
+            contour_interval,
+            major_every,
+        };
+
+        let surface = match self.build_surface_with_params(&surface_params, use_slice, show_overlay)
+        {
+            Ok(s) => s,
+            Err(e) => return err(-32602, &e.to_string()),
+        };
+
+        let mut written_xml = None;
+        if let Some(path) = out_landxml {
+            if let Err(e) = write_landxml_1_2(&surface, &self.cloud.crs, &path) {
+                return err(-32000, &e.to_string());
+            }
+            written_xml = Some(path.display().to_string());
+        }
+        let mut written_dxf = None;
+        if let Some(path) = out_dxf {
+            if let Err(e) = write_contours_dxf(&surface, &path) {
+                return err(-32000, &e.to_string());
+            }
+            written_dxf = Some(path.display().to_string());
+        }
+
+        let summary = surface.summary();
+        self.surface.cell_size = cell_size;
+        self.surface.contour_interval = contour_interval;
+        self.surface.major_every = major_every;
+        self.surface.ground_only = ground_only;
+
+        ok(json!({
+            "origin_world": summary.origin_world,
+            "node_count": summary.node_count,
+            "face_count": summary.face_count,
+            "contour_count": summary.contour_count,
+            "major_contour_count": summary.major_contour_count,
+            "minor_contour_count": summary.minor_contour_count,
+            "z_min": summary.z_min,
+            "z_max": summary.z_max,
+            "show_overlay": self.surface.show_overlay,
+            "out_landxml": written_xml,
+            "out_dxf": written_dxf,
+            "disclaimer": SURFACE_DISCLAIMER,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+    use pcc_core::SURFACE_ERR_INVALID_OUT_PATH;
+
+    #[test]
+    fn rpc_build_surface_happy_path_and_exports_landxml_and_dxf() {
+        let mut app = test_app(false);
+        let dir = std::env::temp_dir().join(format!("pcc_rpc_surface_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("dtm.xml");
+        let dxf_path = dir.join("contours.dxf");
+
+        let resp = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.build_surface",
+                &json!({
+                    "cell_size": 2.0,
+                    "contour_interval": 0.5,
+                    "ground_only": false,
+                    "out_landxml": xml_path.display().to_string(),
+                    "out_dxf": dxf_path.display().to_string(),
+                }),
+            )
+            .unwrap();
+        assert!(resp.get("error").is_none(), "unexpected error: {}", resp);
+        let res = &resp["result"];
+        assert!(res["node_count"].as_u64().unwrap() > 0);
+        assert!(res["face_count"].as_u64().unwrap() > 0);
+        assert!(res["contour_count"].as_u64().unwrap() > 0);
+        assert!(app.surface.surface.is_some());
+        assert!(app.surface.show_overlay);
+        assert!(xml_path.is_file());
+        assert!(dxf_path.is_file());
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rpc_build_surface_rejects_bad_params_and_paths() {
+        let mut app = test_app(false);
+
+        let bad_cell = app
+            .handle_control_rpc(
+                json!(2),
+                "pcc.build_surface",
+                &json!({ "cell_size": 0.0, "contour_interval": 0.5 }),
+            )
+            .unwrap();
+        assert_eq!(bad_cell["error"]["message"], SURFACE_ERR_INVALID_CELL_SIZE);
+
+        let bad_int = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.build_surface",
+                &json!({ "cell_size": 1.0, "contour_interval": 0.0 }),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_int["error"]["message"],
+            SURFACE_ERR_INVALID_CONTOUR_INTERVAL
+        );
+
+        let bad_ext = app
+            .handle_control_rpc(
+                json!(4),
+                "pcc.build_surface",
+                &json!({ "cell_size": 1.0, "contour_interval": 0.5, "out_landxml": "/tmp/bad.txt" }),
+            )
+            .unwrap();
+        assert!(bad_ext["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(SURFACE_ERR_INVALID_OUT_PATH));
+
+        let ctrl_path = app
+            .handle_control_rpc(
+                json!(5),
+                "pcc.build_surface",
+                &json!({ "cell_size": 1.0, "contour_interval": 0.5, "out_dxf": "/tmp/bad\nname.dxf" }),
+            )
+            .unwrap();
+        assert!(ctrl_path["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(SURFACE_ERR_INVALID_OUT_PATH));
+    }
+}

@@ -30,6 +30,8 @@ pub mod qa;
 pub mod section;
 pub mod sensor_profile;
 pub mod sor;
+pub mod surface;
+pub mod surface_io;
 pub mod topo_head;
 pub mod tzf;
 pub mod units;
@@ -167,6 +169,16 @@ pub use sensor_profile::{
 pub use sor::{
     clear_sor_outliers, flag_statistical_outliers, SorStats, DEFAULT_SOR_K, DEFAULT_SOR_STD_RATIO,
     SOR_OUTLIER_BIT,
+};
+pub use surface::{
+    atomic_write_bytes, build_bare_earth_surface, validate_surface_output_path, write_contours_dxf,
+    write_landxml_1_2, BareEarthSurface, SurfaceParams, SurfaceSummary, CONTOUR_LAYER_MAJOR,
+    CONTOUR_LAYER_MINOR, MAX_CONTOUR_LEVELS, MAX_SURFACE_GRID_CELLS, SURFACE_DISCLAIMER,
+    SURFACE_ERR_EMPTY_CLOUD, SURFACE_ERR_EMPTY_CONTOURS, SURFACE_ERR_EMPTY_SURFACE,
+    SURFACE_ERR_GRID_TOO_LARGE, SURFACE_ERR_INVALID_CELL_SIZE, SURFACE_ERR_INVALID_CLASS,
+    SURFACE_ERR_INVALID_CONTOUR_INTERVAL, SURFACE_ERR_INVALID_MAJOR_EVERY,
+    SURFACE_ERR_INVALID_OUT_PATH, SURFACE_ERR_INVALID_PERCENTILE, SURFACE_ERR_NO_POINTS,
+    SURFACE_ERR_TOO_MANY_CONTOUR_LEVELS,
 };
 pub use topo_head::{
     detect_scene_topo_assets, discover_topo_head_onnx, nms_topo_detections,

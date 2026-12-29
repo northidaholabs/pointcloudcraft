@@ -121,6 +121,15 @@ impl PccApp {
                                 self.refresh_lines();
                             }
                             if ui
+                                .add(theme::pill_button("Surface", self.surface.show_window))
+                                .on_hover_text(
+                                    "Build bare-earth TIN surface, marching-squares contours, and export LandXML 1.2 / 3D DXF",
+                                )
+                                .clicked()
+                            {
+                                self.surface.show_window = !self.surface.show_window;
+                            }
+                            if ui
                                 .add(theme::pill_button("X9 Scanner", self.x9_scanner.show_window))
                                 .on_hover_text(
                                     "Open Live X9 Scanner 3D Field Cockpit (HTTP bridge + .tzf sync)",
