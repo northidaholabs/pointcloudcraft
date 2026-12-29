@@ -12,7 +12,6 @@ pub(crate) enum DroppedFileKind {
     PointCloud,
     DxfOverlay,
     Workspace,
-    ComingSoon,
     Unsupported,
 }
 
@@ -59,8 +58,8 @@ impl FileDialogState {
 /// Classify a dropped or picked path without touching the filesystem.
 ///
 /// Handles `.pcc.json` (case-insensitive) as `Workspace`, `.dxf` as `DxfOverlay`,
-/// `.las`, `.laz`, `.ply`, and `.tzf` as `PointCloud`, and `.e57` as `ComingSoon`.
-/// Plain `.json` and all other extensions are classified as `Unsupported`.
+/// and `.las`, `.laz`, `.ply`, and `.tzf` as `PointCloud`.
+/// `.e57`, plain `.json`, and all other extensions are classified as `Unsupported`.
 pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return DroppedFileKind::Unsupported;
@@ -77,7 +76,6 @@ pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
     {
         Some("dxf") => DroppedFileKind::DxfOverlay,
         Some("las" | "laz" | "ply" | "tzf") => DroppedFileKind::PointCloud,
-        Some("e57") => DroppedFileKind::ComingSoon,
         _ => DroppedFileKind::Unsupported,
     }
 }
@@ -129,6 +127,7 @@ fn validate_dxf_overlay_path(path: &Path) -> Result<(), String> {
     if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
         return Err("Invalid DXF overlay path".into());
     }
+    // Best-effort check for local desktop drag-and-drop/dialog paths (not atomic O_NOFOLLOW; subject to TOCTOU).
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err("Refusing to load DXF overlay through a symlink".into());
@@ -151,9 +150,7 @@ impl PccApp {
         ui.menu_button("File", |ui| {
             if ui
                 .button(format!("Open Cloud… ({m}+O)"))
-                .on_hover_text(
-                    "Open a .laz, .las, .tzf, or .ply point cloud (.e57 import coming soon)",
-                )
+                .on_hover_text("Open a .laz, .las, .tzf, or .ply point cloud")
                 .clicked()
             {
                 self.open_file_dialog_async();
@@ -229,15 +226,17 @@ impl PccApp {
             }
         } else if dropped.len() > 1 {
             self.status_msg = format!(
-                "Only the first of {} dropped files was opened",
+                "Dropped item has no readable local file path (Only the first of {} dropped files was checked)",
                 dropped.len()
             );
+        } else {
+            self.status_msg = "Dropped item has no readable local file path".into();
         }
     }
 
     /// Load an R12 3D DXF overlay onto the active cloud without clearing cloud or QA state.
     ///
-    /// Parsing is intentionally synchronous in this PR: typical corridor/site overlays are
+    /// Parsing is intentionally synchronous: typical corridor/site overlays are
     /// small (under ~10 MB / a few thousand entities) and parse in milliseconds. Keeping
     /// this synchronous avoids stale-result races with concurrent point cloud loads and
     /// preserves a deterministic RPC and unit-test contract; background parsing with
@@ -258,9 +257,9 @@ impl PccApp {
         self.overlay_dxf = Some(doc);
         self.overlay_hidden_layers.clear();
         self.active_feature_id = None;
-        rebase_undo_history_for_new_overlay(
+        self.redo_stack.clear();
+        rebase_undo_stack_for_new_overlay(
             &mut self.undo_stack,
-            &mut self.redo_stack,
             prev_overlay_polylines.as_deref(),
             &new_overlay_polylines,
             &new_feature_ids,
@@ -278,7 +277,7 @@ impl PccApp {
     /// Route a dropped file path by extension.
     ///
     /// Point cloud loads run asynchronously via `load_cloud_path`. DXF overlay and
-    /// `.pcc.json` workspace loads are intentionally synchronous in this PR because typical
+    /// `.pcc.json` workspace loads are intentionally synchronous because typical
     /// overlays and workspaces are small (under ~10 MB) and parse in milliseconds; this
     /// avoids stale-result races with in-flight cloud loads without adding extra worker
     /// state in this change.
@@ -313,19 +312,29 @@ impl PccApp {
                     }
                 }
             }
-            DroppedFileKind::ComingSoon => {
-                self.status_msg = ".e57 import is not yet available (coming in PR 5)".into();
-            }
             DroppedFileKind::Unsupported => {
-                let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                self.status_msg = format!(
-                    "Unsupported file type: {label} (expected .las, .laz, .ply, .tzf, .dxf, or .pcc.json; .e57 coming soon)"
-                );
+                let is_e57 = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("e57"));
+                if is_e57 {
+                    self.status_msg =
+                        "Unsupported file format (.e57 import is not yet installed)".into();
+                } else {
+                    let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                    self.status_msg = format!(
+                        "Unsupported file type: {label} (expected .las, .laz, .ply, .tzf, .dxf, or .pcc.json)"
+                    );
+                }
             }
         }
     }
 
     pub(crate) fn save_workspace_dialog_async(&mut self) {
+        if self.loading.is_some() {
+            self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
+            return;
+        }
         if self.file_dialogs.save_workspace_rx.is_some() {
             return;
         }
@@ -414,7 +423,12 @@ impl PccApp {
             Some(Ok(opt_path)) => {
                 self.file_dialogs.save_workspace_rx = None;
                 if let Some(raw_path) = opt_path {
+                    if self.loading.is_some() {
+                        self.status_msg = CLOUD_LOADING_BLOCK_MSG.into();
+                        return;
+                    }
                     let target = ensure_workspace_extension(raw_path.clone());
+                    // Best-effort local existence check before auto-appending .pcc.json (not atomic; subject to TOCTOU).
                     if target != raw_path && std::fs::symlink_metadata(&target).is_ok() {
                         let target_label = target
                             .file_name()
@@ -546,60 +560,43 @@ fn sanitize_snapshot_active_feature(
     }
 }
 
-fn rebase_stack_for_new_overlay(
-    stack: &mut Vec<crate::workspace::UndoSnapshot>,
-    initial_overlay: Option<&[pcc_core::DxfPolyline3d]>,
-    new_overlay_polylines: &Option<Vec<pcc_core::DxfPolyline3d>>,
-    new_overlay_ids: &std::collections::BTreeSet<String>,
-) {
-    let mut neighbor_ov: Option<Vec<pcc_core::DxfPolyline3d>> =
-        initial_overlay.map(|pls| pls.to_vec());
-    let mut kept_rev = Vec::with_capacity(stack.len());
-    for mut snap in stack.drain(..).rev() {
-        let same_overlay = match (snap.overlay_polylines.as_deref(), neighbor_ov.as_deref()) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.len() == b.len()
-                    && a.iter().zip(b.iter()).all(|(x, y)| {
-                        x.layer == y.layer && x.closed == y.closed && x.vertices == y.vertices
-                    })
-            }
-            _ => false,
-        };
-        neighbor_ov = snap.overlay_polylines.clone();
-        if same_overlay {
-            snap.overlay_polylines = new_overlay_polylines.clone();
-            sanitize_snapshot_active_feature(&mut snap, new_overlay_ids);
-            kept_rev.push(snap);
+fn overlay_polylines_eq(
+    a: Option<&[pcc_core::DxfPolyline3d]>,
+    b: Option<&[pcc_core::DxfPolyline3d]>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| {
+                    x.layer == y.layer && x.closed == y.closed && x.vertices == y.vertices
+                })
         }
+        _ => false,
     }
-    kept_rev.reverse();
-    *stack = kept_rev;
 }
 
-/// Preserve QA/draft/point undo and redo entries when swapping the DXF overlay by
-/// rebasing snapshots whose `overlay_polylines` did not change onto the new overlay,
-/// dropping snapshots that represent edits to the discarded overlay, and clearing any
-/// dangling `active_feature_id`.
-fn rebase_undo_history_for_new_overlay(
+/// Preserve trailing QA/draft/point undo entries whose `overlay_polylines` match the
+/// previous overlay by rebasing them onto the new overlay and clearing any dangling
+/// `active_feature_id`. Stops at the first snapshot that differs so undo never reverts
+/// across an edit to the discarded overlay.
+fn rebase_undo_stack_for_new_overlay(
     undo_stack: &mut Vec<crate::workspace::UndoSnapshot>,
-    redo_stack: &mut Vec<crate::workspace::UndoSnapshot>,
     prev_overlay_polylines: Option<&[pcc_core::DxfPolyline3d]>,
     new_overlay_polylines: &Option<Vec<pcc_core::DxfPolyline3d>>,
     new_overlay_ids: &std::collections::BTreeSet<String>,
 ) {
-    rebase_stack_for_new_overlay(
-        undo_stack,
-        prev_overlay_polylines,
-        new_overlay_polylines,
-        new_overlay_ids,
-    );
-    rebase_stack_for_new_overlay(
-        redo_stack,
-        prev_overlay_polylines,
-        new_overlay_polylines,
-        new_overlay_ids,
-    );
+    let mut kept_rev = Vec::with_capacity(undo_stack.len());
+    for mut snap in undo_stack.drain(..).rev() {
+        if !overlay_polylines_eq(snap.overlay_polylines.as_deref(), prev_overlay_polylines) {
+            break;
+        }
+        snap.overlay_polylines = new_overlay_polylines.clone();
+        sanitize_snapshot_active_feature(&mut snap, new_overlay_ids);
+        kept_rev.push(snap);
+    }
+    kept_rev.reverse();
+    *undo_stack = kept_rev;
 }
 
 #[cfg(test)]
@@ -641,14 +638,6 @@ mod tests {
             );
         }
 
-        for p in ["site.e57", "Site.E57", "/data/scan.E57"] {
-            assert_eq!(
-                classify_dropped_path(Path::new(p)),
-                DroppedFileKind::ComingSoon,
-                "expected ComingSoon for {p}"
-            );
-        }
-
         for p in ["overlay.dxf", "OVERLAY.DXF", "/tmp/linework.Dxf"] {
             assert_eq!(
                 classify_dropped_path(Path::new(p)),
@@ -666,6 +655,9 @@ mod tests {
         }
 
         for p in [
+            "site.e57",
+            "Site.E57",
+            "/data/scan.E57",
             "notes.txt",
             "data.foo",
             "plain.json",
@@ -1024,10 +1016,118 @@ mod tests {
             app.status_msg
         );
         assert!(
-            app.status_msg.contains(".e57 coming soon"),
+            app.status_msg
+                .contains("expected .las, .laz, .ply, .tzf, .dxf, or .pcc.json"),
             "unexpected status: {}",
             app.status_msg
         );
+        assert!(!app.status_msg.contains("PR "));
+        assert!(!app.status_msg.contains("coming soon"));
+    }
+
+    #[test]
+    fn handle_dropped_files_reports_error_when_single_drop_has_no_path() {
+        let mut app = test_app(false);
+        let orig_name = app.cloud.name.clone();
+        app.status_msg.clear();
+        let dropped = vec![egui::DroppedFile {
+            path: None,
+            ..Default::default()
+        }];
+        app.handle_dropped_files(&dropped);
+        assert_eq!(
+            app.status_msg,
+            "Dropped item has no readable local file path"
+        );
+        assert!(!app.status_msg.is_empty());
+        assert_eq!(app.cloud.name, orig_name);
+        assert!(app.loading.is_none());
+    }
+
+    #[test]
+    fn save_workspace_rejected_while_cloud_loading() {
+        let mut app = test_app(false);
+        let (_tx, rx) = mpsc::channel();
+        app.loading = Some(crate::loaders::InFlightLoad {
+            started: std::time::Instant::now(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+            expected_points: 100,
+            streamed_points: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+
+        app.status_msg.clear();
+        app.save_workspace_dialog_async();
+        assert_eq!(app.status_msg, CLOUD_LOADING_BLOCK_MSG);
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+
+        let ws_path = unique_temp_path("save_during_load.pcc.json");
+        let (tx, rx) = mpsc::channel();
+        app.file_dialogs.save_workspace_rx = Some(rx);
+        tx.send(Some(ws_path.clone())).unwrap();
+        app.status_msg.clear();
+        app.poll_workspace_and_dxf_dialogs();
+        assert!(app.file_dialogs.save_workspace_rx.is_none());
+        assert_eq!(app.status_msg, CLOUD_LOADING_BLOCK_MSG);
+        assert!(!ws_path.exists());
+    }
+
+    #[test]
+    fn dropping_points_only_dxf_clears_redo_stack_and_rebases_undo() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        let mut old_ov = DxfDocument::default();
+        old_ov
+            .add_polyline(
+                "OLD_CURB",
+                vec![[o.x, o.y, o.z], [o.x + 5.0, o.y, o.z]],
+                false,
+            )
+            .unwrap();
+        app.overlay_dxf = Some(old_ov);
+
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Accepted));
+        assert!(app.set_active_qa_status_with_undo(QaStatus::Rejected));
+        assert!(app.undo());
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.redo_stack.len(), 1);
+
+        let dxf_path = unique_temp_path("points_only.dxf");
+        let mut pts_doc = DxfDocument::default();
+        pts_doc
+            .add_point("MONUMENT", [o.x + 2.0, o.y + 3.0, o.z])
+            .unwrap();
+        assert!(pts_doc.polylines.is_empty());
+        pts_doc.write_dxf(&dxf_path).unwrap();
+
+        app.route_dropped_file(dxf_path.clone());
+        assert!(app.redo_stack.is_empty());
+        assert!(!app.redo());
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(
+            app.undo_stack[0]
+                .overlay_polylines
+                .as_deref()
+                .map(<[_]>::len),
+            Some(0)
+        );
+
+        let ov = app.overlay_dxf.as_ref().unwrap();
+        assert!(ov.polylines.is_empty());
+        assert_eq!(ov.points.len(), 1);
+        assert_eq!(ov.points[0].layer, "MONUMENT");
+
+        assert!(app.undo());
+        let ov_after_undo = app.overlay_dxf.as_ref().unwrap();
+        assert!(ov_after_undo.polylines.is_empty());
+        assert_eq!(ov_after_undo.points.len(), 1);
+        assert_eq!(ov_after_undo.points[0].layer, "MONUMENT");
+
+        drop(std::fs::remove_file(&dxf_path));
     }
 
     #[test]
@@ -1152,9 +1252,10 @@ mod tests {
             app.status_msg.clear();
             app.route_dropped_file(PathBuf::from(path));
             assert_eq!(
-                app.status_msg, ".e57 import is not yet available (coming in PR 5)",
+                app.status_msg, "Unsupported file format (.e57 import is not yet installed)",
                 "unexpected status for {path}"
             );
+            assert!(!app.status_msg.contains("PR "));
             assert!(app.loading.is_none());
             assert_eq!(app.cloud.name, orig_name);
             assert_eq!(app.cloud.points.len(), orig_pts);
