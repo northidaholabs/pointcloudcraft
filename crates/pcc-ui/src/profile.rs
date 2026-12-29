@@ -1,6 +1,6 @@
 use crate::viewport::clean_units;
 use crate::PccApp;
-use pcc_core::PointCloud;
+use pcc_core::{normalize_azimuth_deg, PointCloud, SectionAlignment};
 use pcc_render::SliceBox;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -64,6 +64,72 @@ pub(crate) fn format_profile_grid_legend(
     }
 }
 
+/// State for optional arbitrary-bearing / 2-point baseline cross-section alignments.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProfileSectionState {
+    pub(crate) alignment: Option<SectionAlignment>,
+    pub(crate) pick_active: bool,
+    pub(crate) pick_first_xyz: Option<[f32; 3]>,
+}
+
+impl ProfileSectionState {
+    pub(crate) fn clear(&mut self) {
+        self.alignment = None;
+        self.pick_active = false;
+        self.pick_first_xyz = None;
+    }
+}
+
+pub(crate) fn format_profile_header_label(
+    center_x: f32,
+    depth: f32,
+    alignment: Option<&SectionAlignment>,
+    units: &str,
+) -> String {
+    let Some(a) = alignment else {
+        return format_profile_station_label(center_x, depth, units);
+    };
+    match clean_units(units) {
+        Some(u) => format!(
+            "Az {:.1}° · Sta {:.1} {} · Depth {:.1} {}",
+            a.azimuth_deg, a.station, u, a.depth, u
+        ),
+        None => format!(
+            "Az {:.1}° · Sta {:.1} · Depth {:.1}",
+            a.azimuth_deg, a.station, a.depth
+        ),
+    }
+}
+
+/// Build a 2-point baseline alignment centered at the segment midpoint unless `station_override` is given.
+pub(crate) fn two_point_section_alignment(
+    p1: [f32; 2],
+    p2: [f32; 2],
+    depth: f32,
+    station_override: Option<f32>,
+    half_width: Option<f32>,
+) -> pcc_core::Result<SectionAlignment> {
+    let al = SectionAlignment::from_two_points(p1, p2, depth)?;
+    let mid_station = (p2[0] - p1[0]).hypot(p2[1] - p1[1]) * 0.5;
+    SectionAlignment::new(
+        al.origin_xy,
+        al.azimuth_deg,
+        station_override.unwrap_or(mid_station),
+        al.depth,
+        half_width,
+    )
+}
+
+/// Fallback cross-track half-width covering a local bounding box for oriented section rendering.
+pub(crate) fn fallback_half_width_for_bounds(
+    align: &SectionAlignment,
+    min_local: [f32; 3],
+    max_local: [f32; 3],
+) -> f32 {
+    let (lo, hi) = align.cross_bounds_for_aabb(min_local, max_local);
+    lo.abs().max(hi.abs()).max(5.0)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ProfileCacheKey {
     cloud_ptr: usize,
@@ -75,9 +141,12 @@ pub(crate) struct ProfileCacheKey {
     depth_bits: u32,
     sync_3d: bool,
     class_mask: u32,
+    alignment_bits: Option<[u32; 5]>,
+    alignment_half_width_bits: Option<u32>,
 }
 
 impl ProfileCacheKey {
+    #[cfg(test)]
     pub(crate) fn from_state(
         cloud: &PointCloud,
         slice: &SliceBox,
@@ -85,6 +154,18 @@ impl ProfileCacheKey {
         depth: f32,
         sync_3d: bool,
         class_mask: u32,
+    ) -> Self {
+        Self::from_state_with_alignment(cloud, slice, center_x, depth, sync_3d, class_mask, None)
+    }
+
+    pub(crate) fn from_state_with_alignment(
+        cloud: &PointCloud,
+        slice: &SliceBox,
+        center_x: f32,
+        depth: f32,
+        sync_3d: bool,
+        class_mask: u32,
+        alignment: Option<&SectionAlignment>,
     ) -> Self {
         Self {
             cloud_ptr: Arc::as_ptr(&cloud.points) as *const () as usize,
@@ -104,6 +185,16 @@ impl ProfileCacheKey {
             depth_bits: depth.to_bits(),
             sync_3d,
             class_mask,
+            alignment_bits: alignment.map(|a| {
+                [
+                    a.origin_xy[0].to_bits(),
+                    a.origin_xy[1].to_bits(),
+                    a.azimuth_deg.to_bits(),
+                    a.station.to_bits(),
+                    a.depth.to_bits(),
+                ]
+            }),
+            alignment_half_width_bits: alignment.and_then(|a| a.half_width.map(f32::to_bits)),
         }
     }
 }
@@ -205,6 +296,89 @@ pub(crate) fn active_profile_window(
     }
 }
 
+/// Filter points inside the active station/slice window (or arbitrary-bearing `SectionAlignment`
+/// when provided) FIRST, then uniformly decimate to `max_samples`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_profile_points_with_alignment(
+    cloud: &PointCloud,
+    slice: &SliceBox,
+    center_x: f32,
+    depth: f32,
+    sync_3d: bool,
+    class_mask: u32,
+    alignment: Option<&SectionAlignment>,
+    max_samples: usize,
+) -> ProfileSample {
+    let Some(align) = alignment else {
+        return sample_profile_points(
+            cloud,
+            slice,
+            center_x,
+            depth,
+            sync_3d,
+            class_mask,
+            max_samples,
+        );
+    };
+    // Map azimuth 90° (East/+X) onto legacy Station X cross-track convention (`cross = py`).
+    let is_az90 = (align.azimuth_deg - 90.0).abs() < 1e-4;
+    let mut in_window: Vec<ProfilePoint> = Vec::new();
+    for p in cloud.points.iter() {
+        let cls_bit = 1u32 << p.classification().min(31);
+        if (class_mask & cls_bit) == 0 {
+            continue;
+        }
+        let [px, py, pz] = p.pos;
+        if slice.enabled
+            && !sync_3d
+            && (px < slice.min[0]
+                || px > slice.max[0]
+                || py < slice.min[1]
+                || py > slice.max[1]
+                || pz < slice.min[2]
+                || pz > slice.max[2])
+        {
+            continue;
+        }
+        if let Some((cross, z)) = align.project_point(p.pos) {
+            let mapped_cross = if is_az90 {
+                align.origin_xy[1] - cross
+            } else {
+                cross
+            };
+            in_window.push(ProfilePoint {
+                cross: mapped_cross,
+                z,
+                rgba: p.rgba,
+            });
+        }
+    }
+    let cap = max_samples.max(1);
+    let points = if in_window.len() <= cap {
+        in_window
+    } else {
+        let mut out = Vec::with_capacity(cap);
+        let len = in_window.len();
+        for i in 0..cap {
+            let idx = (i * len) / cap;
+            out.push(in_window[idx].clone());
+        }
+        out
+    };
+    let (raw_min, raw_max) =
+        align.cross_bounds_for_aabb(cloud.bounds.min_local, cloud.bounds.max_local);
+    let (cross_min, cross_max) = if is_az90 {
+        (align.origin_xy[1] - raw_max, align.origin_xy[1] - raw_min)
+    } else {
+        (raw_min, raw_max)
+    };
+    ProfileSample {
+        points,
+        cross_min,
+        cross_max,
+    }
+}
+
 pub(crate) fn sample_profile_points(
     cloud: &PointCloud,
     slice: &SliceBox,
@@ -279,6 +453,14 @@ pub(crate) struct InFlightProfile {
 
 impl PccApp {
     pub(crate) fn sync_slice_to_profile(&mut self) {
+        if let Some(ref mut align) = self.section.alignment {
+            align.depth = self.profile_depth;
+            if self.profile_sync_3d {
+                self.slice.enabled = self.show_slicer;
+            }
+            self.refresh_lines();
+            return;
+        }
         if self.profile_sync_3d {
             let half = self.profile_depth * 0.5;
             self.slice.enabled = true;
@@ -297,11 +479,68 @@ impl PccApp {
     }
 
     pub(crate) fn step_profile(&mut self, delta: f32) {
+        if let Some(ref mut align) = self.section.alignment {
+            let (min_s, max_s) = align
+                .station_bounds_for_aabb(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
+            align.station = (align.station + delta).clamp(min_s, max_s);
+            self.profile_visited = true;
+            self.refresh_lines();
+            return;
+        }
         let min_x = self.cloud.bounds.min_local[0];
         let max_x = self.cloud.bounds.max_local[0];
         self.profile_center_x = (self.profile_center_x + delta).clamp(min_x, max_x);
         self.profile_visited = true;
         self.sync_slice_to_profile();
+    }
+
+    pub(crate) fn set_profile_azimuth(&mut self, azimuth_deg: f32) {
+        let norm = normalize_azimuth_deg(azimuth_deg);
+        let next = match self.section.alignment {
+            Some(align) => align.with_azimuth_pivoted(norm),
+            None => {
+                let mid_y = (self.cloud.bounds.min_local[1] + self.cloud.bounds.max_local[1]) * 0.5;
+                SectionAlignment::new(
+                    [self.profile_center_x, mid_y],
+                    norm,
+                    0.0,
+                    self.profile_depth,
+                    None,
+                )
+            }
+        };
+        if let Ok(align) = next {
+            self.section.alignment = Some(align);
+            self.profile_visited = true;
+            self.slice.enabled = self.show_slicer;
+            self.refresh_lines();
+        }
+    }
+
+    pub(crate) fn apply_two_point_pick(
+        &mut self,
+        p1: [f32; 2],
+        p2: [f32; 2],
+    ) -> pcc_core::Result<SectionAlignment> {
+        let align = two_point_section_alignment(p1, p2, self.profile_depth, None, None)?;
+        let az = align.azimuth_deg;
+        self.section.alignment = Some(align);
+        self.section.pick_active = false;
+        self.section.pick_first_xyz = None;
+        self.show_profile = true;
+        self.profile_visited = true;
+        self.slice.enabled = self.show_slicer;
+        self.refresh_lines();
+        self.status_msg = format!("Section baseline set · Azimuth {:.1}°", az);
+        Ok(align)
+    }
+
+    pub(crate) fn reset_profile_alignment(&mut self) {
+        self.section.clear();
+        self.slice.enabled = self.show_slicer || self.profile_sync_3d;
+        self.sync_slice_to_profile();
+        self.refresh_lines();
+        self.status_msg = "Profile reset to axis-aligned Station X".into();
     }
 
     pub(crate) fn spawn_profile_worker(&mut self, key: ProfileCacheKey, max_samples: usize) {
@@ -314,6 +553,7 @@ impl PccApp {
         let depth = self.profile_depth;
         let sync_3d = self.profile_sync_3d;
         let class_mask = self.class_mask;
+        let alignment = self.section.alignment;
         let (tx, rx) = mpsc::channel();
         let key_worker = key.clone();
         self.profile_inflight = Some(InFlightProfile { key, cancel, rx });
@@ -321,16 +561,17 @@ impl PccApp {
             if cancel_worker.load(Ordering::Relaxed) {
                 return;
             }
-            let sample = sample_profile_points(
+            let sample = sample_profile_points_with_alignment(
                 &cloud,
                 &slice,
                 center_x,
                 depth,
                 sync_3d,
                 class_mask,
+                alignment.as_ref(),
                 max_samples,
             );
-            let _ = tx.send((key_worker, sample));
+            drop(tx.send((key_worker, sample)));
         });
     }
 
@@ -363,13 +604,14 @@ impl PccApp {
     /// Allows at most ONE in-flight worker at a time; newer keys during rapid slider drags
     /// cancel the stale worker and coalesce into a single queued request.
     pub(crate) fn get_or_update_profile(&mut self, max_samples: usize) -> ProfileSample {
-        let key = ProfileCacheKey::from_state(
+        let key = ProfileCacheKey::from_state_with_alignment(
             &self.cloud,
             &self.slice,
             self.profile_center_x,
             self.profile_depth,
             self.profile_sync_3d,
             self.class_mask,
+            self.section.alignment.as_ref(),
         );
         if let Some((cached_key, cached_sample)) = &self.profile_cache {
             if *cached_key == key {
@@ -635,6 +877,250 @@ mod tests {
 
         let k1 = ProfileCacheKey::from_state(&cloud, &slice, 0.0, 2.0, false, u32::MAX);
         let k2 = ProfileCacheKey::from_state(&cloud, &slice, 0.0, 2.0, false, no_veg_mask);
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn alignment_sampling_and_stepping_project_perpendicular_cross_track() {
+        let mut app = test_app(false);
+        let align = SectionAlignment::new([0.0, 0.0], 45.0, 0.0, 2.0, Some(10.0)).unwrap();
+        let fwd = align.forward_unit();
+        let right = align.right_unit();
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new(
+                [right[0] * 3.0, right[1] * 3.0, 2.5],
+                1.0,
+                [255, 0, 0, 255],
+                2,
+            ),
+            CloudPointGpu::new(
+                [
+                    fwd[0] * 5.0 - right[0] * 2.0,
+                    fwd[1] * 5.0 - right[1] * 2.0,
+                    4.0,
+                ],
+                1.0,
+                [0, 255, 0, 255],
+                2,
+            ),
+            // Outside half_width=10
+            CloudPointGpu::new(
+                [right[0] * 12.0, right[1] * 12.0, 1.0],
+                1.0,
+                [0, 0, 255, 255],
+                2,
+            ),
+        ]);
+        let s0 = sample_profile_points_with_alignment(
+            &app.cloud,
+            &SliceBox::default(),
+            0.0,
+            2.0,
+            false,
+            u32::MAX,
+            Some(&align),
+            100,
+        );
+        assert_eq!(s0.points.len(), 1);
+        assert!((s0.points[0].cross - 3.0).abs() < 1e-4);
+        assert!((s0.points[0].z - 2.5).abs() < 1e-4);
+
+        app.section.alignment = Some(align);
+        app.step_profile(5.0);
+        let stepped = app.section.alignment.unwrap();
+        assert!((stepped.station - 5.0).abs() < 1e-4);
+        let s1 = sample_profile_points_with_alignment(
+            &app.cloud,
+            &SliceBox::default(),
+            0.0,
+            2.0,
+            false,
+            u32::MAX,
+            Some(&stepped),
+            100,
+        );
+        assert_eq!(s1.points.len(), 1);
+        assert!((s1.points[0].cross - (-2.0)).abs() < 1e-4);
+        assert!((s1.points[0].z - 4.0).abs() < 1e-4);
+
+        assert_eq!(
+            format_profile_header_label(0.0, 2.0, Some(&stepped), "m"),
+            "Az 45.0° · Sta 5.0 m · Depth 2.0 m"
+        );
+        assert_eq!(
+            format_profile_header_label(0.0, 2.0, None, "m"),
+            "Station X = 0.0 m · Depth 2.0 m"
+        );
+
+        app.reset_profile_alignment();
+        assert!(app.section.alignment.is_none());
+    }
+
+    #[test]
+    fn azimuth_90_matches_axis_mode_cross_values_on_fresh_app() {
+        let mut app = test_app(false);
+        let axis_sample = sample_profile_points(
+            &app.cloud,
+            &app.slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            u32::MAX,
+            4_500,
+        );
+        app.set_profile_azimuth(90.0);
+        let az90_sample = sample_profile_points_with_alignment(
+            &app.cloud,
+            &app.slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            u32::MAX,
+            app.section.alignment.as_ref(),
+            4_500,
+        );
+        assert_eq!(axis_sample.points.len(), az90_sample.points.len());
+        assert!((axis_sample.cross_min - az90_sample.cross_min).abs() < 1e-4);
+        assert!((axis_sample.cross_max - az90_sample.cross_max).abs() < 1e-4);
+        for (a, b) in axis_sample.points.iter().zip(az90_sample.points.iter()) {
+            assert!(
+                (a.cross - b.cross).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4,
+                "axis=({}, {}) vs az90=({}, {})",
+                a.cross,
+                a.z,
+                b.cross,
+                b.z
+            );
+        }
+
+        // Also verify asymmetric Y bounds (mid_y != 0) produce identical cross-track values.
+        app.section.alignment = None;
+        app.cloud.bounds.min_local[1] = 10.0;
+        app.cloud.bounds.max_local[1] = 30.0;
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([0.0, 12.0, 1.0], 1.0, [255, 0, 0, 255], 2),
+            CloudPointGpu::new([0.0, 27.0, 3.0], 1.0, [0, 255, 0, 255], 2),
+        ]);
+        let asym_axis =
+            sample_profile_points(&app.cloud, &app.slice, 0.0, 2.0, false, u32::MAX, 100);
+        app.set_profile_azimuth(90.0);
+        let asym_az90 = sample_profile_points_with_alignment(
+            &app.cloud,
+            &app.slice,
+            0.0,
+            2.0,
+            false,
+            u32::MAX,
+            app.section.alignment.as_ref(),
+            100,
+        );
+        assert_eq!(asym_axis.points.len(), 2);
+        assert_eq!(asym_az90.points.len(), 2);
+        assert!((asym_axis.cross_min - asym_az90.cross_min).abs() < 1e-4);
+        assert!((asym_axis.cross_max - asym_az90.cross_max).abs() < 1e-4);
+        for (a, b) in asym_axis.points.iter().zip(asym_az90.points.iter()) {
+            assert!((a.cross - b.cross).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn legacy_axis_mode_golden_cross_z_and_az90_match() {
+        let mut app = test_app(false);
+        app.cloud.bounds.min_local = [-10.0, 10.0, 0.0];
+        app.cloud.bounds.max_local = [10.0, 30.0, 10.0];
+        app.cloud.points = Arc::new(vec![
+            CloudPointGpu::new([0.0, 12.0, 1.5], 1.0, [255, 0, 0, 255], 2),
+            CloudPointGpu::new([0.25, 27.0, 3.25], 1.0, [0, 255, 0, 255], 2),
+            // Outside X station slice [-1, 1]
+            CloudPointGpu::new([5.0, 20.0, 9.0], 1.0, [0, 0, 255, 255], 2),
+        ]);
+
+        // Exact legacy output when alignment = None: cross == py, bounds == [min_y, max_y].
+        let legacy = sample_profile_points_with_alignment(
+            &app.cloud,
+            &SliceBox::default(),
+            0.0,
+            2.0,
+            false,
+            u32::MAX,
+            None,
+            100,
+        );
+        assert_eq!(legacy.points.len(), 2);
+        assert_eq!((legacy.cross_min, legacy.cross_max), (10.0, 30.0));
+        assert!((legacy.points[0].cross - 12.0).abs() < 1e-5);
+        assert!((legacy.points[0].z - 1.5).abs() < 1e-5);
+        assert!((legacy.points[1].cross - 27.0).abs() < 1e-5);
+        assert!((legacy.points[1].z - 3.25).abs() < 1e-5);
+
+        // Slice-enabled legacy axis mode keeps exact slice Y bounds.
+        let sliced = SliceBox {
+            enabled: true,
+            min: [-5.0, 11.0, 0.0],
+            max: [5.0, 28.0, 10.0],
+        };
+        let legacy_sliced = sample_profile_points_with_alignment(
+            &app.cloud,
+            &sliced,
+            0.0,
+            2.0,
+            false,
+            u32::MAX,
+            None,
+            100,
+        );
+        assert_eq!(
+            (legacy_sliced.cross_min, legacy_sliced.cross_max),
+            (11.0, 28.0)
+        );
+        assert!((legacy_sliced.points[0].cross - 12.0).abs() < 1e-5);
+        assert!((legacy_sliced.points[1].cross - 27.0).abs() < 1e-5);
+
+        // Azimuth 90° must match the exact legacy (cross, z) and bounds.
+        app.set_profile_azimuth(90.0);
+        let az90 = sample_profile_points_with_alignment(
+            &app.cloud,
+            &SliceBox::default(),
+            0.0,
+            2.0,
+            false,
+            u32::MAX,
+            app.section.alignment.as_ref(),
+            100,
+        );
+        assert_eq!(az90.points.len(), 2);
+        assert!((az90.cross_min - 10.0).abs() < 1e-4);
+        assert!((az90.cross_max - 30.0).abs() < 1e-4);
+        for (l, a) in legacy.points.iter().zip(az90.points.iter()) {
+            assert!((l.cross - a.cross).abs() < 1e-4);
+            assert!((l.z - a.z).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn profile_cache_key_distinguishes_alignment_depth() {
+        let app = test_app(false);
+        let slice = SliceBox::default();
+        let a1 = SectionAlignment::new([0.0, 0.0], 45.0, 0.0, 2.0, None).unwrap();
+        let a2 = SectionAlignment::new([0.0, 0.0], 45.0, 0.0, 6.0, None).unwrap();
+        let k1 = ProfileCacheKey::from_state_with_alignment(
+            &app.cloud,
+            &slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            u32::MAX,
+            Some(&a1),
+        );
+        let k2 = ProfileCacheKey::from_state_with_alignment(
+            &app.cloud,
+            &slice,
+            app.profile_center_x,
+            app.profile_depth,
+            app.profile_sync_3d,
+            u32::MAX,
+            Some(&a2),
+        );
         assert_ne!(k1, k2);
     }
 }

@@ -1,8 +1,10 @@
+use crate::profile::fallback_half_width_for_bounds;
 use crate::workspace::QaStatusFilter;
 use eframe::egui;
 use pcc_core::{
     feature_id_for_point, feature_id_for_polyline, CloudPointGpu, DxfDocument, DxfPoint3d,
     DxfPolyline3d, FeatureReviewStatus, PointCloud, PointMeasurement, QaQueue, QaStatus,
+    SectionAlignment,
 };
 use pcc_render::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
@@ -108,6 +110,55 @@ pub(crate) fn default_color_mode_for_cloud(cloud: &PointCloud) -> ColorMode {
     }
 }
 
+/// Build the 12 cyan wireframe edges of an arbitrary-bearing section slice box,
+/// plus a centerline segment across the bottom plane to show bearing orientation.
+pub(crate) fn build_oriented_section_lines(
+    align: &SectionAlignment,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+) -> Vec<LineVertexGpu> {
+    let fallback_hw = fallback_half_width_for_bounds(align, bounds_min, bounds_max);
+    let corners = align.oriented_slice_corners(bounds_min[2], bounds_max[2], fallback_hw);
+    let cyan = [0.22, 0.78, 0.98, 0.92];
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let mut out = Vec::with_capacity(26);
+    for (a, b) in edges {
+        out.push(LineVertexGpu {
+            pos: corners[a],
+            color: cyan,
+        });
+        out.push(LineVertexGpu {
+            pos: corners[b],
+            color: cyan,
+        });
+    }
+    let mid_left = [
+        (corners[0][0] + corners[1][0]) * 0.5,
+        (corners[0][1] + corners[1][1]) * 0.5,
+        bounds_min[2],
+    ];
+    let mid_right = [
+        (corners[2][0] + corners[3][0]) * 0.5,
+        (corners[2][1] + corners[3][1]) * 0.5,
+        bounds_min[2],
+    ];
+    push_segment_lines(&mut out, mid_left, mid_right, [0.45, 0.95, 1.0, 1.0], false);
+    out
+}
+
 /// Build 3D overlay line segments: optional ground reference grid + imported DXF overlay +
 /// manually drafted 3D polylines + active draft/measurement rubber-band lines +
 /// DXF baseline/accepted vectors + pending/rejected QA polylines (dashed for `SUGGEST_*`) + cyan slice box.
@@ -127,6 +178,7 @@ pub(crate) fn build_scene_lines(
     draft_closed: bool,
     measure_points: &[PointMeasurement],
     active_feature_id: Option<&str>,
+    section_alignment: Option<&SectionAlignment>,
 ) -> Arc<[LineVertexGpu]> {
     let mut lines = if show_grid {
         build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local)
@@ -403,6 +455,13 @@ pub(crate) fn build_scene_lines(
     }
 
     lines.extend(build_slice_box_lines(slice));
+    if let Some(align) = section_alignment {
+        lines.extend(build_oriented_section_lines(
+            align,
+            cloud.bounds.min_local,
+            cloud.bounds.max_local,
+        ));
+    }
     Arc::from(lines)
 }
 
@@ -726,6 +785,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let hi = build_scene_lines(
             &cloud,
@@ -742,6 +802,7 @@ mod tests {
             false,
             &[],
             Some(fid.as_str()),
+            None,
         );
         assert!(
             hi.len() > base.len(),
@@ -779,6 +840,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let closed_active = build_scene_lines(
             &cloud,
@@ -794,6 +856,7 @@ mod tests {
             &tri,
             true,
             &[],
+            None,
             None,
         );
         assert!(closed_active.len() > open_active.len());
@@ -823,6 +886,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let lines_closed_d = build_scene_lines(
             &cloud,
@@ -838,6 +902,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(lines_closed_d.len() > lines_open_d.len());
@@ -865,6 +930,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         let lines_ov_closed = build_scene_lines(
             &cloud,
@@ -880,6 +946,7 @@ mod tests {
             &[],
             false,
             &[],
+            None,
             None,
         );
         assert!(lines_ov_closed.len() > lines_ov_open.len());

@@ -10,6 +10,7 @@ mod palette;
 mod panels;
 mod profile;
 mod profile_dxf;
+mod profile_rpc;
 mod rpc_actions;
 mod rpc_export;
 mod rpc_handlers;
@@ -33,7 +34,7 @@ use pcc_core::{
     NarrowAiConfig, PointCloud, PointMeasurement, ProcessedRunRecord, QaQueue, QaStatus,
 };
 use pcc_render::{ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, SliceBox};
-use profile::{InFlightProfile, ProfileCacheKey, ProfileSample};
+use profile::{InFlightProfile, ProfileCacheKey, ProfileSample, ProfileSectionState};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -96,6 +97,7 @@ struct PccApp {
     profile_step: f32,
     profile_sync_3d: bool,
     profile_measure: profile_dxf::ProfileMeasureState,
+    section: ProfileSectionState,
     show_qa: bool,
     qa_queue: QaQueue,
     qa_status_filter: QaStatusFilter,
@@ -272,6 +274,7 @@ impl PccApp {
             profile_step: 5.0,
             profile_sync_3d: false,
             profile_measure: Default::default(),
+            section: ProfileSectionState::default(),
             show_qa: true,
             qa_queue,
             qa_status_filter: QaStatusFilter::All,
@@ -638,6 +641,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         profile_step: 5.0,
         profile_sync_3d: false,
         profile_measure: Default::default(),
+        section: ProfileSectionState::default(),
         show_qa: true,
         qa_queue: QaQueue::demo_corridor_flags(),
         qa_status_filter: QaStatusFilter::All,

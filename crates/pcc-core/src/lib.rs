@@ -24,6 +24,7 @@ pub mod nilabs_batch;
 pub mod nilabs_extract;
 pub mod nilm;
 pub mod qa;
+pub mod section;
 pub mod sensor_profile;
 pub mod sor;
 pub mod topo_head;
@@ -134,6 +135,7 @@ pub use nilm::{
     NILM_NONCE_LEN, NILM_TAG_LEN,
 };
 pub use qa::{ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+pub use section::{normalize_azimuth_deg, SectionAlignment};
 pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
     detect_sensor_profile_scene, inspect_intensity_continuity, ResolvedProfile, SensorProfile,

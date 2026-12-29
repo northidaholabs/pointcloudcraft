@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 26, "expected exactly 26 MCP tools");
+    assert_eq!(tools.len(), 27, "expected exactly 27 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -164,6 +164,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_load_overlay",
         "pcc_measure",
         "pcc_draft_polyline",
+        "pcc_profile_section",
         "pcc_save_workspace",
         "pcc_load_workspace",
         "pcc_review_feature",
@@ -1247,4 +1248,48 @@ fn cli_export_empty_doc_without_dxf_errors() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_profile_section_tool_routes_and_fails_closed_without_live_window() {
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }).to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pcc_profile_section",
+                "arguments": {
+                    "coord_space": "world",
+                    "p1": [500000.0, 4500000.0],
+                    "p2": [500010.0, 4500010.0],
+                    "depth": 3.0
+                }
+            }
+        })
+        .to_string(),
+    ];
+    let resps = run_mcp_session(&reqs, &[]);
+    assert_eq!(resps.len(), 3);
+    let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "pcc_profile_section")
+        .expect("pcc_profile_section tool");
+    assert!(tool["description"]
+        .as_str()
+        .unwrap_or("")
+        .contains("coord_space"));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["coord_space"]["enum"],
+        json!(["world", "local"])
+    );
+    assert_eq!(resps[2]["id"], 3);
+    assert_eq!(resps[2]["result"]["isError"], json!(true));
+    let msg = resps[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!msg.trim().is_empty());
 }
