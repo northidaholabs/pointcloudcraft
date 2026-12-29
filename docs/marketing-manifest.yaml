@@ -114,3 +114,12 @@ features:
     required_terms:
       - "\\.e57|E57"
       - "multi-scan|ASTM"
+
+  - id: "gui_workspace_dxf_drop"
+    pr: "#64"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "\\.pcc\\.json|workspace"
+      - "drag-and-drop|DXF overlay"
