@@ -401,27 +401,19 @@ impl PccApp {
     ) {
         theme::card_frame(Some(theme::BORDER_CYAN_ACTIVE)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 6.0;
+            ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Reclassify:")
                         .small()
                         .color(theme::TEXT_MUTED),
                 );
-                for &lyr in POINT_ASSET_LAYERS {
-                    if ui
-                        .add(theme::pill_button(lyr, active_flag.layer == lyr))
-                        .clicked()
-                        && active_flag.layer != lyr
-                    {
-                        if let Err(e) = self.reclassify_active_qa_flag(lyr) {
-                            self.status_msg = format!("Edit error: {}", e);
-                        }
-                    }
-                }
                 let mut picked_lyr: Option<String> = None;
                 egui::ComboBox::from_id_salt("pcc_qa_reclass_combo")
                     .selected_text(&active_flag.layer)
-                    .width(100.0)
+                    .width(120.0)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for &lyr in QA_RECLASSIFY_LAYERS {
                             if ui.selectable_label(active_flag.layer == lyr, lyr).clicked()
@@ -437,10 +429,23 @@ impl PccApp {
                     }
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                for &lyr in POINT_ASSET_LAYERS {
+                    if ui
+                        .add(theme::pill_button(lyr, active_flag.layer == lyr))
+                        .clicked()
+                        && active_flag.layer != lyr
+                    {
+                        if let Err(e) = self.reclassify_active_qa_flag(lyr) {
+                            self.status_msg = format!("Edit error: {}", e);
+                        }
+                    }
+                }
+            });
             ui.add_space(3.0);
             self.draw_nudge_controls_row(ui, MovePickTarget::QaFlag(active_idx));
             let step = self.inline_edit.nudge_step_m;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (lbl, d) in [
                     ("-X", [-step, 0.0, 0.0]),
                     ("+X", [step, 0.0, 0.0]),
@@ -1190,5 +1195,133 @@ mod tests {
         let (list_h, mod_h) = qa_flags_layout_heights(100.0, false, true);
         assert_eq!(mod_h, None);
         assert!((list_h - (100.0 - QA_FLAGS_VERIFY_ROW_RESERVE)).abs() < 1e-4);
+    }
+
+    fn measure_qa_panel_layout(
+        app: &mut PccApp,
+        size: [f32; 2],
+    ) -> (
+        f32,
+        f32,
+        f32,
+        std::collections::BTreeMap<String, egui::accesskit::Rect>,
+    ) {
+        let ctx = egui::Context::default();
+        crate::theme::apply_spatial_studio_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut qa_panel_top = 0.0;
+        let mut qa_panel_bottom = size[1];
+        let mut qa_panel_left = size[0] - 296.0;
+        let mut qa_panel_width = 0.0;
+        let mut last_update = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(size[0], size[1]),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                app.draw_top_bar(ctx);
+                app.draw_status_bar(ctx);
+                app.draw_profile_panel(ctx);
+                app.draw_slicer_panel(ctx);
+                let avail_before = ctx.available_rect();
+                qa_panel_top = avail_before.top();
+                qa_panel_bottom = avail_before.bottom();
+                app.draw_review_panel(ctx);
+                let avail_after = ctx.available_rect();
+                qa_panel_left = avail_after.right();
+                qa_panel_width = avail_before.right() - avail_after.right();
+            });
+            last_update = out.platform_output.accesskit_update;
+        }
+        let update =
+            last_update.expect("accesskit_update should be emitted when accesskit is enabled");
+        let mut buttons = std::collections::BTreeMap::new();
+        for (_id, node) in update.nodes {
+            if node.role() == egui::accesskit::Role::Button {
+                if let (Some(label), Some(bounds)) = (node.label(), node.bounds()) {
+                    if bounds.x0 as f32 >= qa_panel_left - 1.0 && bounds.y0 as f32 >= qa_panel_top {
+                        buttons.insert(label.to_string(), bounds);
+                    }
+                }
+            }
+        }
+        (qa_panel_width, qa_panel_left, qa_panel_bottom, buttons)
+    }
+
+    #[test]
+    fn qa_modify_card_keeps_right_panel_width_unchanged() {
+        let mut app = test_app(false);
+        assert!(app.show_qa);
+        assert_eq!(app.review_tab, ReviewTab::QaFlags);
+
+        let (closed_w, _, _, _) = measure_qa_panel_layout(&mut app, [1600.0, 900.0]);
+        assert!(
+            (closed_w - 296.0).abs() <= 2.0,
+            "expected closed QA panel width ~296px, got {closed_w}"
+        );
+
+        app.inline_edit.modify_open = true;
+        let (open_w, open_left, open_bottom, open_buttons) =
+            measure_qa_panel_layout(&mut app, [1600.0, 900.0]);
+        assert!(
+            (open_w - closed_w).abs() <= 1.0,
+            "opening Modify (E) changed QA panel width from {closed_w} to {open_w}"
+        );
+        assert!(
+            open_w <= 298.0,
+            "expected open QA panel width <= 298px at 1600x900, got {open_w}"
+        );
+        for label in [
+            "POLE",
+            "SIGN",
+            "SIGNAL",
+            "Pick on Cloud",
+            "0.05m",
+            "0.10m",
+            "0.25m",
+            "-X",
+            "+X",
+            "-Y",
+            "+Y",
+            "-Z",
+            "+Z",
+        ] {
+            let rect = open_buttons.get(label).unwrap_or_else(|| {
+                panic!(
+                    "expected Modify button {label:?} in right panel at 1600x900; got {:?}",
+                    open_buttons.keys().collect::<Vec<_>>()
+                )
+            });
+            assert!(
+                rect.x0 as f32 >= open_left - 1.0
+                    && rect.x1 as f32 <= 1600.0
+                    && rect.y1 as f32 <= open_bottom,
+                "button {label:?} bounds {:?} fell outside right panel [{open_left}..=1600.0, bottom {open_bottom}]",
+                rect
+            );
+        }
+
+        let active_idx = app.qa_queue.active_index;
+        app.qa_queue.flags[active_idx].layer = "PAVEMENT_EDGE".into();
+        app.inline_edit.pick_move_target = Some(MovePickTarget::QaFlag(active_idx));
+        let (long_w, _, _, long_buttons) = measure_qa_panel_layout(&mut app, [1600.0, 900.0]);
+        assert!(
+            long_w <= 298.0,
+            "expected open QA panel width <= 298px with long layer and Click Cloud…, got {long_w}"
+        );
+        assert!(
+            long_buttons.contains_key("Click Cloud…"),
+            "expected Click Cloud… button when pick_move_target is active"
+        );
+
+        let (compact_w, _, _, _) = measure_qa_panel_layout(&mut app, [1280.0, 720.0]);
+        assert!(
+            compact_w <= 298.0,
+            "expected open QA panel width <= 298px at 1280x720, got {compact_w}"
+        );
     }
 }
