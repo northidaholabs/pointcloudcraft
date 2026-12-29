@@ -299,6 +299,7 @@ impl PccApp {
             self.measure_mode = false;
             self.draft_mode = false;
             self.drop_point_mode = false;
+            self.inline_edit.clear_active_tools();
             self.status_msg = format!(
                 "Fence mode ON (X) · Click vertices in 3D, Enter to reclassify -> {}, Esc to clear",
                 target_class_status_label(self.fence.target_class)
