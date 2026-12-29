@@ -752,25 +752,19 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
             let params = req["params"].clone();
             let closed = params["closed"].as_bool().unwrap_or(false);
             let verts = params["vertices"].as_array().cloned().unwrap_or_default();
-            let resp = if closed && verts.len() < 3 {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "error": { "code": -32602, "message": "closed polygon requires at least 3 vertices" }
-                })
-            } else {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "result": {
-                        "added": true,
-                        "layer": params["layer"],
-                        "closed": closed,
-                        "vertex_count": verts.len(),
-                        "drafted_count": 1
-                    }
-                })
-            };
+            // Mock control socket only verifies wire forwarding (real <3 vertex validation
+            // is tested directly against pcc-ui's handle_rpc_draft in rpc_actions.rs).
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "added": true,
+                    "layer": params["layer"],
+                    "closed": closed,
+                    "vertex_count": verts.len(),
+                    "drafted_count": captured.len() + 1
+                }
+            });
             captured.push(params);
             writeln!(writer, "{}", resp).expect("write rpc resp");
             writer.flush().expect("flush rpc resp");
@@ -839,12 +833,15 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
         .map(|l| serde_json::from_str(l).expect("parse mcp resp"))
         .collect();
     assert_eq!(resps.len(), 2);
-    assert_eq!(resps[0]["result"]["isError"], json!(true));
-    assert!(resps[0]["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("")
-        .contains("3 vertices"));
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["closed"], true);
+    assert_eq!(captured[0]["layer"], "BUILDING_PAD");
+    assert_eq!(captured[0]["vertices"].as_array().map(Vec::len), Some(2));
+    assert_eq!(captured[1]["closed"], true);
+    assert_eq!(captured[1]["layer"], "BUILDING_PAD");
+    assert_eq!(captured[1]["vertices"].as_array().map(Vec::len), Some(3));
 
+    assert!(resps[0]["result"]["isError"].is_null());
     assert!(resps[1]["result"]["isError"].is_null());
     let payload: Value =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -852,5 +849,4 @@ fn mcp_draft_polyline_closed_polygon_forwards_closed_flag_over_wire() {
     assert_eq!(payload["closed"], true);
     assert_eq!(payload["layer"], "BUILDING_PAD");
     assert_eq!(payload["vertex_count"], 3);
-    assert_eq!(captured[1]["closed"], true);
 }

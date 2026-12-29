@@ -791,3 +791,65 @@ impl PccApp {
         ok(res)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::test_app;
+    use serde_json::json;
+
+    #[test]
+    fn handle_rpc_draft_rejects_short_closed_polygon_and_accepts_valid_polygon() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+
+        // < 3 vertices with closed=true must be rejected by real RPC handler without mutating state.
+        let short = app
+            .handle_rpc_draft(
+                json!(1),
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z]],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(short["error"]["code"], -32602);
+        assert!(short["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("3 vertices"));
+        assert!(app.drafted_polylines.is_empty());
+
+        // Non-boolean closed flag must be rejected.
+        let bad_bool = app
+            .handle_rpc_draft(
+                json!(2),
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z], [o.x + 10.0, o.y + 5.0, o.z]],
+                    "closed": "true"
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_bool["error"]["code"], -32602);
+        assert!(app.drafted_polylines.is_empty());
+
+        // Valid >= 3 vertex closed polygon succeeds with closed=true and 2D shoelace area.
+        let ok = app
+            .handle_rpc_draft(
+                json!(3),
+                &json!({
+                    "layer": "BUILDING_PAD",
+                    "vertices": [[o.x, o.y, o.z], [o.x + 10.0, o.y, o.z], [o.x + 10.0, o.y + 5.0, o.z]],
+                    "closed": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"]["added"], true);
+        assert_eq!(ok["result"]["closed"], true);
+        assert_eq!(ok["result"]["vertex_count"], 3);
+        assert!((ok["result"]["area_2d"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+        assert_eq!(app.drafted_polylines.len(), 1);
+        assert!(app.drafted_polylines[0].closed);
+    }
+}

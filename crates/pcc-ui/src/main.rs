@@ -505,16 +505,7 @@ impl eframe::App for PccApp {
         if toggle_copilot {
             self.show_copilot = !self.show_copilot;
         }
-        if !self.show_palette && !wants_kb {
-            if do_undo {
-                self.undo();
-            } else if do_redo {
-                self.redo();
-            }
-            for k in pressed_keys {
-                self.handle_unmodified_key(k, modifiers);
-            }
-        }
+        self.dispatch_global_shortcuts(wants_kb, do_undo, do_redo, &pressed_keys, modifiers);
 
         // Modern Top HUD Bar: Brand + Workflow Stepper + Rerun-style Panel Toggles
         self.draw_top_bar(ctx);

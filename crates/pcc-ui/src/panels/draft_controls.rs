@@ -15,20 +15,28 @@ pub(crate) fn draft_min_vertices(closed: bool) -> usize {
 pub(crate) fn merged_layer_options(defaults: &[&str], custom: &[String]) -> Vec<String> {
     let mut out: Vec<String> = defaults.iter().map(|s| (*s).to_string()).collect();
     for layer in custom {
-        if !out.iter().any(|existing| existing == layer) {
-            out.push(layer.clone());
+        let norm = layer.to_ascii_uppercase();
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&norm))
+        {
+            out.push(norm);
         }
     }
     out
 }
 
 pub(crate) fn validate_custom_layers(layers: &[String]) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for layer in layers {
         validate_layer_name(layer)
             .map_err(|e| format!("Invalid custom layer {:?}: {}", layer, e))?;
-        if !out.iter().any(|existing: &String| existing == layer) {
-            out.push(layer.clone());
+        let norm = layer.to_ascii_uppercase();
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&norm))
+        {
+            out.push(norm);
         }
     }
     Ok(out)
@@ -52,19 +60,32 @@ impl PccApp {
             "Invalid R12 layer name: use 1-31 ASCII letters, digits, '_', '-', or '$' (no spaces)"
                 .to_string()
         })?;
-        let name = trimmed.to_string();
-        let is_default = DRAFT_LAYERS.contains(&trimmed) || DROP_POINT_LAYERS.contains(&trimmed);
-        if !is_default && !self.custom_layers.iter().any(|l| l == trimmed) {
-            self.custom_layers.push(name.clone());
-        }
-        if assign_to_drop_point {
-            self.drop_point_layer = name.clone();
+        let name = trimmed.to_ascii_uppercase();
+        let default_match = DRAFT_LAYERS
+            .iter()
+            .chain(DROP_POINT_LAYERS.iter())
+            .copied()
+            .find(|d| d.eq_ignore_ascii_case(&name));
+        let selected = if let Some(def) = default_match {
+            def.to_string()
         } else {
-            self.draft_layer = name.clone();
+            if !self
+                .custom_layers
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(&name))
+            {
+                self.custom_layers.push(name.clone());
+            }
+            name
+        };
+        if assign_to_drop_point {
+            self.drop_point_layer = selected.clone();
+        } else {
+            self.draft_layer = selected.clone();
         }
         self.custom_layer_input.clear();
-        self.status_msg = format!("Selected custom layer {}", name);
-        Ok(name)
+        self.status_msg = format!("Selected custom layer {}", selected);
+        Ok(selected)
     }
 
     pub(crate) fn finish_active_draft(&mut self) -> bool {
@@ -180,11 +201,10 @@ impl PccApp {
             });
         self.draw_custom_layer_adder(ui, false);
         if ui
-            .add(theme::pill_button("Close Polygon (C)", self.draft_closed))
+            .checkbox(&mut self.draft_closed, "Close (C)")
             .on_hover_text("Toggle closed polygon drafting (C); requires >= 3 vertices")
-            .clicked()
+            .changed()
         {
-            self.draft_closed = !self.draft_closed;
             self.refresh_lines();
             self.status_msg = if self.draft_closed {
                 "Closed polygon mode ON (requires >= 3 vertices)".into()
@@ -192,23 +212,25 @@ impl PccApp {
                 "Open polyline mode ON (requires >= 2 vertices)".into()
             };
         }
-        let min_verts = draft_min_vertices(self.draft_closed);
-        let finish_label = if self.draft_closed {
-            "Finish Polygon"
-        } else {
-            "Finish"
-        };
-        let finish_tip = if self.draft_closed {
-            "Finish closed polygon (Enter; requires >= 3 vertices)"
-        } else {
-            "Finish current polyline (Enter)"
-        };
-        if ui
+        if self.draft_closed {
+            if self.draft_active.len() >= draft_min_vertices(true)
+                && ui
+                    .add(theme::accent_button(
+                        "Close Polygon",
+                        theme::EMERALD_SOLID,
+                        theme::TEXT_PRIMARY,
+                    ))
+                    .on_hover_text("Finish closed polygon (Enter; requires >= 3 vertices)")
+                    .clicked()
+            {
+                self.finish_active_draft();
+            }
+        } else if ui
             .add_enabled(
-                self.draft_active.len() >= min_verts,
-                theme::accent_button(finish_label, theme::EMERALD_SOLID, theme::TEXT_PRIMARY),
+                self.draft_active.len() >= draft_min_vertices(false),
+                theme::accent_button("Finish", theme::EMERALD_SOLID, theme::TEXT_PRIMARY),
             )
-            .on_hover_text(finish_tip)
+            .on_hover_text("Finish current polyline (Enter)")
             .clicked()
         {
             self.finish_active_draft();
@@ -280,24 +302,46 @@ mod tests {
         assert!(app.add_custom_layer("   ", false).is_err());
         assert!(app.custom_layers.is_empty());
 
-        let added = app.add_custom_layer("BUILDING_PAD", false).unwrap();
+        // Adding a lowercase built-in default selects uppercase canonical name without adding custom entry.
+        let curb = app.add_custom_layer("curb", false).unwrap();
+        assert_eq!(curb, "CURB");
+        assert_eq!(app.draft_layer, "CURB");
+        assert!(app.custom_layers.is_empty());
+
+        // Case-insensitive custom layer dedup normalizes to ASCII uppercase.
+        let added = app.add_custom_layer("building_pad", false).unwrap();
         assert_eq!(added, "BUILDING_PAD");
         assert_eq!(app.draft_layer, "BUILDING_PAD");
         assert_eq!(app.custom_layers, vec!["BUILDING_PAD".to_string()]);
 
-        // Re-adding the same custom layer selects it without duplicating.
+        // Re-adding the same custom layer in uppercase selects it without duplicating.
         app.add_custom_layer("BUILDING_PAD", true).unwrap();
         assert_eq!(app.drop_point_layer, "BUILDING_PAD");
         assert_eq!(app.custom_layers.len(), 1);
 
-        // Adding a built-in default selects it without adding a duplicate to custom_layers.
-        app.add_custom_layer("CURB", false).unwrap();
-        assert_eq!(app.draft_layer, "CURB");
-        assert_eq!(app.custom_layers.len(), 1);
-
-        let merged = merged_layer_options(DRAFT_LAYERS, &app.custom_layers);
+        // merged_layer_options and validate_custom_layers also normalize and dedup case-insensitively.
+        let merged = merged_layer_options(
+            DRAFT_LAYERS,
+            &["curb".into(), "building_pad".into(), "BUILDING_PAD".into()],
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|l| l.eq_ignore_ascii_case("CURB"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|l| l.eq_ignore_ascii_case("BUILDING_PAD"))
+                .count(),
+            1
+        );
         assert!(merged.contains(&"BUILDING_PAD".to_string()));
-        assert!(merged.contains(&"CURB".to_string()));
+        let validated =
+            validate_custom_layers(&["building_pad".into(), "BUILDING_PAD".into()]).unwrap();
+        assert_eq!(validated, vec!["BUILDING_PAD".to_string()]);
     }
 
     #[test]

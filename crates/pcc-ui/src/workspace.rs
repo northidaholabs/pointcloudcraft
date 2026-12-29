@@ -747,6 +747,7 @@ impl PccApp {
         self.active_feature_id = None;
         self.draft_active.clear();
         self.inline_edit.clear_active_tools();
+        self.draft_closed = false;
         self.refresh_lines();
         Ok(ws)
     }
@@ -1272,7 +1273,9 @@ mod tests {
         assert!(ws.custom_layers.is_empty());
         let mut app = test_app(false);
         app.custom_layers = vec!["OLD".into()];
+        app.draft_closed = true;
         app.apply_workspace_state(ws).unwrap();
         assert!(app.custom_layers.is_empty());
+        assert!(!app.draft_closed);
     }
 }
