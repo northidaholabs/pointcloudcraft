@@ -1,6 +1,7 @@
 mod adapt_bridge;
 mod ai_bridge;
 mod control_server;
+mod file_actions;
 mod inventory_bridge;
 mod loaders;
 mod native_bridge;
@@ -163,6 +164,7 @@ struct PccApp {
     control_rx: Option<Receiver<ControlEnvelope>>,
     pick_file_rx: Option<Receiver<Option<PathBuf>>>,
     save_file_rx: Option<Receiver<Option<PathBuf>>>,
+    file_dialogs: file_actions::FileDialogState,
     loading: Option<InFlightLoad>,
     tiles: loaders::MultiTileState,
     export_rx: Option<Receiver<Result<String, String>>>,
@@ -349,6 +351,7 @@ impl PccApp {
             control_rx,
             pick_file_rx: None,
             save_file_rx: None,
+            file_dialogs: file_actions::FileDialogState::default(),
             loading: None,
             tiles: loaders::MultiTileState::default(),
             export_rx: None,
@@ -375,6 +378,7 @@ impl eframe::App for PccApp {
         }
 
         self.poll_file_dialogs();
+        self.poll_workspace_and_dxf_dialogs();
         self.poll_background_load();
         self.poll_background_export();
         self.poll_background_profile();
@@ -385,12 +389,22 @@ impl eframe::App for PccApp {
         self.poll_x9_scanner();
         self.poll_control_requests(ctx);
 
-        // Drag-and-drop .las/.laz directly onto the window
         let (dropped, hovering_files) =
             ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
         if !dropped.is_empty() {
-            self.handle_dropped_cloud_files(&dropped);
+            let readable_paths: Vec<_> = dropped.iter().filter_map(|f| f.path.as_ref()).collect();
+            if readable_paths.len() > 1
+                && readable_paths.iter().all(|p| {
+                    file_actions::classify_dropped_path(p)
+                        == file_actions::DroppedFileKind::PointCloud
+                })
+            {
+                self.handle_dropped_cloud_files(&dropped);
+            } else {
+                self.handle_dropped_files(&dropped);
+            }
         }
+        self.handle_file_shortcuts(ctx);
 
         // Handle live RPC screenshot capture (`pcc.screenshot`) without closing the window.
         if self.rpc_screenshot_reply.is_some() {
@@ -705,6 +719,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         control_rx: None,
         pick_file_rx: None,
         save_file_rx: None,
+        file_dialogs: file_actions::FileDialogState::default(),
         loading: None,
         tiles: loaders::MultiTileState::default(),
         export_rx: None,

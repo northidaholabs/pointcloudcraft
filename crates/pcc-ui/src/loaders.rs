@@ -632,6 +632,7 @@ impl PccApp {
             || self.export_rx.is_some()
             || self.pick_file_rx.is_some()
             || self.save_file_rx.is_some()
+            || self.file_dialogs.has_bg_work()
             || self.profile_inflight.is_some()
             || self.copilot_rx.is_some()
             || self.narrow_ai_rx.is_some()

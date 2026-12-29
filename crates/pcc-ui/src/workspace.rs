@@ -650,7 +650,7 @@ impl PccApp {
         if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
             return Err("Invalid workspace path".into());
         }
-        if !s.ends_with(".pcc.json") {
+        if !s.to_ascii_lowercase().ends_with(".pcc.json") {
             return Err("Workspace path must end with .pcc.json".into());
         }
         if let Ok(meta) = std::fs::symlink_metadata(path) {

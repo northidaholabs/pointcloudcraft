@@ -46,6 +46,9 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "filter:sor",
     "fit",
     "export dxf",
+    "open dxf",
+    "save workspace",
+    "load workspace",
 ];
 
 /// Return filtered palette commands in the exact order shown in the UI and executed by Enter:
@@ -222,6 +225,12 @@ impl PccApp {
         let c = cmd.trim().to_ascii_lowercase();
         if c == "open" {
             self.open_file_dialog_async();
+        } else if c == "open dxf" {
+            self.open_dxf_overlay_dialog_async();
+        } else if c == "save workspace" {
+            self.save_workspace_dialog_async();
+        } else if c == "load workspace" {
+            self.load_workspace_dialog_async();
         } else if c == "demo" {
             self.tiles.reset();
             let demo = PointCloud::demo_corridor();
@@ -430,5 +439,31 @@ mod tests {
             pcc_render::IntensityColormap::Grayscale
         );
         assert!(!app.practitioner_fx.hide_sor_outliers);
+    }
+
+    #[test]
+    fn palette_exposes_and_dispatches_workspace_and_dxf_commands() {
+        for cmd in ["save workspace", "load workspace", "open dxf"] {
+            assert!(PALETTE_COMMANDS.contains(&cmd), "missing {cmd}");
+            assert_eq!(resolve_palette_enter(cmd), cmd);
+        }
+
+        let mut app = test_app(false);
+        let (_tx1, rx1) = std::sync::mpsc::channel();
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        let (_tx3, rx3) = std::sync::mpsc::channel();
+        app.file_dialogs.save_workspace_rx = Some(rx1);
+        app.file_dialogs.load_workspace_rx = Some(rx2);
+        app.file_dialogs.open_dxf_rx = Some(rx3);
+
+        for cmd in ["save workspace", "load workspace", "open dxf"] {
+            app.status_msg.clear();
+            app.execute_command(cmd);
+            assert!(
+                !app.status_msg.contains("Unknown command"),
+                "{cmd} was not handled: {}",
+                app.status_msg
+            );
+        }
     }
 }
