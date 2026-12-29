@@ -1,0 +1,748 @@
+use crate::theme;
+use crate::viewport::format_top_bar_cloud_badge;
+use crate::PccApp;
+use eframe::egui;
+use pcc_core::{
+    convert_scale_factor, parse_linear_unit, validate_crs_label, CrsInfo, LinearUnit,
+    ERR_INVALID_CRS_LABEL, ERR_INVALID_EXPORT_UNITS, ERR_INVALID_SOURCE_UNITS,
+    ERR_MISSING_SOURCE_UNITS_PARAM,
+};
+use serde_json::{json, Value};
+use std::time::Instant;
+
+/// Non-mutating CRS and linear-unit override state.
+///
+/// The original cloud header [`CrsInfo`] is preserved in `base_crs` so clearing an override
+/// always restores the exact header metadata without touching raw point data or files on disk.
+#[derive(Debug, Clone)]
+pub(crate) struct UnitsState {
+    pub(crate) show_popover: bool,
+    pub(crate) unit_override: Option<LinearUnit>,
+    pub(crate) export_unit: Option<LinearUnit>,
+    pub(crate) crs_label_override: Option<String>,
+    pub(crate) crs_label_draft: String,
+    pub(crate) label_error: Option<String>,
+    pub(crate) base_crs: CrsInfo,
+}
+
+impl UnitsState {
+    pub(crate) fn new(base_crs: &CrsInfo) -> Self {
+        Self {
+            show_popover: false,
+            unit_override: None,
+            export_unit: None,
+            crs_label_override: None,
+            crs_label_draft: String::new(),
+            label_error: None,
+            base_crs: base_crs.clone(),
+        }
+    }
+
+    pub(crate) fn reset_for_cloud(&mut self, base_crs: CrsInfo) {
+        *self = Self::new(&base_crs);
+    }
+
+    pub(crate) fn effective_source_unit(&self) -> Option<LinearUnit> {
+        self.unit_override
+            .or_else(|| LinearUnit::from_crs_units_opt(&self.base_crs.units))
+    }
+
+    pub(crate) fn has_override(&self) -> bool {
+        self.unit_override.is_some()
+            || self.export_unit.is_some()
+            || self.crs_label_override.is_some()
+    }
+
+    pub(crate) fn effective_crs(&self) -> CrsInfo {
+        let mut crs = self.base_crs.clone();
+        if let Some(u) = self.unit_override {
+            crs.units = u.short_unit().to_string();
+        }
+        if let Some(lbl) = &self.crs_label_override {
+            crs.label = lbl.clone();
+        }
+        crs
+    }
+
+    pub(crate) fn export_scale_factor(&self) -> Option<f64> {
+        match (self.effective_source_unit(), self.export_unit) {
+            (Some(src), Some(dst)) => Some(convert_scale_factor(src, dst)),
+            (_, None) => Some(1.0),
+            (None, Some(_)) => None,
+        }
+    }
+}
+
+impl PccApp {
+    pub(crate) fn reset_units_for_new_cloud(&mut self, base_crs: CrsInfo) {
+        self.units.reset_for_cloud(base_crs);
+    }
+
+    pub(crate) fn apply_unit_settings(
+        &mut self,
+        unit_override: Option<LinearUnit>,
+        export_unit: Option<LinearUnit>,
+        crs_label_override: Option<String>,
+    ) {
+        self.units.unit_override = unit_override;
+        self.units.export_unit = export_unit;
+        self.units.crs_label_draft = crs_label_override.clone().unwrap_or_default();
+        self.units.crs_label_override = crs_label_override;
+        self.units.label_error = None;
+        self.cloud.crs = self.units.effective_crs();
+    }
+
+    pub(crate) fn validate_workspace_crs_label(
+        label: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        Ok(label
+            .map(validate_crs_label)
+            .transpose()
+            .map_err(|e| format!("Invalid workspace CRS label: {}", e))?
+            .filter(|s| !s.is_empty()))
+    }
+
+    pub(crate) fn save_workspace_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        Self::validate_workspace_path(path)?;
+        let ws = crate::workspace::WorkspaceState {
+            version: 1,
+            source_path: self.cloud.source_path.clone(),
+            camera_target: self.camera.target.to_array(),
+            camera_distance: self.camera.distance,
+            camera_yaw: self.camera.yaw,
+            camera_pitch: self.camera.pitch,
+            class_mask: self.class_mask,
+            show_grid: self.show_grid,
+            overlay_hidden_layers: self.overlay_hidden_layers.clone(),
+            qa_queue: self.qa_queue.clone(),
+            drafted_polylines: self.drafted_polylines.clone(),
+            added_points: self.added_points.clone(),
+            feature_reviews: self.feature_reviews.clone(),
+            custom_layers: self.custom_layers.clone(),
+            unit_override: self.units.unit_override,
+            export_unit: self.units.export_unit,
+            crs_label_override: self.units.crs_label_override.clone(),
+        };
+        let body = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
+        pcc_core::write_file_atomic(path, body.as_bytes())
+            .map_err(|e| format!("Failed to write workspace: {}", e))
+    }
+
+    pub(crate) fn insert_units_state(&self, state: &mut Value) {
+        if let Some(m) = state.as_object_mut() {
+            m.insert(
+                "unit_override".into(),
+                json!(self.units.unit_override.map(LinearUnit::canonical_token)),
+            );
+            m.insert(
+                "export_unit".into(),
+                json!(self.units.export_unit.map(LinearUnit::canonical_token)),
+            );
+            m.insert(
+                "crs_label_override".into(),
+                json!(self.units.crs_label_override),
+            );
+        }
+    }
+
+    pub(crate) fn draw_units_chip(&mut self, ui: &mut egui::Ui) {
+        let is_unknown = self.units.effective_source_unit().is_none();
+        let has_override = self.units.has_override();
+        let stroke_col = if self.units.show_popover {
+            theme::BORDER_CYAN_ACTIVE
+        } else if is_unknown || has_override {
+            theme::ACCENT_AMBER
+        } else {
+            theme::BORDER_HAIRLINE
+        };
+        let badge_col = if is_unknown || has_override {
+            theme::ACCENT_AMBER
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let mut badge_text = format_top_bar_cloud_badge(
+            self.cloud.points.len(),
+            &self.cloud.crs.label,
+            &self.cloud.crs.units,
+        );
+        if let Some(exp) = self.units.export_unit {
+            badge_text.push_str(&format!(" → {}", exp.short_unit()));
+        }
+        let resp = egui::Frame::NONE
+            .fill(if self.units.show_popover {
+                theme::INTERACTIVE_ACTIVE
+            } else {
+                theme::CARD_SURFACE
+            })
+            .stroke(egui::Stroke::new(1.0_f32, stroke_col))
+            .corner_radius(theme::RADIUS_PILL)
+            .inner_margin(egui::Margin::symmetric(9, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized(
+                        [
+                            130.0_f32.min(self.cloud.name.len() as f32 * 7.5 + 8.0),
+                            16.0,
+                        ],
+                        egui::Label::new(
+                            egui::RichText::new(&self.cloud.name)
+                                .small()
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.cloud.name);
+                    ui.label(egui::RichText::new(badge_text).small().color(badge_col));
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+        if resp
+            .on_hover_text(
+                "Click to override CRS label / source linear units or choose DXF export units (raw files are never modified)",
+            )
+            .clicked()
+        {
+            self.units.show_popover = !self.units.show_popover;
+            if self.units.show_popover {
+                self.units.crs_label_draft =
+                    self.units.crs_label_override.clone().unwrap_or_default();
+                self.units.label_error = None;
+            }
+        }
+    }
+
+    pub(crate) fn draw_units_popover(&mut self, ctx: &egui::Context) {
+        if !self.units.show_popover {
+            return;
+        }
+        let mut open = self.units.show_popover;
+        egui::Window::new("CRS & Linear Units")
+            .id(egui::Id::new("pcc_units_popover"))
+            .open(&mut open)
+            .order(theme::DIALOG_ORDER)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .anchor(egui::Align2::LEFT_TOP, [12.0, 74.0])
+            .frame(theme::modal_frame())
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Overrides interpretation only — raw source files are never modified.")
+                        .small()
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Header CRS: {} ({})",
+                        self.units.base_crs.label, self.units.base_crs.units
+                    ))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                let src_selected = match self.units.unit_override {
+                    None => format!("Auto (header: {})", self.units.base_crs.units),
+                    Some(u) => format!("{} (override)", u.label()),
+                };
+                let mut next_src = self.units.unit_override;
+                let mut src_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Source Units:");
+                    egui::ComboBox::from_id_salt("pcc_source_units_combo")
+                        .selected_text(src_selected)
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            let header_lbl =
+                                format!("Auto (header: {})", self.units.base_crs.units);
+                            if ui
+                                .selectable_value(&mut next_src, None, header_lbl)
+                                .changed()
+                            {
+                                src_changed = true;
+                            }
+                            for u in LinearUnit::ALL {
+                                if ui
+                                    .selectable_value(&mut next_src, Some(u), u.label())
+                                    .changed()
+                                {
+                                    src_changed = true;
+                                }
+                            }
+                        });
+                });
+                if src_changed {
+                    self.apply_unit_settings(
+                        next_src,
+                        self.units.export_unit,
+                        self.units.crs_label_override.clone(),
+                    );
+                    self.status_msg = format!(
+                        "Source units set to {} (raw file unchanged)",
+                        self.cloud.crs.units
+                    );
+                }
+
+                ui.add_space(4.0);
+                let exp_selected = match self.units.export_unit {
+                    None => "Same as source".to_string(),
+                    Some(u) => u.label().to_string(),
+                };
+                let mut next_exp = self.units.export_unit;
+                let mut exp_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("DXF Export Units:");
+                    egui::ComboBox::from_id_salt("pcc_export_units_combo")
+                        .selected_text(exp_selected)
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut next_exp, None, "Same as source")
+                                .changed()
+                            {
+                                exp_changed = true;
+                            }
+                            for u in LinearUnit::ALL {
+                                if ui
+                                    .selectable_value(&mut next_exp, Some(u), u.label())
+                                    .changed()
+                                {
+                                    exp_changed = true;
+                                }
+                            }
+                        });
+                });
+                if exp_changed {
+                    self.units.export_unit = next_exp;
+                    self.status_msg = match next_exp {
+                        Some(u) => format!("DXF export units set to {}", u.label()),
+                        None => "DXF export units set to match source".into(),
+                    };
+                }
+
+                if let Some(exp) = self.units.export_unit {
+                    match self.units.effective_source_unit() {
+                        Some(src) if src != exp => {
+                            let f = convert_scale_factor(src, exp);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Export scale: {} → {} (×{:.10})",
+                                    src.short_unit(),
+                                    exp.short_unit(),
+                                    f
+                                ))
+                                .small()
+                                .color(theme::ACCENT_CYAN),
+                            );
+                        }
+                        Some(_) => {
+                            ui.label(
+                                egui::RichText::new("Export scale: 1.0 (no conversion)")
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Set a Source Units override above before converting DXF export units.",
+                                )
+                                .small()
+                                .color(theme::ACCENT_AMBER),
+                            );
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("CRS Label Override (optional):").small());
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.units.crs_label_draft)
+                        .desired_width(310.0)
+                        .hint_text(&self.units.base_crs.label),
+                );
+                if let Some(err_msg) = &self.units.label_error {
+                    ui.label(
+                        egui::RichText::new(err_msg)
+                            .small()
+                            .color(theme::ACCENT_ROSE),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let apply_clicked = ui.add(theme::pill_button("Apply Label", true)).clicked();
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if apply_clicked || enter_pressed {
+                        match validate_crs_label(&self.units.crs_label_draft) {
+                            Ok(clean) => {
+                                let opt = (!clean.is_empty()).then_some(clean);
+                                self.apply_unit_settings(
+                                    self.units.unit_override,
+                                    self.units.export_unit,
+                                    opt,
+                                );
+                                self.status_msg =
+                                    format!("CRS label set to {}", self.cloud.crs.label);
+                            }
+                            Err(e) => {
+                                self.units.label_error = Some(e.to_string());
+                            }
+                        }
+                    }
+                    if ui
+                        .add(theme::pill_button("Reset All", false))
+                        .on_hover_text("Revert CRS label, source units, and export units to header defaults")
+                        .clicked()
+                    {
+                        self.apply_unit_settings(None, None, None);
+                        self.status_msg = "Reverted CRS & linear units to header defaults".into();
+                    }
+                });
+            });
+        self.units.show_popover = open;
+    }
+
+    pub(crate) fn handle_rpc_set_units(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let ok = |result: Value| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        };
+        let err = |code: i32, msg: &str| {
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }))
+        };
+
+        // Phase 1: Validate ALL parameters atomically before mutating state.
+        let new_source_override: Option<LinearUnit> = match params.get("source_units") {
+            None => return err(-32602, ERR_MISSING_SOURCE_UNITS_PARAM),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("header") {
+                    None
+                } else {
+                    match parse_linear_unit(t) {
+                        Ok(u) => Some(u),
+                        Err(_) => return err(-32602, ERR_INVALID_SOURCE_UNITS),
+                    }
+                }
+            }
+            Some(_) => return err(-32602, ERR_INVALID_SOURCE_UNITS),
+        };
+
+        let new_export_unit: Option<LinearUnit> = match params.get("export_units") {
+            None => self.units.export_unit,
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("same") || t.eq_ignore_ascii_case("source") {
+                    None
+                } else {
+                    match parse_linear_unit(t) {
+                        Ok(u) => Some(u),
+                        Err(_) => return err(-32602, ERR_INVALID_EXPORT_UNITS),
+                    }
+                }
+            }
+            Some(_) => return err(-32602, ERR_INVALID_EXPORT_UNITS),
+        };
+
+        let new_crs_label: Option<String> = match params.get("crs_label") {
+            None => self.units.crs_label_override.clone(),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => match validate_crs_label(s) {
+                Ok(clean) if clean.is_empty() => None,
+                Ok(clean) => Some(clean),
+                Err(_) => return err(-32602, ERR_INVALID_CRS_LABEL),
+            },
+            Some(_) => return err(-32602, ERR_INVALID_CRS_LABEL),
+        };
+
+        // Phase 2: Commit validated unit settings without mutating cloud points or source files.
+        self.apply_unit_settings(new_source_override, new_export_unit, new_crs_label);
+        let export_scale = self.units.export_scale_factor();
+        let src_token = self
+            .units
+            .effective_source_unit()
+            .map(LinearUnit::canonical_token);
+        let exp_token = self.units.export_unit.map(LinearUnit::canonical_token);
+
+        self.status_msg = format!(
+            "Updated CRS/units: {} ({}){}",
+            self.cloud.crs.label,
+            self.cloud.crs.units,
+            self.units
+                .export_unit
+                .map(|u| format!(" · export {}", u.short_unit()))
+                .unwrap_or_default()
+        );
+        self.agent_toast = Some((format!("Units: {}", self.cloud.crs.units), Instant::now()));
+
+        ok(json!({
+            "updated": true,
+            "source_units": src_token,
+            "source_units_overridden": self.units.unit_override.is_some(),
+            "export_units": exp_token,
+            "crs_label": self.cloud.crs.label,
+            "crs_label_overridden": self.units.crs_label_override.is_some(),
+            "export_scale_factor": export_scale,
+            "crs": self.cloud.crs,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+    use crate::workspace::WorkspaceState;
+    use pcc_core::{PointCloud, QaStatus, US_FT_TO_M};
+
+    #[test]
+    fn rpc_set_units_updates_state_clears_and_never_mutates_points() {
+        let mut app = test_app(false);
+        let orig_pt0 = app.cloud.points[0].pos;
+        let orig_header_label = app.cloud.crs.label.clone();
+        let orig_header_units = app.cloud.crs.units.clone();
+
+        let resp = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.set_units",
+                &json!({
+                    "source_units": "us_ft",
+                    "export_units": "meters",
+                    "crs_label": "NAD83 / Idaho West (ftUS)"
+                }),
+            )
+            .unwrap();
+        assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+        assert_eq!(resp["result"]["updated"], true);
+        assert_eq!(resp["result"]["source_units"], "us_ft");
+        assert_eq!(resp["result"]["source_units_overridden"], true);
+        assert_eq!(resp["result"]["export_units"], "meters");
+        assert_eq!(resp["result"]["crs_label"], "NAD83 / Idaho West (ftUS)");
+        assert_eq!(app.cloud.crs.units, "us-ft");
+        assert_eq!(app.cloud.crs.label, "NAD83 / Idaho West (ftUS)");
+        assert!(
+            (resp["result"]["export_scale_factor"].as_f64().unwrap() - US_FT_TO_M).abs() < 1e-12
+        );
+        // Raw point coordinates must remain completely untouched.
+        assert_eq!(app.cloud.points[0].pos, orig_pt0);
+
+        // pcc.state surfaces active overrides.
+        let state = app
+            .handle_control_rpc(json!(2), "pcc.state", &json!({}))
+            .unwrap();
+        assert_eq!(state["result"]["unit_override"], "us_ft");
+        assert_eq!(state["result"]["export_unit"], "meters");
+        assert_eq!(
+            state["result"]["crs_label_override"],
+            "NAD83 / Idaho West (ftUS)"
+        );
+
+        // Reset back to header values with auto/same/null.
+        let reset = app
+            .handle_control_rpc(
+                json!(3),
+                "pcc.set_units",
+                &json!({
+                    "source_units": "auto",
+                    "export_units": "same",
+                    "crs_label": null
+                }),
+            )
+            .unwrap();
+        assert_eq!(reset["result"]["source_units_overridden"], false);
+        assert!(reset["result"]["export_units"].is_null());
+        assert_eq!(app.cloud.crs.label, orig_header_label);
+        assert_eq!(app.cloud.crs.units, orig_header_units);
+    }
+
+    #[test]
+    fn rpc_set_units_rejects_invalid_inputs_atomically_with_shared_errors() {
+        let mut app = test_app(false);
+        app.handle_control_rpc(
+            json!(1),
+            "pcc.set_units",
+            &json!({
+                "source_units": "intl_ft",
+                "export_units": "meters",
+                "crs_label": "Keep Me"
+            }),
+        )
+        .unwrap();
+
+        let cases = [
+            (json!({}), ERR_MISSING_SOURCE_UNITS_PARAM),
+            (
+                json!({ "source_units": "furlongs" }),
+                ERR_INVALID_SOURCE_UNITS,
+            ),
+            (json!({ "source_units": 42 }), ERR_INVALID_SOURCE_UNITS),
+            (
+                json!({ "source_units": "meters", "export_units": "km" }),
+                ERR_INVALID_EXPORT_UNITS,
+            ),
+            (
+                json!({ "source_units": "meters", "crs_label": "bad\nlabel" }),
+                ERR_INVALID_CRS_LABEL,
+            ),
+        ];
+
+        for (params, expected_msg) in cases {
+            let resp = app
+                .handle_control_rpc(json!(9), "pcc.set_units", &params)
+                .unwrap();
+            assert_eq!(resp["error"]["code"], -32602);
+            assert_eq!(resp["error"]["message"], expected_msg);
+            // Existing state must stay unchanged on atomic rejection.
+            assert_eq!(app.units.unit_override, Some(LinearUnit::InternationalFeet));
+            assert_eq!(app.units.export_unit, Some(LinearUnit::Meters));
+            assert_eq!(app.units.crs_label_override.as_deref(), Some("Keep Me"));
+        }
+    }
+
+    #[test]
+    fn workspace_persists_units_is_backward_compatible_and_resets_on_new_cloud() {
+        let dir = std::env::temp_dir().join(format!("pcc_units_ws_test_{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws_path = dir.join("session.pcc.json");
+
+        let mut app = test_app(false);
+        app.apply_unit_settings(
+            Some(LinearUnit::UsSurveyFeet),
+            Some(LinearUnit::Meters),
+            Some("Override CRS".into()),
+        );
+        app.save_workspace_to_path(&ws_path).unwrap();
+
+        let mut restored = test_app(false);
+        restored.load_workspace_from_path(&ws_path).unwrap();
+        assert_eq!(restored.units.unit_override, Some(LinearUnit::UsSurveyFeet));
+        assert_eq!(restored.units.export_unit, Some(LinearUnit::Meters));
+        assert_eq!(
+            restored.units.crs_label_override.as_deref(),
+            Some("Override CRS")
+        );
+        assert_eq!(restored.cloud.crs.units, "us-ft");
+        assert_eq!(restored.cloud.crs.label, "Override CRS");
+
+        // Backward compatibility: legacy JSON missing unit_override/export_unit/crs_label_override.
+        let mut legacy_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ws_path).unwrap()).unwrap();
+        if let Some(obj) = legacy_val.as_object_mut() {
+            obj.remove("unit_override");
+            obj.remove("export_unit");
+            obj.remove("crs_label_override");
+        }
+        let legacy: WorkspaceState = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(legacy.unit_override, None);
+        assert_eq!(legacy.export_unit, None);
+        assert_eq!(legacy.crs_label_override, None);
+
+        // Loading a new cloud resets overrides and closes popover cleanly.
+        restored.units.show_popover = true;
+        let mut new_cloud = PointCloud::demo_corridor();
+        new_cloud.crs = CrsInfo {
+            label: "EPSG:32611".into(),
+            units: "m".into(),
+            wkt: None,
+        };
+        restored.apply_load_result(Ok(new_cloud), 5);
+        assert!(!restored.units.show_popover);
+        assert_eq!(restored.units.unit_override, None);
+        assert_eq!(restored.units.export_unit, None);
+        assert_eq!(restored.units.crs_label_override, None);
+        assert_eq!(restored.cloud.crs.label, "EPSG:32611");
+        assert_eq!(restored.cloud.crs.units, "m");
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn unit_converted_export_dxf_scales_output_without_mutating_source_and_rejects_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("pcc_units_export_test_{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = test_app(false);
+        app.drafted_polylines.push(pcc_core::DxfPolyline3d {
+            layer: "CURB".into(),
+            vertices: vec![[1000.0, 2000.0, 100.0], [1010.0, 2000.0, 100.5]],
+            closed: false,
+        });
+        app.apply_unit_settings(
+            Some(LinearUnit::UsSurveyFeet),
+            Some(LinearUnit::Meters),
+            None,
+        );
+
+        let out_no_ext = dir.join("converted_export");
+        app.start_background_export(out_no_ext.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.export_rx.is_some() && std::time::Instant::now() < deadline {
+            app.poll_background_export();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.export_rx.is_none());
+        let out_dxf = dir.join("converted_export.dxf");
+        assert!(out_dxf.is_file(), "status: {}", app.status_msg);
+
+        // Source drafted polyline stays in US Survey Feet.
+        assert_eq!(app.drafted_polylines[0].vertices[0][0], 1000.0);
+
+        // Exported DXF vertices are scaled to Meters.
+        let loaded = pcc_core::DxfDocument::from_dxf_path(&out_dxf).unwrap();
+        let curb = loaded
+            .polylines
+            .iter()
+            .find(|p| p.layer == "CURB")
+            .expect("CURB polyline");
+        assert!((curb.vertices[0][0] - 1000.0 * US_FT_TO_M).abs() < 1e-4);
+        assert!((curb.vertices[1][2] - 100.5 * US_FT_TO_M).abs() < 1e-4);
+
+        // Receipt records converted export units (`m`).
+        let receipt_path = out_dxf.with_extension("receipt.json");
+        let receipt = pcc_core::Receipt::verify_file_for_dxf(&receipt_path, &out_dxf).unwrap();
+        assert_eq!(receipt.crs.units, "m");
+
+        // Empty deliverable rejected cleanly without creating a file.
+        let mut empty_app = test_app(false);
+        let mut empty_cloud = PointCloud::demo_corridor();
+        empty_cloud.is_demo = false;
+        empty_app.cloud = empty_cloud;
+        empty_app.qa_queue.set_active_status(QaStatus::Rejected);
+        empty_app.qa_queue.flags.clear();
+        let empty_out = dir.join("empty.dxf");
+        empty_app.start_background_export(empty_out.clone());
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while empty_app.export_rx.is_some() && std::time::Instant::now() < deadline2 {
+            empty_app.poll_background_export();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            empty_app
+                .status_msg
+                .contains(pcc_core::ERR_EMPTY_DXF_EXPORT),
+            "unexpected status: {}",
+            empty_app.status_msg
+        );
+        assert!(!empty_out.exists());
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+}

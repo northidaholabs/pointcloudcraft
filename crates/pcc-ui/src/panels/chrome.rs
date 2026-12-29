@@ -80,38 +80,8 @@ impl PccApp {
                         );
                         self.draw_file_menu(ui);
 
-                        // Cloud name (truncated to prevent top-bar collision) + compact point count / CRS chip
-                        egui::Frame::NONE
-                            .fill(theme::CARD_SURFACE)
-                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                            .corner_radius(theme::RADIUS_PILL)
-                            .inner_margin(egui::Margin::symmetric(9, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_sized(
-                                        [130.0_f32.min(self.cloud.name.len() as f32 * 7.5 + 8.0), 16.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(&self.cloud.name)
-                                                .small()
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&self.cloud.name);
-                                    ui.label(
-                                        egui::RichText::new(format_top_bar_cloud_badge(
-                                            self.cloud.points.len(),
-                                            &self.cloud.crs.label,
-                                            &self.cloud.crs.units,
-                                        ))
-                                        .small()
-                                        .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .on_hover_text("Loaded cloud point count, CRS & linear units (f64 world space)");
-                                });
-                            });
+                        // Clickable cloud + CRS/units chip (opens non-mutating units override popover)
+                        self.draw_units_chip(ui);
 
                         ui.add_space(4.0);
                         self.draw_tile_controls(ui);
@@ -518,6 +488,7 @@ impl PccApp {
                 }
             });
         self.draw_tiles_popover(ctx);
+        self.draw_units_popover(ctx);
     }
 
     pub(crate) fn draw_status_bar(&self, ctx: &egui::Context) {

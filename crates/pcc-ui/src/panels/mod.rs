@@ -15,4 +15,5 @@ pub(crate) mod quick_controls;
 mod review;
 mod scanner;
 mod tiles_popover;
+pub(crate) mod units_popover;
 mod viewport_panel;

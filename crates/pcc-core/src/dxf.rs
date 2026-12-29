@@ -2,7 +2,7 @@ use crate::{PccError, PointCloud, QaQueue, QaStatus, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 /// DXF AutoCAD version written by PointCloudCraft (R12 / AC1009).

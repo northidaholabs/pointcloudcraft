@@ -257,6 +257,31 @@ pub(crate) struct ExtractNativeMcpArgs {
     pub(crate) live: Option<bool>,
 }
 
+pub(crate) fn set_units_tool_schema() -> Value {
+    json!({
+        "name": "pcc_set_units",
+        "description": "Override interpreted CRS label / source linear units (meters, us_ft, intl_ft, or 'auto'/null) and optional DXF export units ('same'/null to match source) without mutating raw source files.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["source_units"],
+            "properties": {
+                "source_units": {
+                    "type": ["string", "null"],
+                    "description": "Linear unit override: meters|m|us_ft|us_survey_feet|ft_us|intl_ft|ft|international_feet, or 'auto'/null to revert to header"
+                },
+                "export_units": {
+                    "type": ["string", "null"],
+                    "description": "Optional DXF export linear unit (same tokens, or 'same'/null to match source)"
+                },
+                "crs_label": {
+                    "type": ["string", "null"],
+                    "description": "Optional CRS display label override (null or empty string reverts to header)"
+                }
+            }
+        }
+    })
+}
+
 pub(crate) fn parse_extract_native_mcp_args(
     args_val: &Value,
 ) -> std::result::Result<ExtractNativeMcpArgs, String> {

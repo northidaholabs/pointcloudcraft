@@ -92,6 +92,7 @@ impl PccApp {
                     self.extend_state_with_profile_measure(m);
                     self.extend_state_with_practitioner_fx(m);
                 }
+                self.insert_units_state(&mut state);
                 ok(state)
             }
             "pcc.audit" => ok(serde_json::to_value(audit_scan(&self.cloud)).unwrap_or(Value::Null)),
@@ -393,6 +394,7 @@ impl PccApp {
             "pcc.measure" => self.handle_rpc_measure(id, params),
             "pcc.draft" => self.handle_rpc_draft(id, params),
             "pcc.profile_section" => self.handle_rpc_profile_section(id, params),
+            "pcc.set_units" => self.handle_rpc_set_units(id, params),
             "pcc.x9_status" => self.handle_rpc_x9_status(id, params),
             "pcc.x9_sync" => self.handle_rpc_x9_sync(id, params),
             "pcc.save_workspace" => self.handle_rpc_save_workspace(id, params),
@@ -667,22 +669,6 @@ impl PccApp {
                 }
             }
             other => self.handle_rpc_point_and_qa_edit(id, other, params),
-        }
-    }
-
-    pub(crate) fn expire_stale_rpc_screenshot(&mut self, timeout: Duration) {
-        let expired = self
-            .rpc_screenshot_reply
-            .as_ref()
-            .is_some_and(|(_, _, started, _)| started.elapsed() >= timeout);
-        if expired {
-            if let Some((id, _, _, reply_tx)) = self.rpc_screenshot_reply.take() {
-                let _ = reply_tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": "Screenshot capture timed out" }
-                }));
-            }
         }
     }
 

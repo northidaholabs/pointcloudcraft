@@ -50,6 +50,7 @@ use workspace::{QaStatusFilter, ReviewTab, UndoSnapshot};
 
 struct PccApp {
     cloud: PointCloud,
+    units: panels::units_popover::UnitsState,
     pending_gpu_upload: Option<Arc<Vec<CloudPointGpu>>>,
     pending_gpu_clear: bool,
     pending_gpu_chunks: Vec<Vec<CloudPointGpu>>,
@@ -227,6 +228,7 @@ impl PccApp {
             compute_class_counts(&cloud.points)
         };
         let mut app = Self {
+            units: panels::units_popover::UnitsState::new(&cloud.crs),
             cloud,
             pending_gpu_upload,
             pending_gpu_clear: false,
@@ -597,6 +599,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
     let cloud = PointCloud::demo_corridor();
     let class_counts = compute_class_counts(&cloud.points);
     let mut app = PccApp {
+        units: panels::units_popover::UnitsState::new(&cloud.crs),
         cloud,
         pending_gpu_upload: None,
         pending_gpu_clear: false,

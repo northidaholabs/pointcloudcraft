@@ -301,6 +301,22 @@ impl PccApp {
             "window_size": self.window_size,
         }))
     }
+
+    pub(crate) fn expire_stale_rpc_screenshot(&mut self, timeout: std::time::Duration) {
+        let expired = self
+            .rpc_screenshot_reply
+            .as_ref()
+            .is_some_and(|(_, _, started, _)| started.elapsed() >= timeout);
+        if expired {
+            if let Some((id, _, _, reply_tx)) = self.rpc_screenshot_reply.take() {
+                drop(reply_tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "Screenshot capture timed out" }
+                })));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

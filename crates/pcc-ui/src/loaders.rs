@@ -162,6 +162,7 @@ impl PccApp {
                 self.pending_prior_artifacts = None;
                 self.pending_copilot_qa.clear();
                 self.exported_once = false;
+                self.reset_units_for_new_cloud(c.crs.clone());
                 self.status_msg = format!(
                     "Loaded {} ({} pts in {} ms)",
                     c.name,
@@ -253,6 +254,7 @@ impl PccApp {
                     self.pending_prior_artifacts = None;
                     self.pending_copilot_qa.clear();
                     self.exported_once = false;
+                    self.reset_units_for_new_cloud(crs.clone());
                     self.pending_gpu_upload = None;
                     self.pending_gpu_chunks.clear();
                     self.pending_gpu_clear = true;
@@ -472,6 +474,7 @@ impl PccApp {
             || self.rpc_screenshot_reply.is_some()
             || self.screenshot_out.is_some()
     }
+
     pub(crate) fn poll_file_dialogs(&mut self) {
         match self.pick_file_rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(opt_path)) => {
