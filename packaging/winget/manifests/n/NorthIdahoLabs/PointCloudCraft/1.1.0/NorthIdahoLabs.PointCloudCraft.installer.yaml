@@ -1,0 +1,24 @@
+PackageIdentifier: NorthIdahoLabs.PointCloudCraft
+PackageVersion: 1.1.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: pointcloudcraft-v1.1.0-windows-x86_64\pointcloudcraft.exe
+    PortableCommandAlias: pointcloudcraft
+  - RelativeFilePath: pointcloudcraft-v1.1.0-windows-x86_64\pcc.exe
+    PortableCommandAlias: pcc
+UpgradeBehavior: install
+Commands:
+  - pointcloudcraft
+  - pcc
+FileExtensions:
+  - las
+  - laz
+  - dxf
+  - e57
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/northidaholabs/pointcloudcraft/releases/download/v1.1.0/pointcloudcraft-v1.1.0-windows-x86_64.zip
+    InstallerSha256: D7156819956961A8C2DE2F4877D9C9E07617C66D7ADB0C33AFAC6359621A361E
+ManifestType: installer
+ManifestVersion: 1.6.0

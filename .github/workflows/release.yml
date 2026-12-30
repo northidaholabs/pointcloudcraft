@@ -122,6 +122,12 @@ jobs:
             dist/pointcloudcraft-*
             dist/SHA256SUMS.txt
 
+      - name: Upload SHA256SUMS artifact for WinGet job
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcc-sha256sums
+          path: dist/SHA256SUMS.txt
+
   publish-mcp:
     needs: publish
     if: startsWith(github.ref, 'refs/tags/v')
@@ -132,3 +138,94 @@ jobs:
     uses: ./.github/workflows/publish-mcp.yml
     with:
       version: ${{ github.ref_name }}
+
+  publish-winget:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    env:
+      TAG_NAME: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download SHA256SUMS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pcc-sha256sums
+          path: dist
+
+      - name: Generate and verify WinGet 1.6.0 manifests
+        id: winget
+        run: |
+          set -euo pipefail
+          VER="${TAG_NAME#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          python3 scripts/generate_winget_manifests.py \
+            --version "${VER}" \
+            --sha256sums-file dist/SHA256SUMS.txt \
+            --update-readme
+          python3 scripts/generate_winget_manifests.py --version "${VER}" --sha256sums-file dist/SHA256SUMS.txt --check
+
+      - name: Upload WinGet manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests-${{ env.TAG_NAME }}
+          path: packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/${{ steps.winget.outputs.version }}
+
+      - name: Open or update WinGet manifests PR on main
+        id: winget_pr
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="${TAG_NAME#v}"
+          BRANCH="chore/winget-v${VER}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git fetch origin "${BRANCH}" || true
+          # Discard edits from the earlier generate step so re-runs never abort checkout.
+          git reset --hard
+          git clean -fd packaging/winget
+          git checkout -B "${BRANCH}" origin/main
+          python3 scripts/generate_winget_manifests.py \
+            --version "${VER}" \
+            --sha256sums-file dist/SHA256SUMS.txt \
+            --update-readme
+          python3 scripts/generate_winget_manifests.py --version "${VER}" --sha256sums-file dist/SHA256SUMS.txt --check
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard packaging/winget packaging/README.md)" ]; then
+            echo "WinGet manifests for v${VER} already match main."
+            exit 0
+          fi
+          git add "packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/${VER}" packaging/README.md
+          git commit -m "chore(winget): add v${VER} manifests"
+          git push --force-with-lease origin "${BRANCH}"
+          if gh pr view "${BRANCH}" --json number >/dev/null 2>&1; then
+            echo "Updated existing PR for ${BRANCH}."
+          else
+            gh pr create --base main --head "${BRANCH}" \
+              --title "chore(winget): add v${VER} manifests" \
+              --body "Auto-generated WinGet 1.6.0 manifests for PointCloudCraft v${VER} from published SHA256SUMS.txt. Note: PRs created by GITHUB_TOKEN do not auto-trigger CI; trigger CI manually before merging."
+          fi
+
+      - name: Write release sync summary
+        run: |
+          VER="${TAG_NAME#v}"
+          {
+            echo "### PointCloudCraft v${VER} Packaging Summary"
+            echo "- WinGet 1.6.0 manifests generated and verified (\`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/${VER}/\`)."
+            if [ "${{ steps.winget_pr.outcome }}" = "success" ]; then
+              echo "- Manifests PR created/updated on \`chore/winget-v${VER}\` (trigger CI manually if opened by \`GITHUB_TOKEN\`)."
+            else
+              echo "- Manifests PR step skipped/failed (check repo setting 'Allow GitHub Actions to create and approve pull requests'); artifact \`winget-manifests-${TAG_NAME}\` is attached."
+            fi
+            echo "- Submit exact verified manifests upstream (see packaging/README.md for submission prerequisites):"
+            echo "  \`wingetcreate submit packaging\\winget\\manifests\\n\\NorthIdahoLabs\\PointCloudCraft\\${VER}\`"
+            echo "- Sync \`northidaholabs\` website inventory: \`python3 tools/publish_pipeline.py sync-pcc --version v${VER} --apply\`"
+          } >> "$GITHUB_STEP_SUMMARY"
