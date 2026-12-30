@@ -10,7 +10,9 @@ impl PccApp {
             || self.survey.align.show_window
             || self.survey.volume.show_window
             || self.survey.diff.show_window
-            || self.survey.corridor.show_window;
+            || self.survey.corridor.show_window
+            || self.survey.clearance.show_window
+            || self.survey.raster.show_window;
         ui.menu_button(
             egui::RichText::new("Survey").small().color(if active {
                 theme::ACCENT_CYAN
@@ -66,6 +68,24 @@ impl PccApp {
                     .clicked()
                 {
                     self.survey.corridor.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Clearance Analysis…")
+                    .on_hover_text(
+                        "Minimum vertical (bridge/wire/canopy) & horizontal (pole-to-curb) clearance pins, QA flags & 3D DXF",
+                    )
+                    .clicked()
+                {
+                    self.survey.clearance.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("GeoTIFF Raster (.tif + .tfw)…")
+                    .on_hover_text("Export DSM, DTM, CHM, Hillshade, Ortho RGB, or Intensity GeoTIFF")
+                    .clicked()
+                {
+                    self.survey.raster.show_window = true;
                     ui.close_menu();
                 }
                 ui.separator();

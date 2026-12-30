@@ -289,8 +289,9 @@ impl PccApp {
                     }
                 }
 
+                let view_proj = self.camera.view_proj(aspect);
                 let params = RenderParams {
-                    view_proj: self.camera.view_proj(aspect),
+                    view_proj,
                     viewport_size: [w, h],
                     point_size: eff_px * render_ppp,
                     color_mode: self.color_mode,
@@ -347,6 +348,7 @@ impl PccApp {
                         }
                     }
                     self.draw_3d_gcp_pins(ui, rect);
+                    self.draw_clearance_pins(&ui.painter_at(rect), rect, view_proj);
                 }
 
                 if hovering_files {

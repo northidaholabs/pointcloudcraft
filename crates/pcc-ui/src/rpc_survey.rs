@@ -1,7 +1,10 @@
 //! Live JSON-RPC handlers for PointCloudCraft v1.2 Survey Engineering Layer features.
 
 use crate::PccApp;
-use pcc_core::{CsfParams, DiffMode, DiffParams, IcpParams};
+use pcc_core::{
+    clearance_to_qa_flags, export_geotiff_raster, ClearanceMode, ClearanceParams, CsfParams,
+    DiffMode, DiffParams, IcpParams, RasterParams, RasterProduct,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -258,6 +261,85 @@ impl PccApp {
                     Err(e) => err(-32000, &e),
                 }
             }
+            "pcc.clearance" => {
+                let mut cparams = ClearanceParams::default();
+                if let Some(m) = params.get("mode").and_then(|v| v.as_str()) {
+                    cparams.mode = if m.eq_ignore_ascii_case("horizontal") {
+                        ClearanceMode::Horizontal
+                    } else {
+                        ClearanceMode::Vertical
+                    };
+                }
+                if let Some(v) = params.get("threshold").and_then(|v| v.as_f64()) {
+                    cparams.threshold = v;
+                }
+                if let Some(v) = params.get("step").and_then(|v| v.as_f64()) {
+                    cparams.step = v;
+                }
+                if let Some(v) = params.get("half_width").and_then(|v| v.as_f64()) {
+                    cparams.half_width = v;
+                }
+                if let Some(arr) = params.get("obstruction_classes").and_then(|v| v.as_array()) {
+                    cparams.obstruction_classes = arr
+                        .iter()
+                        .filter_map(|x| x.as_u64().map(|n| n.min(255) as u8))
+                        .collect();
+                }
+                if let Some(arr) = params.get("ground_classes").and_then(|v| v.as_array()) {
+                    cparams.ground_classes = arr
+                        .iter()
+                        .filter_map(|x| x.as_u64().map(|n| n.min(255) as u8))
+                        .collect();
+                }
+                let push_qa = params
+                    .get("push_qa")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match self.run_clearance_action(Some(cparams)) {
+                    Ok(rep) => {
+                        if push_qa && rep.violation_count > 0 {
+                            let flags = clearance_to_qa_flags(&rep, self.cloud.origin_world);
+                            self.qa_queue.flags.extend(flags);
+                            self.refresh_lines();
+                        }
+                        ok(serde_json::to_value(&rep).unwrap_or_else(|_| json!({})))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
+            "pcc.export_raster" => {
+                let Some(out_s) = params.get("out").and_then(|v| v.as_str()) else {
+                    return err(-32602, "pcc.export_raster requires 'out' path");
+                };
+                let mut rparams = RasterParams::default();
+                if let Some(ps) = params.get("product").and_then(|v| v.as_str()) {
+                    match RasterProduct::from_str_loose(ps) {
+                        Some(p) => rparams.product = p,
+                        None => return err(-32602, "Unknown raster product"),
+                    }
+                }
+                if let Some(v) = params.get("cell_size").and_then(|v| v.as_f64()) {
+                    rparams.cell_size = v;
+                }
+                if let Some(v) = params.get("deflate").and_then(|v| v.as_bool()) {
+                    rparams.deflate = v;
+                }
+                if let Some(v) = params.get("fill_dtm_gaps").and_then(|v| v.as_bool()) {
+                    rparams.fill_dtm_gaps = v;
+                }
+                rparams.class_mask &= self.class_mask;
+                let use_slice = params
+                    .get("use_slice")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let slice =
+                    (use_slice && self.slice.enabled).then_some((self.slice.min, self.slice.max));
+                let cloud = self.cloud_with_original_rgba();
+                match export_geotiff_raster(&cloud, &rparams, slice, &PathBuf::from(out_s)) {
+                    Ok(sum) => ok(serde_json::to_value(&sum).unwrap_or_else(|_| json!({}))),
+                    Err(e) => err(-32000, &e.to_string()),
+                }
+            }
             _ => err(-32601, "Method not found"),
         }
     }
@@ -428,6 +510,55 @@ mod tests {
             .unwrap();
         assert!(r2["error"].is_null(), "{r2}");
         assert_eq!(r2["result"]["stepped"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_clearance_and_export_raster_produce_findings_tif_tfw_and_receipt() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let dir = std::env::temp_dir().join(format!("pcc_rpc_pr4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let creq = app
+            .handle_control_rpc(
+                json!(30),
+                "pcc.clearance",
+                &json!({
+                    "mode": "vertical",
+                    "threshold": 100.0,
+                    "step": 5.0,
+                    "push_qa": true
+                }),
+            )
+            .unwrap();
+        assert!(creq["error"].is_null(), "{creq}");
+        assert!(creq["result"]["total_bins_checked"].as_u64().unwrap() > 0);
+        if creq["result"]["violation_count"].as_u64().unwrap() > 0 {
+            assert!(!app.qa_queue.flags.is_empty());
+        }
+
+        let tif = dir.join("demo_dsm.tif");
+        let rreq = app
+            .handle_control_rpc(
+                json!(31),
+                "pcc.export_raster",
+                &json!({
+                    "out": tif.to_string_lossy(),
+                    "product": "dsm",
+                    "cell_size": 1.0,
+                    "deflate": true
+                }),
+            )
+            .unwrap();
+        assert!(rreq["error"].is_null(), "{rreq}");
+        assert!(tif.is_file());
+        assert!(tif.with_extension("tfw").is_file());
+        let rec_path = pcc_core::receipt_path_for_export(&tif);
+        assert!(rec_path.is_file());
+        assert!(o.x.is_finite());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

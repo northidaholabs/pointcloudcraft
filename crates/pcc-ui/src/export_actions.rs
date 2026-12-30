@@ -90,6 +90,11 @@ impl PccApp {
                 ui.close_menu();
             }
         }
+        ui.separator();
+        if ui.button("GeoTIFF Raster (.tif + .tfw)…").clicked() {
+            self.survey.raster.show_window = true;
+            ui.close_menu();
+        }
     }
 
     pub(crate) fn build_export_dxf_document(

@@ -40,6 +40,8 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "volume",
     "diff",
     "corridor",
+    "clearance",
+    "geotiff",
     "X9 Scanner",
     "Connect AI Agent (MCP)",
     "Processed History (Recent AI Runs)",
@@ -432,6 +434,10 @@ impl PccApp {
             self.survey.diff.show_window = true;
         } else if c == "corridor" || c == "alignment" || c == "curb" {
             self.survey.corridor.show_window = true;
+        } else if c == "clearance" {
+            self.survey.clearance.show_window = true;
+        } else if c == "geotiff" || c == "raster" {
+            self.survey.raster.show_window = true;
         } else if c == "copc:materialize" {
             self.start_copc_materialize_region();
         } else if c == "x9 scanner" || c == "x9" || c == "scanner" {

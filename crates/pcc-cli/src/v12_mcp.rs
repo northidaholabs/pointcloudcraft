@@ -120,6 +120,43 @@ pub(crate) fn v12_mcp_tool_defs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "pcc_clearance",
+            "description": "Analyze vertical overhead (bridge/wire/canopy) or horizontal curb/centerline clearance, optionally exporting CSV/3D DXF or pushing violation QA flags.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "alignment": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["vertical", "horizontal"] },
+                    "threshold": { "type": "number" },
+                    "step": { "type": "number" },
+                    "half_width": { "type": "number" },
+                    "out_csv": { "type": "string" },
+                    "out_dxf": { "type": "string" },
+                    "push_qa": { "type": "boolean" },
+                    "live": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "pcc_export_raster",
+            "description": "Export a pure-Rust georeferenced GeoTIFF 1.1 raster (dsm, dtm, chm, hillshade, ortho_rgb, ortho_intensity) with .tfw worldfile and receipt.json.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["out"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "out": { "type": "string" },
+                    "product": { "type": "string", "enum": ["dsm", "dtm", "chm", "hillshade", "ortho_rgb", "ortho_intensity"] },
+                    "cell_size": { "type": "number" },
+                    "deflate": { "type": "boolean" },
+                    "fill_dtm_gaps": { "type": "boolean" },
+                    "use_slice": { "type": "boolean" },
+                    "live": { "type": "boolean" }
+                }
+            }
+        }),
     ]
 }
 
@@ -591,6 +628,121 @@ pub(crate) fn try_handle_v12_mcp_tool(
             } else {
                 Some(
                     send_control_request(port, "pcc.template_step", args.clone())
+                        .map_err(|e| e.to_string()),
+                )
+            }
+        }
+        "pcc_clearance" => {
+            let live = args.get("live").and_then(|v| v.as_bool()) == Some(true);
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let (Some(cloud_p), false) = (path, live) {
+                let res = (|| -> Result<Value, String> {
+                    let cloud = PointCloud::from_las_path(cloud_p).map_err(|e| e.to_string())?;
+                    let al = if let Some(al_s) = args.get("alignment").and_then(|v| v.as_str()) {
+                        let al_p = PathBuf::from(al_s);
+                        let ext = al_p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        Some(
+                            if ext == "xml" {
+                                pcc_core::parse_landxml_alignment(&al_p)
+                            } else {
+                                let doc = pcc_core::DxfDocument::from_dxf_path(&al_p)
+                                    .map_err(|e| e.to_string())?;
+                                pcc_core::CorridorAlignment::from_dxf_document(&doc, None)
+                            }
+                            .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    let mode = if args
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.eq_ignore_ascii_case("horizontal"))
+                    {
+                        pcc_core::ClearanceMode::Horizontal
+                    } else {
+                        pcc_core::ClearanceMode::Vertical
+                    };
+                    let params = pcc_core::ClearanceParams {
+                        mode,
+                        threshold: args
+                            .get("threshold")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(5.0),
+                        step: args.get("step").and_then(|v| v.as_f64()).unwrap_or(2.0),
+                        half_width: args
+                            .get("half_width")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(10.0),
+                        ..Default::default()
+                    };
+                    let rep = pcc_core::analyze_clearance(&cloud, al.as_ref(), &params, None)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(p) = args.get("out_csv").and_then(|v| v.as_str()) {
+                        pcc_core::write_clearance_csv(&rep, std::path::Path::new(p))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(p) = args.get("out_dxf").and_then(|v| v.as_str()) {
+                        pcc_core::write_clearance_dxf(&rep, &cloud, std::path::Path::new(p))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    serde_json::to_value(&rep).map_err(|e| e.to_string())
+                })();
+                Some(res)
+            } else {
+                Some(
+                    send_control_request(port, "pcc.clearance", args.clone())
+                        .map_err(|e| e.to_string()),
+                )
+            }
+        }
+        "pcc_export_raster" => {
+            let live = args.get("live").and_then(|v| v.as_bool()) == Some(true);
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let (Some(cloud_p), false) = (path, live) {
+                let Some(out_s) = args.get("out").and_then(|v| v.as_str()) else {
+                    return Some(Err("Headless pcc_export_raster requires 'out' path".into()));
+                };
+                let res = (|| -> Result<Value, String> {
+                    let cloud = PointCloud::from_las_path(cloud_p).map_err(|e| e.to_string())?;
+                    let product = args
+                        .get("product")
+                        .and_then(|v| v.as_str())
+                        .and_then(pcc_core::RasterProduct::from_str_loose)
+                        .unwrap_or(pcc_core::RasterProduct::Dsm);
+                    let params = pcc_core::RasterParams {
+                        product,
+                        cell_size: args
+                            .get("cell_size")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.5),
+                        deflate: args
+                            .get("deflate")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                        fill_dtm_gaps: args
+                            .get("fill_dtm_gaps")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                        ..Default::default()
+                    };
+                    let sum = pcc_core::export_geotiff_raster(
+                        &cloud,
+                        &params,
+                        None,
+                        std::path::Path::new(out_s),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&sum).map_err(|e| e.to_string())
+                })();
+                Some(res)
+            } else {
+                Some(
+                    send_control_request(port, "pcc.export_raster", args.clone())
                         .map_err(|e| e.to_string()),
                 )
             }

@@ -247,3 +247,19 @@ features:
     required_terms:
       - "alignment|stationing"
       - "curb|template"
+
+  - id: "clearance_analysis"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "clearance|overhead"
+      - "violation|16\\.5|5\\.0"
+
+  - id: "geotiff_raster_export"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "GeoTIFF|\\.tif"
+      - "DSM|DTM|CHM|hillshade"
