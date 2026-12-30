@@ -1,4 +1,4 @@
-use crate::{bug_report, commands, gcp_cmd, ground_align_cmd};
+use crate::{bug_report, commands, gcp_cmd, ground_align_cmd, volume_diff_cmd};
 use clap::{Parser, Subcommand};
 use pcc_core::{
     audit_scan, control_port_from_env, normalize_control_method, parse_ctl_params,
@@ -103,6 +103,10 @@ enum Commands {
     ClassifyGround(ground_align_cmd::ClassifyGroundArgs),
     /// Align cloud via vertical datum shift (ΔZ/GCP bias), 3D Helmert, or point-to-plane ICP
     Align(ground_align_cmd::AlignArgs),
+    /// Compute earthwork Cut / Fill / Net volume and 2D/3D areas inside a polygon
+    Volume(volume_diff_cmd::VolumeArgs),
+    /// Compute Cloud-to-Cloud (ΔZ / Δ3D) or Cloud-to-Surface (LandXML) epoch deviations
+    Diff(volume_diff_cmd::DiffArgs),
     /// Build bare-earth TIN surface, marching-squares contours, and export LandXML 1.2 / 3D DXF
     Surface(commands::SurfaceArgs),
     /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
@@ -171,6 +175,8 @@ pub(crate) fn run(
         Commands::GcpCheck(args) => gcp_cmd::run_gcp_check_cmd(args)?,
         Commands::ClassifyGround(args) => ground_align_cmd::run_classify_ground_cmd(args)?,
         Commands::Align(args) => ground_align_cmd::run_align_cmd(args)?,
+        Commands::Volume(args) => volume_diff_cmd::run_volume_cmd(args)?,
+        Commands::Diff(args) => volume_diff_cmd::run_diff_cmd(args)?,
         Commands::Surface(args) => commands::run_surface_cmd(args)?,
         Commands::Export(args) => commands::run_export_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,

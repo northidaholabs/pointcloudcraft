@@ -1,0 +1,249 @@
+//! Pure-Rust LandXML 1.2 `<Surface>` parser and spatially indexed barycentric Z sampler.
+//!
+//! Converts LandXML `Northing Easting Elevation` (`Y X Z`) `<P>` entries back into
+//! PointCloudCraft `[Easting, Northing, Elevation]` (`[X, Y, Z]`) in full `f64` world precision.
+
+use crate::{BareEarthSurface, PccError, Result};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Extract attribute value (double or single quoted) from an XML opening tag slice.
+pub(crate) fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=");
+    let pos = tag.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(quote)?;
+    Some(&inner[..end])
+}
+
+/// Parse a LandXML 1.2 `.xml` file containing a `<Surface>` (`<Pnts>` + `<Faces>`).
+pub fn parse_landxml_surface(path: &Path) -> Result<BareEarthSurface> {
+    let raw = std::fs::read_to_string(path)?;
+    parse_landxml_surface_str(&raw)
+}
+
+/// Parse a LandXML 1.2 `<Surface>` directly from an XML string.
+pub fn parse_landxml_surface_str(xml: &str) -> Result<BareEarthSurface> {
+    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut nodes: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+
+    let mut pos = 0usize;
+    while let Some(rel_lt) = xml[pos..].find('<') {
+        let lt = pos + rel_lt;
+        let Some(rel_gt) = xml[lt..].find('>') else {
+            break;
+        };
+        let gt = lt + rel_gt;
+        let tag = xml[lt + 1..gt].trim();
+        pos = gt + 1;
+
+        if tag.starts_with("!--") || tag.starts_with('?') || tag.starts_with('/') {
+            continue;
+        }
+        // Match `<P id="...">N E Z</P>` (avoiding `<Pnts>` or `<Project>`).
+        let tag_name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if tag_name == "P" && !tag.ends_with('/') {
+            let Some(id) = extract_xml_attr(tag, "id") else {
+                continue;
+            };
+            let Some(rel_end) = xml[pos..].find("</P>") else {
+                return Err(PccError::InvalidData("Unclosed <P> tag in LandXML".into()));
+            };
+            let body = xml[pos..pos + rel_end].trim();
+            pos += rel_end + 4;
+            let vals: Vec<f64> = body
+                .split_whitespace()
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+            if vals.len() < 3 || !vals[..3].iter().all(|v| v.is_finite()) {
+                return Err(PccError::InvalidData(format!(
+                    "Invalid LandXML <P id=\"{id}\"> coordinates: '{body}'"
+                )));
+            }
+            // LandXML stores `Northing Easting Elevation` -> PCC `[Easting, Northing, Elevation]`.
+            let pt = [vals[1], vals[0], vals[2]];
+            z_min = z_min.min(pt[2]);
+            z_max = z_max.max(pt[2]);
+            let idx = nodes.len();
+            id_to_idx.insert(id.trim().to_string(), idx);
+            nodes.push(pt);
+        } else if tag_name == "F" && !tag.ends_with('/') {
+            let Some(rel_end) = xml[pos..].find("</F>") else {
+                return Err(PccError::InvalidData("Unclosed <F> tag in LandXML".into()));
+            };
+            let body = xml[pos..pos + rel_end].trim();
+            pos += rel_end + 4;
+            let ids: Vec<&str> = body.split_whitespace().collect();
+            if ids.len() < 3 {
+                continue;
+            }
+            let (Some(&a), Some(&b), Some(&c)) = (
+                id_to_idx.get(ids[0]),
+                id_to_idx.get(ids[1]),
+                id_to_idx.get(ids[2]),
+            ) else {
+                return Err(PccError::InvalidData(format!(
+                    "LandXML <F> references unknown point id in '{body}'"
+                )));
+            };
+            faces.push([a, b, c]);
+        }
+    }
+
+    if nodes.is_empty() || faces.is_empty() {
+        return Err(PccError::InvalidData(
+            "LandXML file contains no valid <P>/<F> TIN surface".into(),
+        ));
+    }
+
+    let origin_world = [nodes[0][0], nodes[0][1], z_min];
+    Ok(BareEarthSurface {
+        origin_world,
+        nodes,
+        faces,
+        contours: Vec::new(),
+        z_min,
+        z_max,
+    })
+}
+
+/// 2D spatially hashed triangle index for fast `f64` barycentric elevation lookups.
+pub struct SurfaceGridSampler<'a> {
+    surface: &'a BareEarthSurface,
+    min_x: f64,
+    min_y: f64,
+    cell: f64,
+    buckets: HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl<'a> SurfaceGridSampler<'a> {
+    pub fn new(surface: &'a BareEarthSurface) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for n in &surface.nodes {
+            min_x = min_x.min(n[0]);
+            min_y = min_y.min(n[1]);
+            max_x = max_x.max(n[0]);
+            max_y = max_y.max(n[1]);
+        }
+        let span = (max_x - min_x).hypot(max_y - min_y).max(1.0);
+        let target_cells = (surface.faces.len() as f64).sqrt().clamp(8.0, 256.0);
+        let cell = (span / target_cells).max(0.5);
+        let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+
+        for (fi, f) in surface.faces.iter().enumerate() {
+            let (a, b, c) = (
+                surface.nodes[f[0]],
+                surface.nodes[f[1]],
+                surface.nodes[f[2]],
+            );
+            let tmin_x = a[0].min(b[0]).min(c[0]);
+            let tmax_x = a[0].max(b[0]).max(c[0]);
+            let tmin_y = a[1].min(b[1]).min(c[1]);
+            let tmax_y = a[1].max(b[1]).max(c[1]);
+            let x0 = ((tmin_x - min_x) / cell).floor() as i64;
+            let x1 = ((tmax_x - min_x) / cell).floor() as i64;
+            let y0 = ((tmin_y - min_y) / cell).floor() as i64;
+            let y1 = ((tmax_y - min_y) / cell).floor() as i64;
+            if (x1 - x0).saturating_mul(y1 - y0) > 4096 {
+                continue;
+            }
+            for gx in x0..=x1 {
+                for gy in y0..=y1 {
+                    buckets.entry((gx, gy)).or_default().push(fi);
+                }
+            }
+        }
+
+        Self {
+            surface,
+            min_x,
+            min_y,
+            cell,
+            buckets,
+        }
+    }
+
+    /// Interpolate exact `f64` surface elevation at `(wx, wy)`, or `None` if outside the TIN.
+    pub fn sample_z(&self, wx: f64, wy: f64) -> Option<f64> {
+        let gx = ((wx - self.min_x) / self.cell).floor() as i64;
+        let gy = ((wy - self.min_y) / self.cell).floor() as i64;
+        let tris = self.buckets.get(&(gx, gy))?;
+        const EPS: f64 = -1e-9;
+        for &fi in tris {
+            let f = self.surface.faces[fi];
+            let a = self.surface.nodes[f[0]];
+            let b = self.surface.nodes[f[1]];
+            let c = self.surface.nodes[f[2]];
+            let denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+            if denom.abs() < 1e-12 {
+                continue;
+            }
+            let w0 = ((b[1] - c[1]) * (wx - c[0]) + (c[0] - b[0]) * (wy - c[1])) / denom;
+            let w1 = ((c[1] - a[1]) * (wx - c[0]) + (a[0] - c[0]) * (wy - c[1])) / denom;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= EPS && w1 >= EPS && w2 >= EPS {
+                return Some(w0 * a[2] + w1 * b[2] + w2 * c[2]);
+            }
+        }
+        None
+    }
+}
+
+/// Convenience single-point TIN elevation lookup (builds spatial index once; use
+/// `SurfaceGridSampler` directly for bulk sampling).
+pub fn sample_surface_z_at(surface: &BareEarthSurface, wx: f64, wy: f64) -> Option<f64> {
+    SurfaceGridSampler::new(surface).sample_z(wx, wy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{write_landxml_1_2, CrsInfo};
+
+    #[test]
+    fn landxml_surface_roundtrip_preserves_yxz_swap_and_barycentric_elevation() {
+        let surf = BareEarthSurface {
+            origin_world: [500_000.0, 5_200_000.0, 100.0],
+            nodes: vec![
+                [500_000.0, 5_200_000.0, 100.0],
+                [500_010.0, 5_200_000.0, 102.0],
+                [500_010.0, 5_200_010.0, 104.0],
+                [500_000.0, 5_200_010.0, 102.0],
+            ],
+            faces: vec![[0, 1, 2], [0, 2, 3]],
+            contours: Vec::new(),
+            z_min: 100.0,
+            z_max: 104.0,
+        };
+        let path = std::env::temp_dir().join(format!("pcc_lx_rt_{}.xml", std::process::id()));
+        write_landxml_1_2(&surf, &CrsInfo::default(), &path).unwrap();
+        let parsed = parse_landxml_surface(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(parsed.nodes.len(), 4);
+        assert_eq!(parsed.faces.len(), 2);
+        for (a, b) in surf.nodes.iter().zip(parsed.nodes.iter()) {
+            assert!((a[0] - b[0]).abs() < 1e-4);
+            assert!((a[1] - b[1]).abs() < 1e-4);
+            assert!((a[2] - b[2]).abs() < 1e-4);
+        }
+        let sampler = SurfaceGridSampler::new(&parsed);
+        let z_mid = sampler.sample_z(500_005.0, 5_200_005.0).unwrap();
+        assert!((z_mid - 102.0).abs() < 1e-3, "got {z_mid}");
+        assert!(sampler.sample_z(500_050.0, 5_200_050.0).is_none());
+    }
+}

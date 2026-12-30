@@ -162,7 +162,7 @@ impl PccApp {
             return;
         }
 
-        let cloud = self.cloud.clone();
+        let cloud = self.cloud_with_original_rgba();
         let qa = self.qa_queue.clone();
         let overlay = self.overlay_dxf.clone();
         let drafted = self.drafted_polylines.clone();

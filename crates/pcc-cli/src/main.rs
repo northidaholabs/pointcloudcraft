@@ -6,6 +6,7 @@ mod commands;
 mod gcp_cmd;
 mod ground_align_cmd;
 mod v12_mcp;
+mod volume_diff_cmd;
 
 use pcc_core::{audit_scan, control_port_from_env, send_control_request, PointCloud};
 #[cfg(test)]
@@ -785,7 +786,9 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_fence_edit"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_classify_ground"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_align"));
-        assert_eq!(tools.len(), 33);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_volume"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_diff"));
+        assert_eq!(tools.len(), 35);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
