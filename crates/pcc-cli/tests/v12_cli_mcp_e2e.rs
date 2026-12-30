@@ -331,3 +331,78 @@ fn cli_and_mcp_volume_and_diff_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_and_mcp_alignment_and_template_step_end_to_end() {
+    let dir = temp_dir("pr3_corridor");
+    let raw_laz = dir.join("raw.laz");
+    write_synthetic_unclassified_laz(&raw_laz);
+    let cl_xml = dir.join("cl.xml");
+    std::fs::write(
+        &cl_xml,
+        "<LandXML><Alignments><Alignment name=\"MAIN\" staStart=\"1000.0\"><CoordGeom><Line><Start>5200001.0 500000.5</Start><End>5200001.0 500011.0</End></Line></CoordGeom></Alignment></Alignments></LandXML>",
+    )
+    .unwrap();
+    let xs_dxf = dir.join("xs.dxf");
+    let out = Command::new(pcc_bin())
+        .args([
+            "alignment",
+            &cl_xml.to_string_lossy(),
+            "--cloud",
+            &raw_laz.to_string_lossy(),
+            "--step",
+            "5.0",
+            "--out-xs-dxf",
+            &xs_dxf.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let alj: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(alj["name"], "MAIN");
+    assert!(xs_dxf.is_file());
+
+    let sta_csv = dir.join("sta_off.csv");
+    let tout = Command::new(pcc_bin())
+        .args([
+            "template-step",
+            &raw_laz.to_string_lossy(),
+            "--alignment",
+            &cl_xml.to_string_lossy(),
+            "--edge-offset",
+            "3.0",
+            "--step",
+            "2.0",
+            "--out-csv",
+            &sta_csv.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tout.stderr)
+    );
+    let tj: Value = serde_json::from_slice(&tout.stdout).unwrap();
+    assert!(tj["total_samples"].as_u64().unwrap() >= 1);
+    assert!(sta_csv.is_file());
+
+    let resps = call_mcp(&[
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{ "name":"pcc_alignment", "arguments":{ "path": cl_xml.to_string_lossy() } }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{ "name":"pcc_template_step", "arguments":{ "path": raw_laz.to_string_lossy(), "alignment": cl_xml.to_string_lossy(), "edge_offset": 3.0 } }
+        }),
+    ]);
+    assert_ne!(resps[0]["result"]["isError"], true, "{}", resps[0]);
+    assert_ne!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

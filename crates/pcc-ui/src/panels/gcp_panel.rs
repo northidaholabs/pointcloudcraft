@@ -683,24 +683,18 @@ impl PccApp {
                                     for (idx, res) in report.residuals.iter().enumerate() {
                                         let is_sel = self.gcp.selected_idx == Some(idx);
                                         let col = gcp_pin_color(res.dz, report.tolerance);
-                                        if ui.selectable_label(is_sel, &res.id).clicked() {
+                                        let lbl =
+                                            self.gcp_row_label(&res.id, res.easting, res.northing);
+                                        if ui.selectable_label(is_sel, lbl).clicked() {
                                             focus_idx = Some(idx);
                                         }
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.3}", res.easting))
-                                                .small()
-                                                .monospace(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.3}", res.northing))
-                                                .small()
-                                                .monospace(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.3}", res.gcp_z))
-                                                .small()
-                                                .monospace(),
-                                        );
+                                        for val in [res.easting, res.northing, res.gcp_z] {
+                                            ui.label(
+                                                egui::RichText::new(format!("{val:.3}"))
+                                                    .small()
+                                                    .monospace(),
+                                            );
+                                        }
                                         ui.label(
                                             egui::RichText::new(
                                                 res.cloud_z

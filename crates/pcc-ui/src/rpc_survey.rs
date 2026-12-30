@@ -187,6 +187,77 @@ impl PccApp {
                     Err(e) => err(-32000, &e),
                 }
             }
+            "pcc.alignment" => {
+                if let Some(p) = params.get("path").and_then(|v| v.as_str()) {
+                    let layer = params.get("layer").and_then(|v| v.as_str());
+                    return match self.load_alignment_from_path(&PathBuf::from(p), layer) {
+                        Ok(al) => ok(json!({
+                            "name": al.name,
+                            "start_station": al.start_station,
+                            "end_station": al.end_station(),
+                            "total_length": al.total_length,
+                            "vertex_count": al.vertices_world.len(),
+                        })),
+                        Err(e) => err(-32000, &e),
+                    };
+                }
+                if let Some(sta) = params.get("station").and_then(|v| v.as_f64()) {
+                    self.sync_profile_to_corridor_station(sta);
+                }
+                match &self.survey.corridor.alignment {
+                    Some(al) => ok(json!({
+                        "name": al.name,
+                        "start_station": al.start_station,
+                        "end_station": al.end_station(),
+                        "active_station": self.survey.corridor.active_station,
+                        "total_length": al.total_length,
+                    })),
+                    None => err(-32000, "No corridor alignment loaded"),
+                }
+            }
+            "pcc.template_step" => {
+                if let Some(s) = params.get("step_dist").and_then(|v| v.as_f64()) {
+                    self.survey.corridor.step_dist = s;
+                }
+                if let Some(o) = params.get("edge_offset").and_then(|v| v.as_f64()) {
+                    self.survey.corridor.edge_offset = o;
+                }
+                let auto = params
+                    .get("auto")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let commit = params
+                    .get("commit_draft")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match self.step_curb_template_action(auto) {
+                    Ok(count) => {
+                        if commit {
+                            self.commit_template_breaklines_to_draft();
+                        }
+                        let paused = self
+                            .survey
+                            .corridor
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.paused_reason.clone());
+                        let total = self
+                            .survey
+                            .corridor
+                            .session
+                            .as_ref()
+                            .map(|s| s.samples.len())
+                            .unwrap_or(0);
+                        ok(json!({
+                            "stepped": count,
+                            "total_samples": total,
+                            "active_station": self.survey.corridor.active_station,
+                            "paused_reason": paused,
+                        }))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
             _ => err(-32601, "Method not found"),
         }
     }
@@ -315,5 +386,48 @@ mod tests {
         app.restore_diff_rgba_if_active();
         assert!(!app.survey.diff.color_overlay_active);
         assert_eq!(app.cloud.points[0].rgba, orig_first_rgba);
+    }
+
+    #[test]
+    fn rpc_alignment_and_template_step_sync_station_and_draft_breaklines() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let dir = std::env::temp_dir().join(format!("pcc_rpc_corridor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("cl.xml");
+        std::fs::write(
+            &xml_path,
+            format!(
+                "<LandXML><Alignments><Alignment name=\"MAIN\" staStart=\"100.0\"><CoordGeom><Line><Start>{} {}</Start><End>{} {}</End></Line></CoordGeom></Alignment></Alignments></LandXML>",
+                o.y, o.x - 20.0, o.y, o.x + 20.0
+            ),
+        )
+        .unwrap();
+
+        let r1 = app
+            .handle_control_rpc(
+                json!(20),
+                "pcc.alignment",
+                &json!({ "path": xml_path.to_string_lossy() }),
+            )
+            .unwrap();
+        assert!(r1["error"].is_null(), "{r1}");
+        assert!(app.section.alignment.is_some());
+        assert!(app
+            .format_world_station_offset([o.x, o.y + 4.0])
+            .unwrap()
+            .starts_with("STA 1+20.0"));
+
+        let r2 = app
+            .handle_control_rpc(
+                json!(21),
+                "pcc.template_step",
+                &json!({ "step_dist": 5.0, "edge_offset": 4.0, "auto": false }),
+            )
+            .unwrap();
+        assert!(r2["error"].is_null(), "{r2}");
+        assert_eq!(r2["result"]["stepped"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

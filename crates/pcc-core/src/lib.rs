@@ -1,5 +1,6 @@
 pub mod align;
 mod align_icp;
+pub mod alignment;
 pub mod asprs_grid;
 pub mod audit;
 pub mod bev;
@@ -11,6 +12,7 @@ pub mod control;
 pub mod copc;
 pub mod copc_stream;
 pub mod copilot;
+mod corridor_io;
 pub mod diff;
 mod diff_io;
 pub mod dxf;
@@ -40,6 +42,7 @@ pub mod sor;
 pub mod spatial_index;
 pub mod surface;
 pub mod surface_io;
+pub mod template_step;
 pub mod topo_head;
 pub mod tzf;
 pub mod units;
@@ -51,6 +54,10 @@ pub use align::{
     align_cloud_helmert, align_icp_point_to_plane, apply_rigid_transform_to_cloud,
     apply_vertical_bias_to_cloud, parse_correspondences_csv, solve_helmert_3d, AlignmentReport,
     ControlPointResidual, IcpParams, RegistrationProvenance, RigidTransform3d, ALIGN_DISCLAIMER,
+};
+pub use alignment::{
+    format_station, format_station_offset, parse_landxml_alignment, parse_landxml_alignment_str,
+    AlignmentFrame, CorridorAlignment, StationOffset,
 };
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
@@ -91,6 +98,7 @@ pub use copilot::{
     CopilotBackend, CopilotConfig, CopilotContext, CopilotPlan, PccAction, PROFILE_DEPTH_MAX,
     PROFILE_DEPTH_MIN,
 };
+pub use corridor_io::{write_cross_sections_dxf, write_station_offset_csv};
 pub use diff::{
     compute_cloud_diff, compute_cloud_to_surface_diff, diverging_delta_rgba, DiffHistogram,
     DiffMode, DiffParams, DiffResult, DiffSummary, DIFF_DISCLAIMER, DIFF_HISTOGRAM_BINS,
@@ -213,6 +221,10 @@ pub use surface::{
     SURFACE_ERR_INVALID_CONTOUR_INTERVAL, SURFACE_ERR_INVALID_MAJOR_EVERY,
     SURFACE_ERR_INVALID_OUT_PATH, SURFACE_ERR_INVALID_PERCENTILE, SURFACE_ERR_NO_POINTS,
     SURFACE_ERR_TOO_MANY_CONTOUR_LEVELS,
+};
+pub use template_step::{
+    CurbTemplate, SnappedTemplatePoint, TemplatePointDef, TemplateStationSample,
+    TemplateStepSession,
 };
 pub use topo_head::{
     detect_scene_topo_assets, discover_topo_head_onnx, nms_topo_detections,

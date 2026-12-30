@@ -91,6 +91,35 @@ pub(crate) fn v12_mcp_tool_defs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "pcc_alignment",
+            "description": "Import a DXF or LandXML 1.2 corridor alignment for curved stationing (STA XX+XX.X, RT/LT) and tangent-perpendicular cross-sections.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "layer": { "type": "string" },
+                    "station": { "type": "number" },
+                    "live": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "pcc_template_step",
+            "description": "Run semi-auto curb template stepping (TOP_CURB, FLOW_LINE, LIP_GUTTER, EOP) along a corridor alignment, pausing on low-confidence breaks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "alignment": { "type": "string" },
+                    "edge_offset": { "type": "number" },
+                    "step_dist": { "type": "number" },
+                    "auto": { "type": "boolean" },
+                    "commit_draft": { "type": "boolean" },
+                    "live": { "type": "boolean" }
+                }
+            }
+        }),
     ]
 }
 
@@ -472,6 +501,97 @@ pub(crate) fn try_handle_v12_mcp_tool(
             } else {
                 Some(
                     send_control_request(port, "pcc.diff", args.clone()).map_err(|e| e.to_string()),
+                )
+            }
+        }
+        "pcc_alignment" => {
+            let live = args.get("live").and_then(|v| v.as_bool()) == Some(true);
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let (Some(al_path), false) = (path, live) {
+                let res = (|| -> Result<Value, String> {
+                    let ext = al_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let al = if ext == "xml" {
+                        pcc_core::parse_landxml_alignment(&al_path)
+                    } else {
+                        let doc = pcc_core::DxfDocument::from_dxf_path(&al_path)
+                            .map_err(|e| e.to_string())?;
+                        pcc_core::CorridorAlignment::from_dxf_document(
+                            &doc,
+                            args.get("layer").and_then(|v| v.as_str()),
+                        )
+                    }
+                    .map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "name": al.name,
+                        "start_station": al.start_station,
+                        "end_station": al.end_station(),
+                        "total_length": al.total_length,
+                        "vertex_count": al.vertices_world.len(),
+                    }))
+                })();
+                Some(res)
+            } else {
+                Some(
+                    send_control_request(port, "pcc.alignment", args.clone())
+                        .map_err(|e| e.to_string()),
+                )
+            }
+        }
+        "pcc_template_step" => {
+            let live = args.get("live").and_then(|v| v.as_bool()) == Some(true);
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let (Some(cloud_p), false) = (path, live) {
+                let Some(al_s) = args.get("alignment").and_then(|v| v.as_str()) else {
+                    return Some(Err(
+                        "Headless pcc_template_step requires 'alignment' path".into()
+                    ));
+                };
+                let res = (|| -> Result<Value, String> {
+                    let cloud = PointCloud::from_las_path(cloud_p).map_err(|e| e.to_string())?;
+                    let al_p = PathBuf::from(al_s);
+                    let ext = al_p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let al = if ext == "xml" {
+                        pcc_core::parse_landxml_alignment(&al_p)
+                    } else {
+                        let doc = pcc_core::DxfDocument::from_dxf_path(&al_p)
+                            .map_err(|e| e.to_string())?;
+                        pcc_core::CorridorAlignment::from_dxf_document(&doc, None)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    let tmpl = pcc_core::CurbTemplate::standard_curb_and_gutter(
+                        args.get("edge_offset")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(4.0),
+                    );
+                    let mut sess = pcc_core::TemplateStepSession::new(tmpl, al.start_station)
+                        .map_err(|e| e.to_string())?;
+                    let step = args
+                        .get("step_dist")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(2.0);
+                    let stepped = sess
+                        .auto_step(&cloud, &al, step, al.end_station(), u32::MAX)
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "stepped": stepped,
+                        "total_samples": sess.samples.len(),
+                        "paused_reason": sess.paused_reason,
+                        "breakline_count": sess.to_dxf_polylines().len(),
+                    }))
+                })();
+                Some(res)
+            } else {
+                Some(
+                    send_control_request(port, "pcc.template_step", args.clone())
+                        .map_err(|e| e.to_string()),
                 )
             }
         }

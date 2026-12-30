@@ -540,6 +540,7 @@ impl PccApp {
                                     .color(theme::ACCENT_EMERALD),
                             );
                         }
+                        self.draw_measure_station_badge(ui);
                     });
             });
         if snap_nearest_clicked {
@@ -582,7 +583,10 @@ impl PccApp {
             .show(ctx, |ui| {
                 theme::glass_frame()
                     .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_CYAN))
-                    .show(ui, |ui| self.draw_draft_hud_body(ui, area_opt));
+                    .show(ui, |ui| {
+                        self.draw_draft_hud_body(ui, area_opt);
+                        self.draw_draft_station_badge(ui);
+                    });
             });
     }
 

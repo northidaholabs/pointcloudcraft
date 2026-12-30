@@ -239,3 +239,11 @@ features:
     required_terms:
       - "C2C|change detection|deviation"
       - "histogram|RMSE"
+
+  - id: "corridor_alignment_and_curb_stepping"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "alignment|stationing"
+      - "curb|template"

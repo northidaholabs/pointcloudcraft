@@ -100,6 +100,7 @@ impl PccApp {
                         .small()
                         .color(theme::ACCENT_CYAN),
                     );
+                    self.draw_profile_station_badge(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(format_profile_grid_legend(

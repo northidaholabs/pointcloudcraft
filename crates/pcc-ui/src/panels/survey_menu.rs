@@ -9,7 +9,8 @@ impl PccApp {
         let active = self.survey.ground.show_window
             || self.survey.align.show_window
             || self.survey.volume.show_window
-            || self.survey.diff.show_window;
+            || self.survey.diff.show_window
+            || self.survey.corridor.show_window;
         ui.menu_button(
             egui::RichText::new("Survey").small().color(if active {
                 theme::ACCENT_CYAN
@@ -55,6 +56,16 @@ impl PccApp {
                     .clicked()
                 {
                     self.survey.diff.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Corridor Alignment & Curb Stepping…")
+                    .on_hover_text(
+                        "Import DXF/LandXML centerline for curved stationing (STA XX+XX.X) & semi-auto curb template stepping",
+                    )
+                    .clicked()
+                {
+                    self.survey.corridor.show_window = true;
                     ui.close_menu();
                 }
                 ui.separator();
