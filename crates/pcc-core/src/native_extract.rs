@@ -24,8 +24,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::nilm::{
-    decrypt_verified_bundle_in_memory, load_and_verify_manifest, load_and_verify_manifest_with_key,
-    ModelManifest, OnnxModelEntry, VerifiedModelBundle, DEFAULT_GROUND_ONNX, DEFAULT_VERT_ONNX,
+    decrypt_airborne_in_memory, decrypt_topo_head_in_memory, decrypt_verified_bundle_in_memory,
+    load_and_verify_manifest, load_and_verify_manifest_with_key, ModelManifest, OnnxModelEntry,
+    VerifiedModelBundle, DEFAULT_GROUND_ONNX, DEFAULT_VERT_ONNX,
 };
 pub use crate::sensor_profile::{
     discover_native_model_dir, discover_native_model_dir_exact,
@@ -221,7 +222,32 @@ where
     let out_receipt = out_dxf.with_extension("receipt.json");
 
     let license_attr = bundle.license.as_ref().map(VerifiedLicense::attribution);
-    let topo_onnx = crate::topo_head::discover_topo_head_onnx(Some(&resolved_dir));
+    let topo_decrypted = if bundle.manifest.is_nilm() && bundle.topo_head_path.is_some() {
+        match decrypt_topo_head_in_memory(&bundle) {
+            Ok(opt) => opt,
+            Err(err) => {
+                eprintln!("[pcc-native] topo_head.nilm skipped: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let topo_fallback_path = if topo_decrypted.is_none() {
+        bundle
+            .topo_head_path
+            .clone()
+            .or_else(|| crate::topo_head::discover_topo_head_onnx(Some(&resolved_dir)))
+    } else {
+        None
+    };
+    let topo_source = if let Some(ref bytes) = topo_decrypted {
+        Some(crate::topo_head::TopoModelSource::Bytes(bytes.as_slice()))
+    } else {
+        topo_fallback_path
+            .as_deref()
+            .map(crate::topo_head::TopoModelSource::Path)
+    };
     let summary = vectorize_bev_outputs_with_license_and_topo(
         &scene,
         &probs,
@@ -232,7 +258,7 @@ where
         &out_receipt,
         &bundle.manifest.version,
         license_attr.as_ref(),
-        topo_onnx.as_deref(),
+        topo_source,
     )?;
 
     on_progress(ExtractionProgress {

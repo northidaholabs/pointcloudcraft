@@ -134,7 +134,7 @@ pub fn vectorize_bev_outputs_with_license_and_topo(
     out_receipt: &Path,
     model_version: &str,
     license: Option<&LicenseAttribution>,
-    topo_head_onnx: Option<&Path>,
+    topo_head_source: Option<crate::topo_head::TopoModelSource<'_>>,
 ) -> Result<NativeVectorSummary> {
     let nc = scene.columns.ix.len();
     let mut cell_to_col: HashMap<(i64, i64), usize> = HashMap::with_capacity(nc);
@@ -305,7 +305,7 @@ pub fn vectorize_bev_outputs_with_license_and_topo(
     }
 
     // Optional Stage-2 TopoPatchNet ONNX inference -> ADA_CURB_RAMP & STORM_INLET DXF blocks
-    if let Some(topo_path) = topo_head_onnx {
+    if let Some(topo_source) = topo_head_source {
         let guide_m: Vec<Vec<[f64; 3]>> = doc
             .polylines
             .iter()
@@ -317,9 +317,9 @@ pub fn vectorize_bev_outputs_with_license_and_topo(
                     .collect()
             })
             .collect();
-        match crate::topo_head::detect_scene_topo_assets(
+        match crate::topo_head::detect_scene_topo_assets_from_source(
             scene,
-            topo_path,
+            topo_source,
             &guide_m,
             crate::topo_head::TOPO_QA_MIN_CONF,
             crate::topo_head::TOPO_STRIDE_M,

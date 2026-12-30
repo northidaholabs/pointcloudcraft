@@ -342,11 +342,36 @@ pub fn nms_topo_detections(
     kept
 }
 
+/// Source for Stage-2 `TopoPatchNet` ONNX weights (file path or decrypted in-memory bytes).
+#[derive(Debug, Clone, Copy)]
+pub enum TopoModelSource<'a> {
+    Path(&'a Path),
+    Bytes(&'a [u8]),
+}
+
 /// Run Stage-2 `TopoPatchNet` ONNX inference on `scene` along `guide_polylines_m` (meters).
 #[cfg(feature = "native-ai")]
 pub fn detect_scene_topo_assets(
     scene: &BevScene,
     onnx_path: &Path,
+    guide_polylines_m: &[Vec<[f64; 3]>],
+    min_conf: f32,
+    stride_m: f64,
+) -> Result<Vec<TopoAssetDetection>> {
+    detect_scene_topo_assets_from_source(
+        scene,
+        TopoModelSource::Path(onnx_path),
+        guide_polylines_m,
+        min_conf,
+        stride_m,
+    )
+}
+
+/// Run Stage-2 `TopoPatchNet` ONNX inference from either a file path or in-memory `.nilm` bytes.
+#[cfg(feature = "native-ai")]
+pub fn detect_scene_topo_assets_from_source(
+    scene: &BevScene,
+    source: TopoModelSource<'_>,
     guide_polylines_m: &[Vec<[f64; 3]>],
     min_conf: f32,
     stride_m: f64,
@@ -357,11 +382,13 @@ pub fn detect_scene_topo_assets(
     if scene.voxel_ix.is_empty() {
         return Ok(Vec::new());
     }
-    if !onnx_path.is_file() {
-        return Err(PccError::InvalidData(format!(
-            "missing topo head ONNX model: {}",
-            onnx_path.display()
-        )));
+    if let TopoModelSource::Path(onnx_path) = source {
+        if !onnx_path.is_file() {
+            return Err(PccError::InvalidData(format!(
+                "missing topo head ONNX model: {}",
+                onnx_path.display()
+            )));
+        }
     }
 
     let mut cands = sample_polyline_candidates(guide_polylines_m, stride_m);
@@ -456,15 +483,19 @@ pub fn detect_scene_topo_assets(
     }
 
     let env = crate::native_extract::ort_env_shared()?;
-    let mut sess = Session::builder(env)
-        .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?
-        .commit_from_file(onnx_path)
-        .map_err(|e| {
+    let mut builder = Session::builder(env)
+        .map_err(|e| PccError::EngineUnavailable(format!("ORT session builder error: {e}")))?;
+    let mut sess = match source {
+        TopoModelSource::Path(onnx_path) => builder.commit_from_file(onnx_path).map_err(|e| {
             PccError::EngineUnavailable(format!(
                 "Failed to load topo head ONNX {}: {e}",
                 onnx_path.display()
             ))
-        })?;
+        })?,
+        TopoModelSource::Bytes(bytes) => builder.commit_from_memory(bytes).map_err(|e| {
+            PccError::EngineUnavailable(format!("Failed to load in-memory topo head ONNX: {e}"))
+        })?,
+    };
 
     let patch_len = TOPO_PATCH_CHANNELS * TOPO_PATCH_SIZE * TOPO_PATCH_SIZE;
     let batch_size = 128usize;

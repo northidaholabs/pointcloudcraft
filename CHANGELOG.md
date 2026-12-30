@@ -4,6 +4,9 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Unified `.nilm` bundle support for Stage-2 `topo_head.nilm` and `airborne-v1.nilm`**: extended `ModelManifest` and `VerifiedModelBundle` to verify optional `topo_head` and `airborne` entries matching `corridor/package_release.py`, added in-memory `ort` loading (`TopoModelSource::Bytes`) so encrypted bundles run Stage-2 `TopoPatchNet` without plaintext ONNX on disk.
+
 ## [1.1.0] - 2026-12-30
 
 ### Performance

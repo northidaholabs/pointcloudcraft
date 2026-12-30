@@ -187,6 +187,14 @@ pub struct ModelManifest {
     pub ground_component: Option<String>,
     #[serde(default)]
     pub vert_component: Option<String>,
+    #[serde(default)]
+    pub topo_head_plaintext_sha256: Option<String>,
+    #[serde(default)]
+    pub topo_head_component: Option<String>,
+    #[serde(default)]
+    pub airborne_plaintext_sha256: Option<String>,
+    #[serde(default)]
+    pub airborne_component: Option<String>,
     #[serde(default = "default_true")]
     pub include_rgb: bool,
     #[serde(default = "default_true")]
@@ -199,6 +207,10 @@ pub struct ModelManifest {
     pub outputs_are_probabilities: bool,
     pub ground: OnnxModelEntry,
     pub vertical: OnnxModelEntry,
+    #[serde(default)]
+    pub topo_head: Option<OnnxModelEntry>,
+    #[serde(default)]
+    pub airborne: Option<OnnxModelEntry>,
 }
 
 fn default_manifest_version() -> String {
@@ -236,6 +248,8 @@ pub struct VerifiedModelBundle {
     pub manifest: ModelManifest,
     pub ground_path: PathBuf,
     pub vertical_path: PathBuf,
+    pub topo_head_path: Option<PathBuf>,
+    pub airborne_path: Option<PathBuf>,
     pub license: Option<VerifiedLicense>,
 }
 
@@ -274,6 +288,10 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
     let vert_plaintext_sha256 = opt_str("vert_plaintext_sha256");
     let ground_component = opt_str("ground_component");
     let vert_component = opt_str("vert_component");
+    let topo_head_plaintext_sha256 = opt_str("topo_head_plaintext_sha256");
+    let topo_head_component = opt_str("topo_head_component");
+    let airborne_plaintext_sha256 = opt_str("airborne_plaintext_sha256");
+    let airborne_component = opt_str("airborne_component");
     let include_rgb = val
         .get("include_rgb")
         .or_else(|| val.get("rgb"))
@@ -354,6 +372,39 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
 
+    let parse_opt_entry = |prefix: &str, nested_key: &str| -> Option<OnnxModelEntry> {
+        let nested = models_obj.get(nested_key);
+        let file = nested
+            .and_then(|o| o.get("file").or_else(|| o.get("filename")))
+            .or_else(|| val.get(format!("{prefix}_file")))
+            .or_else(|| val.get(format!("{prefix}_onnx")))
+            .and_then(|v| v.as_str())?
+            .to_string();
+        let sha256 = nested
+            .and_then(|o| o.get("sha256"))
+            .or_else(|| val.get(format!("{prefix}_sha256")))
+            .and_then(|v| v.as_str())?
+            .to_string();
+        let in_channels = nested
+            .and_then(|o| o.get("in_channels"))
+            .or_else(|| val.get(format!("{prefix}_in_channels")))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let out_channels = nested
+            .and_then(|o| o.get("out_channels").or_else(|| o.get("outputs")))
+            .or_else(|| val.get(format!("{prefix}_outputs")))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        Some(OnnxModelEntry {
+            file,
+            sha256,
+            in_channels,
+            out_channels,
+        })
+    };
+    let topo_head = parse_opt_entry("topo_head", "topo_head");
+    let airborne = parse_opt_entry("airborne", "airborne");
+
     Ok(ModelManifest {
         schema,
         version,
@@ -366,6 +417,10 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
         vert_plaintext_sha256,
         ground_component,
         vert_component,
+        topo_head_plaintext_sha256,
+        topo_head_component,
+        airborne_plaintext_sha256,
+        airborne_component,
         include_rgb,
         include_phys,
         include_intensity_mask,
@@ -382,6 +437,8 @@ pub(crate) fn parse_manifest_json(raw: &str) -> Result<ModelManifest> {
             in_channels: vert_in,
             out_channels: vert_out,
         },
+        topo_head,
+        airborne,
     })
 }
 
@@ -489,6 +546,25 @@ pub fn load_and_verify_manifest_with_key(
     verify_sha256_strict(&ground_path, &manifest.ground.sha256, "ground")?;
     verify_sha256_strict(&vertical_path, &manifest.vertical.sha256, "vertical")?;
 
+    let topo_head_path = match manifest.topo_head.as_ref() {
+        Some(entry) => {
+            validate_safe_rel_filename(&entry.file)?;
+            let p = model_dir.join(&entry.file);
+            verify_sha256_strict(&p, &entry.sha256, "topo_head")?;
+            Some(p)
+        }
+        None => None,
+    };
+    let airborne_path = match manifest.airborne.as_ref() {
+        Some(entry) => {
+            validate_safe_rel_filename(&entry.file)?;
+            let p = model_dir.join(&entry.file);
+            verify_sha256_strict(&p, &entry.sha256, "airborne")?;
+            Some(p)
+        }
+        None => None,
+    };
+
     let license = if manifest.is_nilm() {
         let lic = discover_and_verify_license_with_key(
             model_dir,
@@ -518,6 +594,8 @@ pub fn load_and_verify_manifest_with_key(
         manifest,
         ground_path,
         vertical_path,
+        topo_head_path,
+        airborne_path,
         license,
     })
 }
@@ -561,6 +639,67 @@ pub fn decrypt_verified_bundle_in_memory(
         bundle.manifest.vert_plaintext_sha256.as_deref(),
     )?;
     Ok((ground, vert))
+}
+
+/// Decrypt an optional component (e.g. `topo_head.nilm` or `airborne-v1.nilm`) strictly in memory.
+pub fn decrypt_optional_component_in_memory(
+    bundle: &VerifiedModelBundle,
+    path: &Path,
+    default_component: &str,
+    component_override: Option<&str>,
+    expected_plaintext_sha256: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let lic = bundle.license.as_ref().ok_or_else(|| {
+        PccError::InvalidData("Missing verified nilabs.lic for encrypted .nilm model bundle".into())
+    })?;
+    let license_id = bundle
+        .manifest
+        .license_id
+        .as_deref()
+        .unwrap_or_else(|| lic.license_id());
+    let component = component_override.unwrap_or(default_component);
+    decrypt_nilm_file(
+        path,
+        lic.bundle_key(),
+        license_id,
+        &bundle.manifest.version,
+        component,
+        expected_plaintext_sha256,
+    )
+}
+
+/// Decrypt optional `topo_head.nilm` from a verified bundle into `Zeroizing<Vec<u8>>`.
+pub fn decrypt_topo_head_in_memory(
+    bundle: &VerifiedModelBundle,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(path) = bundle.topo_head_path.as_deref() else {
+        return Ok(None);
+    };
+    let bytes = decrypt_optional_component_in_memory(
+        bundle,
+        path,
+        "topo_head",
+        bundle.manifest.topo_head_component.as_deref(),
+        bundle.manifest.topo_head_plaintext_sha256.as_deref(),
+    )?;
+    Ok(Some(bytes))
+}
+
+/// Decrypt optional `airborne-v1.nilm` from a verified bundle into `Zeroizing<Vec<u8>>`.
+pub fn decrypt_airborne_in_memory(
+    bundle: &VerifiedModelBundle,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(path) = bundle.airborne_path.as_deref() else {
+        return Ok(None);
+    };
+    let bytes = decrypt_optional_component_in_memory(
+        bundle,
+        path,
+        "airborne",
+        bundle.manifest.airborne_component.as_deref(),
+        bundle.manifest.airborne_plaintext_sha256.as_deref(),
+    )?;
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -761,5 +900,132 @@ mod tests {
             err.to_string().contains("feature_spec_hash mismatch"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn manifest_parses_and_decrypts_optional_topo_and_airborne_nilm() {
+        use crate::license::{LicenseFile, LicensePayload, LICENSE_SCHEMA_V1};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("pcc_nilm_opt_components_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let _guard = CleanupDir(dir.clone());
+
+        let bundle_key = [0xABu8; 32];
+        let nonce = [0x22u8; 12];
+        let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let verifying_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let payload = LicensePayload {
+            bundle_key_hex: hex::encode(bundle_key),
+            email: "ops@unified.example".into(),
+            firm_name: "Unified Survey Co".into(),
+            issued_at: "2026-12-30".into(),
+            license_id: "LIC-UNIFIED-001".into(),
+            products: vec!["corridor".into()],
+            schema: LICENSE_SCHEMA_V1.into(),
+            tier: "offline-workstation".into(),
+            updates_until: "2027-12-31".into(),
+        };
+        let payload_canonical = serde_json::to_string(&payload).expect("canonical json");
+        let sig = signing_key.sign(payload_canonical.as_bytes());
+        let lic_file = LicenseFile {
+            payload,
+            payload_canonical,
+            signature_hex: hex::encode(sig.to_bytes()),
+        };
+        std::fs::write(
+            dir.join("nilabs.lic"),
+            serde_json::to_string_pretty(&lic_file).unwrap(),
+        )
+        .expect("write lic");
+
+        let mk_ct = |pt: &[u8], comp: &str| {
+            encrypt_nilm_bytes(pt, &bundle_key, &nonce, "LIC-UNIFIED-001", "v6.3", comp)
+                .expect("encrypt")
+        };
+        let g_pt = b"ground-onnx-bytes";
+        let v_pt = b"vert-onnx-bytes";
+        let t_pt = b"topo-onnx-bytes";
+        let a_pt = b"airborne-onnx-bytes";
+
+        let g_ct = mk_ct(g_pt, "ground");
+        let v_ct = mk_ct(v_pt, "vert");
+        let t_ct = mk_ct(t_pt, "topo_head");
+        let a_ct = mk_ct(a_pt, "airborne");
+
+        std::fs::write(dir.join("corridor-ground.nilm"), &g_ct).expect("write g");
+        std::fs::write(dir.join("corridor-vert.nilm"), &v_ct).expect("write v");
+        std::fs::write(dir.join("topo_head.nilm"), &t_ct).expect("write t");
+        std::fs::write(dir.join("airborne-v1.nilm"), &a_ct).expect("write a");
+
+        let manifest = serde_json::json!({
+            "schema": "nilabs-corridor-onnx/v1",
+            "format": NILM_FORMAT_V1,
+            "version": "v6.3",
+            "release_date": "2026-12-30",
+            "license_id": "LIC-UNIFIED-001",
+            "ground": { "file": "corridor-ground.nilm", "sha256": sha256_bytes(&g_ct) },
+            "vertical": { "file": "corridor-vert.nilm", "sha256": sha256_bytes(&v_ct) },
+            "topo_head": { "file": "topo_head.nilm", "sha256": sha256_bytes(&t_ct) },
+            "airborne": { "file": "airborne-v1.nilm", "sha256": sha256_bytes(&a_ct) },
+            "ground_plaintext_sha256": sha256_bytes(g_pt),
+            "vert_plaintext_sha256": sha256_bytes(v_pt),
+            "topo_head_plaintext_sha256": sha256_bytes(t_pt),
+            "airborne_plaintext_sha256": sha256_bytes(a_pt),
+            "ground_component": "ground",
+            "vert_component": "vert",
+            "topo_head_component": "topo_head",
+            "airborne_component": "airborne"
+        });
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .expect("write manifest");
+
+        let verified = load_and_verify_manifest_with_key(&dir, &verifying_key_hex)
+            .expect("verify unified bundle");
+        assert!(verified.topo_head_path.is_some());
+        assert!(verified.airborne_path.is_some());
+        assert_eq!(
+            decrypt_topo_head_in_memory(&verified)
+                .expect("decrypt topo")
+                .expect("some topo")
+                .as_slice(),
+            t_pt
+        );
+        assert_eq!(
+            decrypt_airborne_in_memory(&verified)
+                .expect("decrypt airborne")
+                .expect("some airborne")
+                .as_slice(),
+            a_pt
+        );
+
+        // Wrong component AAD must fail decryption.
+        assert!(decrypt_optional_component_in_memory(
+            &verified,
+            verified.topo_head_path.as_deref().unwrap(),
+            "wrong_comp",
+            Some("wrong_comp"),
+            None,
+        )
+        .is_err());
+
+        // Tampered optional topo_head.nilm must fail SHA-256 verification.
+        let mut bad_t = t_ct.clone();
+        *bad_t.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(dir.join("topo_head.nilm"), &bad_t).expect("write bad t");
+        let err = load_and_verify_manifest_with_key(&dir, &verifying_key_hex)
+            .expect_err("tampered topo_head.nilm must fail");
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
     }
 }
