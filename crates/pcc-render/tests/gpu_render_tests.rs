@@ -1,0 +1,795 @@
+use glam::Vec3;
+use pcc_core::CloudPointGpu;
+use pcc_render::{
+    build_ground_grid, build_slice_box_lines, ColorMode, IntensityColormap, LineVertexGpu,
+    OrbitCamera, PointCloudRenderer, RenderParams, SliceBox,
+};
+
+fn block_on_simple<F: std::future::Future>(fut: F) -> F::Output {
+    use std::pin::pin;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn noop(_: *const ()) {}
+    fn clone(p: *const ()) -> RawWaker {
+        RawWaker::new(p, &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut);
+    loop {
+        if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+            return val;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::default();
+    let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))?;
+    block_on_simple(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("pcc_headless_test_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: Default::default(),
+        },
+        None,
+    ))
+    .ok()
+}
+
+fn readback_texture_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let bytes_per_row = (w * 4).div_ceil(256) * 256;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pcc_test_readback"),
+        size: (bytes_per_row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(enc.finish()));
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range();
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        let start = (row * bytes_per_row) as usize;
+        rgba.extend_from_slice(&mapped[start..start + (w * 4) as usize]);
+    }
+    rgba
+}
+
+#[test]
+fn headless_wgpu_renders_demo_corridor_and_decouples_line_cache() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let cloud = pcc_core::PointCloud::demo_corridor();
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(cloud.bounds.min_local, cloud.bounds.max_local);
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert!(
+        !renderer.compute_buffers_allocated(),
+        "compute framebuffers must be lazily allocated"
+    );
+    renderer.set_lod_budget(10_000);
+    renderer.upload_points(&device, &cloud.points);
+    let mut lines = build_ground_grid(cloud.bounds.min_local, cloud.bounds.max_local);
+    let slice = SliceBox {
+        enabled: true,
+        min: [-10.0, -13.5, 0.0],
+        max: [10.0, 13.5, 7.5],
+    };
+    lines.extend(build_slice_box_lines(&slice));
+    renderer.upload_lines(&device, &lines);
+
+    let params = RenderParams {
+        view_proj: cam.view_proj(320.0 / 240.0),
+        viewport_size: [320, 240],
+        point_size: 2.5, // Exercises Early-Z fast path (<= 2.5)
+        color_mode: ColorMode::AsprsClass,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.6,
+        use_compute_raster: false,
+        z_min: cloud.bounds.min_local[2],
+        z_max: cloud.bounds.max_local[2],
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice,
+    };
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut encoder, &params);
+    queue.submit(Some(encoder.finish()));
+    assert_eq!(renderer.render_pass_count(), 1);
+    assert_eq!(renderer.line_pass_count(), 1);
+    assert!(!renderer.compute_buffers_allocated());
+
+    // Identical RenderParams + unchanged lines must skip BOTH point and line passes.
+    let mut enc_cached = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_cached, &params);
+    queue.submit(Some(enc_cached.finish()));
+    assert_eq!(renderer.render_pass_count(), 1);
+    assert_eq!(renderer.line_pass_count(), 1);
+
+    // Interactive LOD draw path must invalidate point cache and render a valid frame.
+    let mut lod_params = params;
+    lod_params.interactive_lod = true;
+    let mut enc_lod = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_lod, &lod_params);
+    queue.submit(Some(enc_lod.finish()));
+    assert_eq!(renderer.render_pass_count(), 2);
+
+    // Re-uploading lines ONLY must trigger 0 new point passes while updating rendered line pixels!
+    let mut enc_restore = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_restore, &params);
+    queue.submit(Some(enc_restore.finish()));
+    let pts_before_line = renderer.render_pass_count();
+    let lines_before_line = renderer.line_pass_count();
+    let (_, _, before_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+
+    let bright_line = vec![
+        LineVertexGpu {
+            pos: [-20.0, 0.0, 12.0],
+            color: [1.0, 0.0, 1.0, 1.0],
+        },
+        LineVertexGpu {
+            pos: [20.0, 0.0, 12.0],
+            color: [1.0, 0.0, 1.0, 1.0],
+        },
+    ];
+    renderer.upload_lines(&device, &bright_line);
+    let mut enc_lines = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_lines, &params);
+    queue.submit(Some(enc_lines.finish()));
+    assert_eq!(
+        renderer.render_pass_count(),
+        pts_before_line,
+        "upload_lines must NOT trigger a point-cloud re-render"
+    );
+    assert_eq!(renderer.line_pass_count(), lines_before_line + 1);
+    let (_, _, after_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_ne!(
+        before_px, after_px,
+        "updated line buffer must visibly update composited frame"
+    );
+
+    // Restore original lines and verify re-uploading points invalidates the point cache.
+    renderer.upload_lines(&device, &lines);
+    renderer.upload_points(&device, &cloud.points);
+    let mut enc_pts = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_pts, &params);
+    queue.submit(Some(enc_pts.finish()));
+    assert_eq!(renderer.render_pass_count(), pts_before_line + 1);
+
+    let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_eq!((w, h), (320, 240));
+    let non_bg = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 55 || px[1] > 55 || px[2] > 60)
+        .count();
+    assert!(
+        non_bg > 1_000,
+        "expected >1000 rendered point/grid pixels, got {}",
+        non_bg
+    );
+
+    // Verify circular discard path (point_size > 2.5) and class spotlight.
+    let mut spot_params = params;
+    spot_params.point_size = 6.0;
+    spot_params.highlight_class = Some(15);
+    spot_params.slice.enabled = false;
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc2, &spot_params);
+    queue.submit(Some(enc2.finish()));
+    let (_, _, rgba_spot) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    let orange_pixels = rgba_spot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 200 && px[1] > 120 && px[2] < 130)
+        .count();
+    assert!(
+        orange_pixels > 50,
+        "expected >50 bright orange spotlight pole pixels, got {}",
+        orange_pixels
+    );
+
+    // Enabling compute mode lazily allocates compute framebuffers.
+    let mut cs_params = params;
+    cs_params.use_compute_raster = true;
+    let mut enc_cs = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_cs, &cs_params);
+    queue.submit(Some(enc_cs.finish()));
+    assert!(renderer.compute_buffers_allocated());
+    let (_, _, rgba_cs) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    let cs_non_bg = rgba_cs
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 55 || px[1] > 55 || px[2] > 60)
+        .count();
+    assert!(
+        cs_non_bg > 1_000,
+        "expected >1000 compute-rasterized pixels, got {}",
+        cs_non_bg
+    );
+}
+
+#[test]
+fn per_chunk_cpu_culling_skips_hidden_class_slice_and_sor_chunks() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.clear_points();
+
+    // Chunk 0: Ground (class 2) at x in [0, 5]
+    let chunk0: Vec<CloudPointGpu> = (0..100)
+        .map(|i| CloudPointGpu::new([i as f32 * 0.05, 0.0, 0.0], 0.5, [200, 180, 120, 255], 2))
+        .collect();
+    // Chunk 1: All SOR-outlier Building (class 6) at x in [50, 55]
+    let chunk1: Vec<CloudPointGpu> = (0..100)
+        .map(|i| {
+            let mut p = CloudPointGpu::new(
+                [50.0 + i as f32 * 0.05, 0.0, 0.0],
+                0.5,
+                [220, 80, 60, 255],
+                6,
+            );
+            p.set_sor_outlier(true);
+            p
+        })
+        .collect();
+    renderer.append_point_chunk(&device, &chunk0);
+    renderer.append_point_chunk(&device, &chunk1);
+
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds([0.0, -5.0, -1.0], [55.0, 5.0, 1.0]);
+    let base = RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [128, 128],
+        point_size: 2.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: false,
+        z_min: -1.0,
+        z_max: 1.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+    };
+
+    // Hide class 6 -> chunk 1 culled.
+    let mut p_cls = base;
+    p_cls.class_mask = !(1u32 << 6);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &p_cls);
+    queue.submit(Some(enc.finish()));
+    assert_eq!(renderer.culled_chunks_last_frame(), 1);
+
+    // Slice covering only x in [-5, 10] -> chunk 1 culled.
+    let mut p_slice = base;
+    p_slice.slice = SliceBox {
+        enabled: true,
+        min: [-5.0, -5.0, -5.0],
+        max: [10.0, 5.0, 5.0],
+    };
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc2, &p_slice);
+    queue.submit(Some(enc2.finish()));
+    assert_eq!(renderer.culled_chunks_last_frame(), 1);
+
+    // Hide SOR outliers -> chunk 1 (all outliers) culled.
+    let mut p_sor = base;
+    p_sor.hide_sor_outliers = true;
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc3, &p_sor);
+    queue.submit(Some(enc3.finish()));
+    assert_eq!(renderer.culled_chunks_last_frame(), 1);
+}
+
+#[test]
+fn headless_compute_occludes_rear_wall_at_close_zoom_and_edl_adds_depth_contrast() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let mut pts = Vec::new();
+    for ix in -20..=20 {
+        for iz in -20..=20 {
+            pts.push(CloudPointGpu::new(
+                [ix as f32 * 0.14, 0.0, iz as f32 * 0.14],
+                0.8,
+                [245, 5, 5, 255],
+                6,
+            ));
+        }
+    }
+    for ix in -85..=85 {
+        for iz in -85..=85 {
+            pts.push(CloudPointGpu::new(
+                [ix as f32 * 0.06, 3.0, iz as f32 * 0.06],
+                0.8,
+                [5, 5, 245, 255],
+                6,
+            ));
+        }
+    }
+
+    let mut cam = OrbitCamera::default();
+    cam.focus_on([0.0, 0.0, 0.0], 8.0);
+    cam.yaw = -std::f32::consts::FRAC_PI_2;
+    cam.pitch = 0.0;
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.upload_points(&device, &pts);
+
+    // Compute separable dilation (point_size=8.0 -> r=4) must keep red front wall solid and blue_bleed=0.
+    let params = RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 8.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: true,
+        z_min: -5.0,
+        z_max: 5.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+    };
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &params);
+    queue.submit(Some(enc.finish()));
+    assert_eq!(renderer.compute_pass_count(), 1);
+
+    let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    let mut red_center = 0usize;
+    let mut blue_bleed = 0usize;
+    for y in 55..105 {
+        for x in 55..105 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            if r > 180 && b < 80 && g < 80 {
+                red_center += 1;
+            } else if b > 150 && r < 80 {
+                blue_bleed += 1;
+            }
+        }
+    }
+    assert!(
+        red_center > 2_000,
+        "expected solid red front wall, got {}",
+        red_center
+    );
+    assert_eq!(
+        blue_bleed, 0,
+        "rear blue wall bled through front red wall in compute mode ({} pixels)",
+        blue_bleed
+    );
+
+    // EDL blit post-pass check.
+    let blit_target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pcc_test_edl_target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let blit_view = blit_target.create_view(&Default::default());
+    let run_blit = |renderer: &mut PointCloudRenderer, edl: f32| -> Vec<u8> {
+        let mut p = params;
+        p.edl_strength = edl;
+        let mut e = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut e, &p);
+        {
+            let mut rpass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pcc_test_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &blit_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            renderer.blit(&mut rpass);
+        }
+        queue.submit(Some(e.finish()));
+        readback_texture_rgba(&device, &queue, &blit_target, w, h)
+    };
+    let flat_px = run_blit(&mut renderer, 0.0);
+    let edl_px = run_blit(&mut renderer, 0.6);
+    assert_ne!(flat_px, edl_px);
+    assert_eq!(&flat_px[0..4], &edl_px[0..4]);
+    let sum_flat: u64 = flat_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+        .sum();
+    let sum_edl: u64 = edl_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+        .sum();
+    assert!(sum_edl < sum_flat);
+
+    // Matrix test across compute × lod × edl × point_size.
+    renderer.set_lod_budget(15_000);
+    renderer.upload_points(&device, &pts);
+    for use_compute in [false, true] {
+        for interactive_lod in [false, true] {
+            for edl in [0.0f32, 0.6f32] {
+                for pt_px in [2.0f32, 10.0f32] {
+                    let before_cs = renderer.compute_pass_count();
+                    let mut p = params;
+                    p.use_compute_raster = use_compute;
+                    p.interactive_lod = interactive_lod;
+                    p.edl_strength = edl;
+                    p.point_size = pt_px;
+                    let mut e = device.create_command_encoder(&Default::default());
+                    renderer.render_offscreen(&device, &queue, &mut e, &p);
+                    queue.submit(Some(e.finish()));
+                    if use_compute {
+                        assert_eq!(renderer.compute_pass_count(), before_cs + 1);
+                    }
+                    let (_, _, out) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+                    let non_bg = out
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
+                        .count();
+                    assert!(
+                        non_bg > 1_000,
+                        "combo compute={} lod={} edl={} pt={} rendered blank ({} px)",
+                        use_compute,
+                        interactive_lod,
+                        edl,
+                        pt_px,
+                        non_bg
+                    );
+                }
+            }
+        }
+    }
+
+    // Progressive streaming + class mask + point_size scaling.
+    let mid = pts.len() / 2;
+    renderer.clear_points();
+    renderer.append_point_chunk(&device, &pts[..mid]);
+    let before_prog = renderer.render_pass_count();
+    let mut e1 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut e1, &params);
+    queue.submit(Some(e1.finish()));
+    assert_eq!(renderer.render_pass_count(), before_prog + 1);
+
+    renderer.append_point_chunk(&device, &pts[mid..]);
+    let mut e2 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut e2, &params);
+    queue.submit(Some(e2.finish()));
+    assert_eq!(renderer.render_pass_count(), before_prog + 2);
+
+    for use_compute in [false, true] {
+        let mut masked = params;
+        masked.use_compute_raster = use_compute;
+        masked.class_mask = !(1u32 << 6);
+        let mut em = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut em, &masked);
+        queue.submit(Some(em.finish()));
+        let (_, _, masked_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let visible_wall_px = masked_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 60 || px[1] > 60 || px[2] > 60)
+            .count();
+        assert_eq!(visible_wall_px, 0);
+
+        let sparse = vec![
+            CloudPointGpu::new([-4.0, 0.0, 0.0], 0.8, [255, 220, 40, 255], 2),
+            CloudPointGpu::new([0.0, 0.0, 0.0], 0.8, [255, 220, 40, 255], 2),
+            CloudPointGpu::new([4.0, 0.0, 0.0], 0.8, [255, 220, 40, 255], 2),
+        ];
+        renderer.upload_points(&device, &sparse);
+        let mut small_p = params;
+        small_p.use_compute_raster = use_compute;
+        small_p.point_size = 2.0;
+        let mut es = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut es, &small_p);
+        queue.submit(Some(es.finish()));
+        let (_, _, small_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let small_cnt = small_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 120 && px[1] > 100)
+            .count();
+
+        let mut big_p = small_p;
+        big_p.point_size = 8.0;
+        let mut eb = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut eb, &big_p);
+        queue.submit(Some(eb.finish()));
+        let (_, _, big_px) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let big_cnt = big_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 120 && px[1] > 100)
+            .count();
+        assert!(
+            small_cnt > 0 && big_cnt > small_cnt * 3,
+            "point_size 8.0 must cover >3x more pixels than 2.0 (compute={}, small={}, big={})",
+            use_compute,
+            small_cnt,
+            big_cnt
+        );
+        renderer.upload_points(&device, &pts);
+    }
+}
+
+#[test]
+fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut inlier = CloudPointGpu::new([0.0, 0.0, 0.0], 0.55, [200, 200, 200, 255], 11);
+    let mut outlier = CloudPointGpu::new([2.5, 0.0, 0.5], 0.9, [255, 40, 40, 255], 11);
+    outlier.set_sor_outlier(true);
+    inlier.set_sor_outlier(false);
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.upload_points(&device, &[inlier, outlier]);
+
+    let mut cam = OrbitCamera {
+        target: Vec3::new(0.0, 0.0, 0.0),
+        distance: 10.0,
+        ..Default::default()
+    };
+    cam.set_top_ortho_view();
+
+    let render_center = |renderer: &mut PointCloudRenderer,
+                         cmap: IntensityColormap,
+                         hide_sor: bool,
+                         use_compute: bool,
+                         edl: f32|
+     -> (Vec<u8>, [u8; 3]) {
+        let params = RenderParams {
+            view_proj: cam.view_proj(1.0),
+            viewport_size: [96, 96],
+            point_size: 12.0,
+            color_mode: ColorMode::Intensity,
+            highlight_class: None,
+            class_mask: u32::MAX,
+            interactive_lod: false,
+            edl_strength: edl,
+            use_compute_raster: use_compute,
+            z_min: -1.0,
+            z_max: 2.0,
+            intensity_min: 0.0,
+            intensity_max: 1.0,
+            intensity_colormap: cmap,
+            hide_sor_outliers: hide_sor,
+            ortho_edl_scale: cam.ortho_edl_scale(),
+            slice: SliceBox::default(),
+        };
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc, &params);
+        queue.submit(Some(enc.finish()));
+        let (_w, _h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+        let idx = (48 * 96 + 48) * 4;
+        (rgba.clone(), [rgba[idx], rgba[idx + 1], rgba[idx + 2]])
+    };
+
+    for use_compute in [false, true] {
+        let (_, gray) = render_center(
+            &mut renderer,
+            IntensityColormap::Grayscale,
+            false,
+            use_compute,
+            0.0,
+        );
+        let (_, paint) = render_center(
+            &mut renderer,
+            IntensityColormap::Paint,
+            false,
+            use_compute,
+            0.0,
+        );
+        let (_, iron) = render_center(
+            &mut renderer,
+            IntensityColormap::Ironbow,
+            false,
+            use_compute,
+            0.0,
+        );
+        assert_ne!(gray, paint);
+        assert_ne!(gray, iron);
+        assert_ne!(paint, iron);
+        assert!(paint[2] >= paint[0]);
+        assert!(iron[0] > iron[2]);
+
+        let (fb_all, _) = render_center(
+            &mut renderer,
+            IntensityColormap::Grayscale,
+            false,
+            use_compute,
+            0.6,
+        );
+        let (fb_sor, center_sor) = render_center(
+            &mut renderer,
+            IntensityColormap::Grayscale,
+            true,
+            use_compute,
+            0.6,
+        );
+        let bright_px = |buf: &[u8]| -> usize {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 80 || p[1] > 80 || p[2] > 80)
+                .count()
+        };
+        assert!(bright_px(&fb_sor) < bright_px(&fb_all));
+        assert!(center_sor[0] > 40);
+
+        let lo_pt = CloudPointGpu::new([0.0, 0.0, 0.0], 0.8, [220, 220, 220, 255], 11);
+        let hi_pt = CloudPointGpu::new([0.9, 0.0, 4.0], 0.8, [220, 220, 220, 255], 11);
+        renderer.upload_points(&device, &[lo_pt, hi_pt]);
+        let blit_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pcc_test_ortho_edl_target"),
+            size: wgpu::Extent3d {
+                width: 96,
+                height: 96,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let blit_view = blit_target.create_view(&Default::default());
+        let run_ortho_blit = |renderer: &mut PointCloudRenderer, edl: f32| -> Vec<u8> {
+            let p = RenderParams {
+                view_proj: cam.view_proj(1.0),
+                viewport_size: [96, 96],
+                point_size: 12.0,
+                color_mode: ColorMode::Intensity,
+                highlight_class: None,
+                class_mask: u32::MAX,
+                interactive_lod: false,
+                edl_strength: edl,
+                use_compute_raster: use_compute,
+                z_min: -1.0,
+                z_max: 5.0,
+                intensity_min: 0.0,
+                intensity_max: 1.0,
+                intensity_colormap: IntensityColormap::Grayscale,
+                hide_sor_outliers: false,
+                ortho_edl_scale: cam.ortho_edl_scale(),
+                slice: SliceBox::default(),
+            };
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_offscreen(&device, &queue, &mut enc, &p);
+            {
+                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pcc_test_ortho_blit_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &blit_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                renderer.blit(&mut rpass);
+            }
+            queue.submit(Some(enc.finish()));
+            readback_texture_rgba(&device, &queue, &blit_target, 96, 96)
+        };
+        let fb_no_edl = run_ortho_blit(&mut renderer, 0.0);
+        let fb_edl = run_ortho_blit(&mut renderer, 0.6);
+        let luma_sum = |buf: &[u8]| -> u64 {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 80)
+                .map(|p| p[0] as u64)
+                .sum()
+        };
+        let min_lit = |buf: &[u8]| -> u8 {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 60)
+                .map(|p| p[0])
+                .min()
+                .unwrap_or(255)
+        };
+        assert!(
+            luma_sum(&fb_edl) < luma_sum(&fb_no_edl) && min_lit(&fb_edl) < min_lit(&fb_no_edl),
+            "ortho EDL must darken lower step adjacent to higher neighbor (compute={})",
+            use_compute
+        );
+        renderer.upload_points(&device, &[inlier, outlier]);
+    }
+}

@@ -171,6 +171,12 @@ fn fs_points(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color * shade, 1.0);
 }
 
+// Fast path without `discard` for small splats (<= 2.5 px), preserving hardware Early-Z rejection.
+@fragment
+fn fs_points_fast(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+
 // 3D Line overlay pass (ground reference grid, CAD polylines, cyan slice box).
 struct LineVertex {
     @location(0) pos: vec3<f32>,

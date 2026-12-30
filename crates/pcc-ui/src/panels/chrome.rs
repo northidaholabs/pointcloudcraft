@@ -218,6 +218,8 @@ impl PccApp {
                             .on_hover_text("Pure-WGSL compute-shader software rasterizer (atomicMin + screen-space gather)");
                         ui.checkbox(&mut self.fast_orbit_lod, "Fast Orbit LOD (16M)")
                             .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
+                        ui.checkbox(&mut self.drag_res_scale, "HiDPI Drag Scale")
+                            .on_hover_text("Render at 1.0x logical resolution while dragging on HiDPI displays, refining to full DPI when idle");
                         if ui
                             .checkbox(&mut self.show_grid, "Ground Grid")
                             .on_hover_text("Show or hide the 3D ground reference grid")

@@ -71,6 +71,17 @@ pub(crate) fn is_interactive_lod_active(last_interaction: Option<Instant>, now: 
     last_interaction.is_some_and(|t| now.saturating_duration_since(t) < INTERACTIVE_REFINE_DELAY)
 }
 
+/// Compute effective offscreen render scale (`pixels_per_point`).
+/// When `drag_res_scale` is enabled on HiDPI displays (`ppp > 1.0`), temporarily renders at
+/// logical `1.0x` during active camera drag and snaps back to full `ppp` once idle.
+pub(crate) fn effective_render_ppp(ppp: f32, drag_res_scale: bool, is_dragging: bool) -> f32 {
+    if drag_res_scale && is_dragging && ppp > 1.0 {
+        1.0
+    } else {
+        ppp.max(1.0)
+    }
+}
+
 /// Compute effective logical point size in pixels.
 /// When `auto_enabled` is true, projects the cloud's estimated world-space point spacing
 /// (`sqrt(footprint_area / point_count)`) at `cam_distance` so dense 200 m+ corridors stay
@@ -776,6 +787,11 @@ mod tests {
             Some(t0),
             t0 + INTERACTIVE_REFINE_DELAY + Duration::from_millis(1)
         ));
+
+        assert_eq!(effective_render_ppp(2.0, true, true), 1.0);
+        assert_eq!(effective_render_ppp(2.0, true, false), 2.0);
+        assert_eq!(effective_render_ppp(2.0, false, true), 2.0);
+        assert_eq!(effective_render_ppp(1.0, true, true), 1.0);
     }
 
     #[test]

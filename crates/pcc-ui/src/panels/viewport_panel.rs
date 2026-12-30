@@ -1,6 +1,7 @@
 use crate::theme;
 use crate::viewport::{
-    effective_point_size, is_interactive_lod_active, visible_points_for_mask, ViewportCallback,
+    effective_point_size, effective_render_ppp, is_interactive_lod_active, visible_points_for_mask,
+    ViewportCallback,
 };
 use crate::workspace::{qa_flag_is_visible, ReviewTab};
 use crate::PccApp;
@@ -105,18 +106,19 @@ impl PccApp {
                 }
 
                 let now = Instant::now();
-                if self.fast_orbit_lod && camera_moved {
+                if (self.fast_orbit_lod || self.drag_res_scale) && camera_moved {
                     self.last_camera_interaction = Some(now);
                 }
-                let interactive_lod = self.fast_orbit_lod
-                    && is_interactive_lod_active(self.last_camera_interaction, now);
-                if !interactive_lod {
+                let is_dragging = is_interactive_lod_active(self.last_camera_interaction, now);
+                if !is_dragging {
                     self.last_camera_interaction = None;
                 }
+                let interactive_lod = self.fast_orbit_lod && is_dragging;
 
                 let ppp = ctx.pixels_per_point();
-                let w = ((rect.width() * ppp).round() as u32).max(1);
-                let h = ((rect.height() * ppp).round() as u32).max(1);
+                let render_ppp = effective_render_ppp(ppp, self.drag_res_scale, is_dragging);
+                let w = ((rect.width() * render_ppp).round() as u32).max(1);
+                let h = ((rect.height() * render_ppp).round() as u32).max(1);
                 let aspect = w as f32 / h as f32;
 
                 let eff_px = effective_point_size(
@@ -305,7 +307,7 @@ impl PccApp {
                 let params = RenderParams {
                     view_proj: self.camera.view_proj(aspect),
                     viewport_size: [w, h],
-                    point_size: eff_px * ppp,
+                    point_size: eff_px * render_ppp,
                     color_mode: self.color_mode,
                     highlight_class: self.highlight_class,
                     class_mask: self.class_mask,

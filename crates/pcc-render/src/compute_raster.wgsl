@@ -132,8 +132,12 @@ fn cs_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = u32(clamp((ndc.x * 0.5 + 0.5) * f32(fb_info.fb_width), 0.0, f32(fb_info.fb_width - 1u)));
     let py = u32(clamp((0.5 - ndc.y * 0.5) * f32(fb_info.fb_height), 0.0, f32(fb_info.fb_height - 1u)));
+    let pix = py * fb_info.fb_width + px;
     let depth_u32 = u32(clamp(ndc.z, 0.0, 1.0) * 4294967040.0);
-    atomicMin(&fb_depth[py * fb_info.fb_width + px], depth_u32);
+    // Read-first early-out avoids heavy L2 atomic contention on dense pixels.
+    if (depth_u32 < atomicLoad(&fb_depth[pix])) {
+        atomicMin(&fb_depth[pix], depth_u32);
+    }
 }
 
 @compute @workgroup_size(256)
@@ -277,6 +281,86 @@ fn fs_resolve(in: ResolveOut) -> FragResolve {
                 best_d = nd;
                 best_col = res_color[pix];
             }
+        }
+    }
+
+    var out: FragResolve;
+    if (best_d == 0xFFFFFFFFu) {
+        out.color = vec4<f32>(0.018, 0.022, 0.030, 1.0);
+        out.depth = 1.0;
+    } else {
+        out.color = unpack4x8unorm(best_col);
+        out.depth = f32(best_d) / 4294967040.0;
+    }
+    return out;
+}
+
+// Separable 2-pass min-depth dilation for large splat radii (r >= 3):
+// Pass H (compute): gathers [-r..r] horizontally into tmp buffers.
+// Pass V (fragment resolve): gathers [-r..r] vertically into color + Depth32Float.
+// Cuts r=7 reads/px from ~157 to 30 while preserving front-over-rear occlusion.
+@group(0) @binding(0)
+var<uniform> dil_meta: ChunkMeta;
+@group(0) @binding(1)
+var<storage, read> dil_depth_in: array<u32>;
+@group(0) @binding(2)
+var<storage, read> dil_color_in: array<u32>;
+@group(0) @binding(3)
+var<storage, read_write> dil_depth_out: array<u32>;
+@group(0) @binding(4)
+var<storage, read_write> dil_color_out: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn cs_dilate_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = dil_meta.fb_width;
+    let h = dil_meta.fb_height;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let px = i32(gid.x);
+    let max_x = i32(w) - 1;
+    let r = i32(clamp(round((dil_meta.point_size - 1.0) * 0.5), 0.0, 7.0));
+    let row_off = gid.y * w;
+
+    var best_d = 0xFFFFFFFFu;
+    var best_col = 0u;
+    for (var dx = -r; dx <= r; dx = dx + 1) {
+        let nx = px + dx;
+        if (nx < 0 || nx > max_x) {
+            continue;
+        }
+        let idx = row_off + u32(nx);
+        let nd = dil_depth_in[idx];
+        if (nd < best_d) {
+            best_d = nd;
+            best_col = dil_color_in[idx];
+        }
+    }
+    let out_idx = row_off + gid.x;
+    dil_depth_out[out_idx] = best_d;
+    dil_color_out[out_idx] = best_col;
+}
+
+@fragment
+fn fs_resolve_v(in: ResolveOut) -> FragResolve {
+    let max_x = i32(res_meta.fb_width) - 1;
+    let max_y = i32(res_meta.fb_height) - 1;
+    let px = i32(clamp(in.uv.x * f32(res_meta.fb_width), 0.0, f32(max_x)));
+    let py = i32(clamp(in.uv.y * f32(res_meta.fb_height), 0.0, f32(max_y)));
+    let r = i32(clamp(round((res_meta.point_size - 1.0) * 0.5), 0.0, 7.0));
+
+    var best_d = 0xFFFFFFFFu;
+    var best_col = 0u;
+    for (var dy = -r; dy <= r; dy = dy + 1) {
+        let ny = py + dy;
+        if (ny < 0 || ny > max_y) {
+            continue;
+        }
+        let pix = u32(ny) * res_meta.fb_width + u32(px);
+        let nd = res_depth[pix];
+        if (nd < best_d) {
+            best_d = nd;
+            best_col = res_color[pix];
         }
     }
 

@@ -2,6 +2,15 @@
 
 All notable changes to PointCloudCraft are documented in this file.
 
+## [Unreleased]
+
+### Performance
+- **Decoupled 3D line-overlay render cache**: Measure/Draft/Fence/QA line updates now composite over the cached point-cloud color + depth buffers (`0` point-cloud re-rasterizations), cutting USGS 28.8M line updates from `15.79 ms` to `0.11 ms` wall (`0.014 ms` GPU).
+- **Per-chunk CPU culling (`class_mask`, `slice`, `hide_sor_outliers`)**: tracks per-chunk class bitmasks and non-outlier flags at upload time to skip hidden/out-of-slice chunks before issuing draw or compute work (`1.83×` faster Z-slab and `1.34×` faster `Ground+Road` on USGS 28.8M; `589×` on unclassified Boreas `Ground+Road`).
+- **Compute rasterizer quick wins**: added read-first `atomicLoad` early-out before `atomicMin` (`1.25×` faster `compute_pt2.0` on USGS 28.8M), 2-pass separable min-depth dilation (`cs_dilate_h` + `fs_resolve_v`) for large splats (`r >= 3`), and lazy VRAM allocation of compute framebuffers.
+- **Hardware Early-Z fast path & HiDPI drag scaling**: added no-`discard` `fs_points_fast` pipeline for `<= 2.5 px` splats, plus default-on `HiDPI Drag Scale` (`1.0×` logical resolution while dragging, full DPI when idle) in the `Engine` menu.
+- **Headless GPU benchmark & `pcc-render` modularization**: added `RenderMetrics`, optional `TIMESTAMP_QUERY` `GpuTimer`, `examples/render_bench.rs`, and split `renderer.rs` into focused modules (`frustum`, `lines`, `types`, `metrics`, `compute`, `targets`, `renderer`, all `<= 800` non-test lines).
+
 ## [1.0.0] - 2026-12-29
 
 ### Added
