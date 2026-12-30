@@ -58,6 +58,12 @@ jobs:
           print("line-count ratchet: PASS")
           '
 
+      - name: Version consistency & release script tests
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/bump_version.py --verify-current
+          python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
