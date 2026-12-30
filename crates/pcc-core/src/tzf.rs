@@ -193,6 +193,7 @@ pub fn build_point_cloud_from_world_points(
         has_rgb: false,
         has_classifications: false,
         points: Arc::new(points),
+        registration: None,
     })
 }
 

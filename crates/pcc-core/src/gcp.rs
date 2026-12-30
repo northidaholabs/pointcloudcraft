@@ -772,6 +772,7 @@ mod tests {
             has_rgb: true,
             has_classifications: true,
             points: Arc::new(pts),
+            registration: None,
         }
     }
 

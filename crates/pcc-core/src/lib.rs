@@ -1,3 +1,5 @@
+pub mod align;
+mod align_icp;
 pub mod asprs_grid;
 pub mod audit;
 pub mod bev;
@@ -16,6 +18,7 @@ pub mod export;
 pub mod fence;
 pub mod gcp;
 mod gcp_export;
+pub mod ground_classify;
 pub mod inventory;
 pub mod license;
 pub mod measure;
@@ -39,6 +42,11 @@ pub mod tzf;
 pub mod units;
 pub mod x9;
 
+pub use align::{
+    align_cloud_helmert, align_icp_point_to_plane, apply_rigid_transform_to_cloud,
+    apply_vertical_bias_to_cloud, parse_correspondences_csv, solve_helmert_3d, AlignmentReport,
+    ControlPointResidual, IcpParams, RegistrationProvenance, RigidTransform3d, ALIGN_DISCLAIMER,
+};
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
 pub use bev::{
@@ -113,6 +121,10 @@ pub use gcp::{
     GCP_ERR_INPUT_EXT, GCP_ERR_INVALID_ORDER, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
     GCP_ERR_JSON_EXT, GCP_ERR_SYMLINK, MAX_GCP_SEARCH_RADIUS, MIN_GCP_SEARCH_RADIUS,
     NSSDA_Z_95_FACTOR,
+};
+pub use ground_classify::{
+    classify_ground_csf_in_place, classify_ground_csf_no_deltas, validate_csf_params, CsfParams,
+    GroundClassifyResult, ASPRS_GROUND_CLASS, MAX_CSF_GRID_NODES,
 };
 pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,

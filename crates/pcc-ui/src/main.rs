@@ -18,6 +18,7 @@ mod rpc_export;
 mod rpc_gcp;
 mod rpc_handlers;
 mod rpc_surface;
+mod rpc_survey;
 mod rpc_tiles;
 mod rpc_ui;
 mod spatial_bridge;
@@ -131,6 +132,7 @@ struct PccApp {
     x9_scanner: x9_bridge::X9ScannerState,
     gcp: panels::gcp_panel::GcpPanelState,
     surface: panels::surface_panel::SurfaceState,
+    survey: panels::survey_state::SurveyEngineeringState,
     narrow_ai_rx: Option<Receiver<NarrowAiWorkerEvent>>,
     narrow_ai_cancel: Option<Arc<AtomicBool>>,
     narrow_ai_started: Option<Instant>,
@@ -315,6 +317,7 @@ impl PccApp {
             x9_scanner: x9_bridge::X9ScannerState::default(),
             gcp: panels::gcp_panel::GcpPanelState::default(),
             surface: panels::surface_panel::SurfaceState::default(),
+            survey: Default::default(),
             narrow_ai_rx: None,
             narrow_ai_cancel: None,
             narrow_ai_started: None,
@@ -411,6 +414,7 @@ impl eframe::App for PccApp {
         self.poll_background_adapt();
         self.poll_native_ai();
         self.poll_x9_scanner();
+        self.poll_survey_engineering();
         self.poll_control_requests(ctx);
 
         let (dropped, hovering_files) =
@@ -554,6 +558,7 @@ impl eframe::App for PccApp {
         self.draw_x9_scanner_window(ctx);
         self.draw_gcp_window(ctx);
         self.draw_surface_window(ctx);
+        self.draw_survey_engineering_windows(ctx);
 
         // Cmd/Ctrl+K Unified Command Palette & AI Copilot
         self.draw_command_palette(ctx);
@@ -680,6 +685,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         x9_scanner: x9_bridge::X9ScannerState::default(),
         gcp: panels::gcp_panel::GcpPanelState::default(),
         surface: panels::surface_panel::SurfaceState::default(),
+        survey: Default::default(),
         narrow_ai_rx: None,
         narrow_ai_cancel: None,
         narrow_ai_started: None,

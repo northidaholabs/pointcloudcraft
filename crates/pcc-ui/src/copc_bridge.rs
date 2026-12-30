@@ -155,6 +155,7 @@ impl PccApp {
         self.local_adapt.reset_for_new_cloud();
         self.gcp.reset_for_new_cloud();
         self.surface.reset_for_new_cloud();
+        self.survey.reset_for_new_cloud();
         self.overlay_dxf = None;
         self.overlay_hidden_layers.clear();
         self.pending_prior_artifacts = None;
@@ -178,6 +179,7 @@ impl PccApp {
             has_rgb: src.has_rgb,
             has_classifications: src.has_classifications,
             points: Arc::new(Vec::new()),
+            registration: None,
         };
         self.color_mode = default_color_mode_for_cloud(&self.cloud);
 
@@ -366,6 +368,7 @@ impl PccApp {
                             has_rgb: src.has_rgb,
                             has_classifications: src.has_classifications,
                             points: Arc::clone(&pts_arc),
+                            registration: None,
                         };
                         self.class_counts = compute_class_counts(&self.cloud.points);
                         self.pending_gpu_upload = Some(pts_arc);

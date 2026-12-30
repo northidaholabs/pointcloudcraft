@@ -151,6 +151,8 @@ pub struct PointCloud {
     pub has_classifications: bool,
     /// Shared zero-copy GPU vertex buffer (Arc<Vec<...>> avoids reallocation on wrap).
     pub points: Arc<Vec<CloudPointGpu>>,
+    /// Active datum shift / Helmert / ICP registration provenance inherited by exports.
+    pub registration: Option<crate::RegistrationProvenance>,
 }
 
 /// Incremental events emitted by `PointCloud::stream_from_las_path` so desktop UIs
@@ -489,6 +491,7 @@ impl PointCloud {
                     has_rgb,
                     has_classifications,
                     points: Arc::new(points),
+                    registration: None,
                 })
             })();
 
@@ -1317,6 +1320,7 @@ impl PointCloud {
             has_rgb,
             has_classifications: false,
             points: Arc::new(points),
+            registration: None,
         })
     }
 
@@ -1463,6 +1467,7 @@ impl PointCloud {
             has_rgb: true,
             has_classifications: true,
             points: Arc::new(points),
+            registration: None,
         }
     }
 

@@ -210,6 +210,7 @@ impl PccApp {
                         .on_hover_text("Eye-Dome Lighting: real-time depth contrast shading");
                     self.draw_intensity_colormap_controls(ui);
                     self.draw_practitioner_strip_pills(ui);
+                    self.draw_survey_tools_menu(ui);
                     ui.menu_button("Export", |ui| {
                         self.draw_export_menu(ui);
                     });
@@ -262,7 +263,15 @@ impl PccApp {
                                 .color(theme::ACCENT_AMBER),
                             );
                             if ui
-                                .add(theme::pill_button("Classify with Narrow AI…", true))
+                                .add(theme::pill_button("Classify Ground (CSF)…", true))
+                                .on_hover_text("Pure-Rust Cloth Simulation Filter -> ASPRS Class 2 (Ground)")
+                                .clicked()
+                            {
+                                self.survey.ground.show_window = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add(theme::pill_button("Classify with Narrow AI…", false))
                                 .on_hover_text("Open Roadway Extraction AI / Canopy & Tree AI")
                                 .clicked()
                             {
