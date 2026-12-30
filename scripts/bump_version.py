@@ -8,7 +8,7 @@ Managed files (anchored to structured sections/keys, never blind global replace)
   - server.json                             (version + GHCR OCI identifier tag)
   - .github/workflows/publish-mcp.yml       (workflow_dispatch default version)
   - .github/ISSUE_TEMPLATE/agent_bug_report.yml (app_version placeholder)
-  - Cargo.lock                              (verified for all 5 workspace crates)
+  - Cargo.lock                              (verified for all workspace crates from [workspace] members)
 
 Usage:
   python3 scripts/bump_version.py --verify-current
@@ -24,12 +24,12 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 OCI_PREFIX = "ghcr.io/northidaholabs/pointcloudcraft:"
-WORKSPACE_CRATES = ("pcc-cli", "pcc-core", "pcc-features", "pcc-render", "pcc-ui")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -78,20 +78,87 @@ def _replace_single_regex(text: str, pattern: re.Pattern[str], new_version: str,
     return updated, cur
 
 
-def _check_cargo_lock(lock_path: Path, expected: str) -> list[str]:
+def _read_workspace_crates(repo_root: Path) -> list[str]:
+    """Return sorted [package].name values for workspace crates using `version.workspace = true`."""
+    cargo_toml = repo_root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        raise ValueError(f"missing {cargo_toml}")
+    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    ws = data.get("workspace") or {}
+    members = ws.get("members")
+    if not isinstance(members, list) or not members or not all(isinstance(m, str) and m.strip() for m in members):
+        raise ValueError("Cargo.toml [workspace] members must be a non-empty list of paths")
+    excludes = ws.get("exclude") or []
+    if not isinstance(excludes, list) or not all(isinstance(e, str) and e.strip() for e in excludes):
+        raise ValueError("Cargo.toml [workspace] exclude must be a list of paths")
+    excluded_paths: set[Path] = set()
+    for raw in excludes:
+        p = raw.strip()
+        if Path(p).is_absolute():
+            raise ValueError(f"workspace exclude path must be relative: {p!r}")
+        excluded_paths.add((repo_root / p).resolve())
+    member_dirs: set[Path] = set()
+    for raw in members:
+        p = raw.strip()
+        if Path(p).is_absolute():
+            raise ValueError(f"workspace member pattern must be relative: {p!r}")
+        if any(ch in p for ch in "*?["):
+            matched = [m.resolve() for m in repo_root.glob(p) if m.is_dir() and (m / "Cargo.toml").is_file()]
+            if not matched:
+                raise ValueError(f"workspace member glob {p!r} matched no crate directories")
+            member_dirs.update(matched)
+        else:
+            member_dir = (repo_root / p).resolve()
+            if not (member_dir / "Cargo.toml").is_file():
+                raise ValueError(f"missing workspace member manifest {repo_root / p / 'Cargo.toml'}")
+            member_dirs.add(member_dir)
+    active_dirs = [d for d in sorted(member_dirs) if not any(d.is_relative_to(ex) for ex in excluded_paths)]
+    # Include root crate if this is a non-virtual workspace whose [package].version inherits workspace.
+    if isinstance(data.get("package"), dict):
+        active_dirs = sorted(set(active_dirs) | {repo_root.resolve()})
+    if not active_dirs:
+        raise ValueError("Cargo.toml [workspace] resolved to zero active member crates")
+    crates: list[str] = []
+    for member_dir in active_dirs:
+        member_toml = member_dir / "Cargo.toml"
+        member_data = tomllib.loads(member_toml.read_text(encoding="utf-8"))
+        pkg = member_data.get("package") or {}
+        name = pkg.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"missing [package] name in {member_toml}")
+        ver = pkg.get("version")
+        if isinstance(ver, dict) and ver.get("workspace") is True:
+            crates.append(name.strip())
+    return sorted(set(crates))
+
+
+def _check_cargo_lock(repo_root: Path, expected: str) -> list[str]:
+    lock_path = repo_root / "Cargo.lock"
     if not lock_path.is_file():
-        return [f"Cargo.lock: missing file"]
+        return ["Cargo.lock: missing file"]
+    try:
+        crates = _read_workspace_crates(repo_root)
+    except (ValueError, tomllib.TOMLDecodeError, OSError) as exc:
+        # Use "Cargo.toml:" prefix so --apply never suppresses broken workspace config errors.
+        return [f"Cargo.toml: {exc}"]
     text = lock_path.read_text(encoding="utf-8")
+    blocks = re.split(r"(?m)^\[\[package\]\]\s*$", text)[1:]
+    local_versions: dict[str, list[str]] = {}
+    for blk in blocks:
+        m_name = re.search(r'(?m)^name\s*=\s*"([^"]+)"\s*$', blk)
+        m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', blk)
+        has_source = re.search(r"(?m)^source\s*=", blk) is not None
+        if m_name and m_ver and not has_source:
+            local_versions.setdefault(m_name.group(1), []).append(m_ver.group(1))
     issues: list[str] = []
-    for crate in WORKSPACE_CRATES:
-        pat = re.compile(
-            rf'(?ms)^\[\[package\]\]\s*\nname = "{re.escape(crate)}"\s*\nversion = "([^"]+)"'
-        )
-        m = pat.search(text)
-        if not m:
-            issues.append(f"Cargo.lock: missing package entry for {crate}")
-        elif m.group(1) != expected:
-            issues.append(f"Cargo.lock ({crate}): expected {expected}, found {m.group(1)}")
+    for crate in crates:
+        vers = local_versions.get(crate, [])
+        if not vers:
+            issues.append(f"Cargo.lock: missing local workspace package entry for {crate}")
+        elif len(vers) > 1:
+            issues.append(f"Cargo.lock ({crate}): expected 1 local package entry, found {len(vers)}")
+        elif vers[0] != expected:
+            issues.append(f"Cargo.lock ({crate}): expected {expected}, found {vers[0]}")
     return issues
 
 
@@ -262,7 +329,7 @@ def sync_or_check(
             post_issues = [i for i in post_issues if not i.startswith("Cargo.lock")]
         return post_issues
 
-    issues.extend(_check_cargo_lock(repo_root / "Cargo.lock", version))
+    issues.extend(_check_cargo_lock(repo_root, version))
     return issues
 
 

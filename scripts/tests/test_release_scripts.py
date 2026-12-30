@@ -25,11 +25,22 @@ bump_version = _load("bump_version")
 winget_gen = _load("generate_winget_manifests")
 
 
+TEST_CRATES = ("pcc-cli", "pcc-core", "pcc-features", "pcc-render", "pcc-ui")
+
+
 def _seed_repo(root: Path, version: str = "1.0.0") -> None:
+    members = ", ".join(f'"crates/{c}"' for c in TEST_CRATES)
     (root / "Cargo.toml").write_text(
-        f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n\n[workspace.dependencies]\nserde = "1.0"\n',
+        f'[workspace]\nmembers = [{members}]\n\n[workspace.package]\nversion = "{version}"\n\n[workspace.dependencies]\nserde = "1.0"\n',
         encoding="utf-8",
     )
+    for c in TEST_CRATES:
+        c_dir = root / "crates" / c
+        c_dir.mkdir(parents=True, exist_ok=True)
+        (c_dir / "Cargo.toml").write_text(
+            f'[package]\nname = "{c}"\nversion.workspace = true\n',
+            encoding="utf-8",
+        )
     py_dir = root / "crates" / "pcc-features-py"
     py_dir.mkdir(parents=True)
     (py_dir / "Cargo.toml").write_text(
@@ -70,7 +81,7 @@ def _seed_repo(root: Path, version: str = "1.0.0") -> None:
     )
     lock_blocks = "\n".join(
         f'[[package]]\nname = "{c}"\nversion = "{version}"\n'
-        for c in bump_version.WORKSPACE_CRATES
+        for c in TEST_CRATES
     )
     (root / "Cargo.lock").write_text(lock_blocks, encoding="utf-8")
     (root / "CHANGELOG.md").write_text(
@@ -124,7 +135,7 @@ class TestBumpVersion(unittest.TestCase):
             # Simulate lock refresh and verify everything is consistent.
             lock_blocks = "\n".join(
                 f'[[package]]\nname = "{c}"\nversion = "1.2.0"\n'
-                for c in bump_version.WORKSPACE_CRATES
+                for c in TEST_CRATES
             )
             (root / "Cargo.lock").write_text(lock_blocks, encoding="utf-8")
             self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 0)
@@ -172,6 +183,150 @@ class TestBumpVersion(unittest.TestCase):
             )
             self.assertEqual(bump_version.main(["1.2.0", "--repo-root", str(root)]), 0)
             self.assertIn("LiDAR → DXF workbench", (root / "server.json").read_text(encoding="utf-8"))
+
+    def test_extra_workspace_member_checked_in_cargo_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            extra_dir = root / "crates" / "pcc-extra"
+            extra_dir.mkdir(parents=True)
+            (extra_dir / "Cargo.toml").write_text(
+                '[package]\nname = "pcc-extra"\nversion.workspace = true\n',
+                encoding="utf-8",
+            )
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    '"crates/pcc-ui"]', '"crates/pcc-ui", "crates/pcc-extra"]'
+                ),
+                encoding="utf-8",
+            )
+            issues = bump_version.sync_or_check(root, "1.0.0", apply=False)
+            self.assertTrue(any("pcc-extra" in i for i in issues))
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 1)
+
+            lock_path = root / "Cargo.lock"
+            lock_path.write_text(
+                lock_path.read_text(encoding="utf-8") + '\n[[package]]\nname = "pcc-extra"\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 0)
+
+    def test_glob_workspace_members_resolved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                '[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/pcc-features-py"]\n\n[workspace.package]\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(sorted(bump_version._read_workspace_crates(root)), sorted(TEST_CRATES))
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 0)
+
+    def test_missing_member_manifest_reports_issue_not_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    '"crates/pcc-ui"]', '"crates/pcc-ui", "crates/pcc-ghost"]'
+                ),
+                encoding="utf-8",
+            )
+            issues = bump_version.sync_or_check(root, "1.0.0", apply=False)
+            self.assertTrue(any("pcc-ghost" in i for i in issues))
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 1)
+
+    def test_member_with_independent_version_skipped_in_cargo_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            xtask_dir = root / "crates" / "xtask"
+            xtask_dir.mkdir(parents=True)
+            (xtask_dir / "Cargo.toml").write_text(
+                '[package]\nname = "xtask"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    '"crates/pcc-ui"]', '"crates/pcc-ui", "crates/xtask"]'
+                ),
+                encoding="utf-8",
+            )
+            lock_path = root / "Cargo.lock"
+            lock_path.write_text(
+                lock_path.read_text(encoding="utf-8") + '\n[[package]]\nname = "xtask"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 0)
+
+    def test_absolute_member_pattern_reports_issue_not_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                '[workspace]\nmembers = ["/abs/crates/*"]\n\n[workspace.package]\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            issues = bump_version.sync_or_check(root, "1.0.0", apply=False)
+            self.assertTrue(issues and issues[0].startswith("Cargo.toml:"))
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 1)
+
+    def test_apply_with_ghost_member_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    '"crates/pcc-ui"]', '"crates/pcc-ui", "crates/pcc-ghost"]'
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(bump_version.main(["1.2.0", "--repo-root", str(root)]), 1)
+
+    def test_exclude_skips_workspace_versioned_crate_and_nested_children(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            sub = root / "crates" / "legacy" / "subcrate"
+            sub.mkdir(parents=True)
+            (sub / "Cargo.toml").write_text(
+                '[package]\nname = "pcc-legacy-sub"\nversion.workspace = true\n',
+                encoding="utf-8",
+            )
+            cargo_path = root / "Cargo.toml"
+            cargo_path.write_text(
+                '[workspace]\nmembers = ["crates/*", "crates/*/*"]\nexclude = ["crates/legacy", "crates/pcc-features-py"]\n\n[workspace.package]\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            crates = bump_version._read_workspace_crates(root)
+            self.assertNotIn("pcc-legacy-sub", crates)
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 0)
+
+    def test_cargo_lock_ignores_registry_dep_with_same_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _seed_repo(root, "1.0.0")
+            lock_path = root / "Cargo.lock"
+            registry_block = (
+                '[[package]]\nname = "pcc-core"\nversion = "0.1.0"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n\n'
+            )
+            orig_lock = lock_path.read_text(encoding="utf-8")
+            lock_path.write_text(registry_block + orig_lock, encoding="utf-8")
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 0)
+
+            drifted = orig_lock.replace(
+                'name = "pcc-core"\nversion = "1.0.0"',
+                'name = "pcc-core"\nversion = "0.9.0"',
+            )
+            lock_path.write_text(registry_block + drifted, encoding="utf-8")
+            self.assertEqual(bump_version.main(["--verify-current", "--repo-root", str(root)]), 1)
 
 
 class TestGenerateWingetManifests(unittest.TestCase):
@@ -260,6 +415,132 @@ class TestGenerateWingetManifests(unittest.TestCase):
                 ),
                 1,
             )
+
+    def test_update_readme_skips_older_hotfix_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_readme = root / "packaging" / "README.md"
+            pkg_readme.parent.mkdir(parents=True)
+            original = (
+                "Manifests for `v1.1.0` live in:\n"
+                "`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/1.1.0/`\n\n"
+                "Validated SHA-256 for `pointcloudcraft-v1.1.0-windows-x86_64.zip`:\n"
+                f"`{'A' * 64}`\n"
+            )
+            pkg_readme.write_text(original, encoding="utf-8")
+            rc = winget_gen.main(
+                [
+                    "--version",
+                    "1.0.1",
+                    "--sha256",
+                    "B" * 64,
+                    "--update-readme",
+                    "--repo-root",
+                    str(root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(
+                (root / winget_gen.MANIFEST_BASE / "1.0.1" / "NorthIdahoLabs.PointCloudCraft.yaml").is_file()
+            )
+            self.assertEqual(pkg_readme.read_text(encoding="utf-8"), original)
+
+    def test_check_with_sha256sums_file_catches_digest_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(
+                winget_gen.main(
+                    ["--version", "1.1.0", "--sha256", "A" * 64, "--repo-root", str(root)]
+                ),
+                0,
+            )
+            sums_ok = root / "SHA256SUMS_ok.txt"
+            sums_ok.write_text(
+                f"{'A' * 64}  pointcloudcraft-v1.1.0-windows-x86_64.zip\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                winget_gen.main(
+                    [
+                        "--version",
+                        "1.1.0",
+                        "--sha256sums-file",
+                        str(sums_ok),
+                        "--check",
+                        "--repo-root",
+                        str(root),
+                    ]
+                ),
+                0,
+            )
+            sums = root / "SHA256SUMS.txt"
+            sums.write_text(
+                f"{'B' * 64}  pointcloudcraft-v1.1.0-windows-x86_64.zip\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                winget_gen.main(
+                    [
+                        "--version",
+                        "1.1.0",
+                        "--sha256sums-file",
+                        str(sums),
+                        "--check",
+                        "--repo-root",
+                        str(root),
+                    ]
+                ),
+                1,
+            )
+
+    def test_update_readme_same_version_refreshes_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_readme = root / "packaging" / "README.md"
+            pkg_readme.parent.mkdir(parents=True)
+            pkg_readme.write_text(
+                "Manifests for `v1.1.0` live in:\n"
+                "`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/1.1.0/`\n\n"
+                "Validated SHA-256 for `pointcloudcraft-v1.1.0-windows-x86_64.zip`:\n"
+                f"`{'A' * 64}`\n",
+                encoding="utf-8",
+            )
+            rc = winget_gen.main(
+                [
+                    "--version",
+                    "1.1.0",
+                    "--sha256",
+                    "B" * 64,
+                    "--update-readme",
+                    "--repo-root",
+                    str(root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            after = pkg_readme.read_text(encoding="utf-8")
+            self.assertIn("B" * 64, after)
+            self.assertNotIn("A" * 64, after)
+
+    def test_update_readme_rejects_duplicate_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg_readme = root / "packaging" / "README.md"
+            pkg_readme.parent.mkdir(parents=True)
+            block = (
+                "Manifests for `v1.1.0` live in:\n"
+                "`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/1.1.0/`\n\n"
+                "Validated SHA-256 for `pointcloudcraft-v1.1.0-windows-x86_64.zip`:\n"
+                f"`{'A' * 64}`\n"
+            )
+            dup = block + "\n" + block
+            pkg_readme.write_text(dup, encoding="utf-8")
+            self.assertEqual(
+                winget_gen.main(
+                    ["--version", "1.2.0", "--sha256", "B" * 64, "--update-readme", "--repo-root", str(root)]
+                ),
+                1,
+            )
+            self.assertEqual(pkg_readme.read_text(encoding="utf-8"), dup)
 
 
 if __name__ == "__main__":

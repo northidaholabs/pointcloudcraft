@@ -27,6 +27,11 @@ def validate_semver(version: str) -> str:
     return v
 
 
+def _semver_tuple(version: str) -> tuple[int, int, int]:
+    a, b, c = validate_semver(version).split(".")
+    return int(a), int(b), int(c)
+
+
 def validate_sha256(digest: str) -> str:
     d = digest.strip()
     if d.lower().startswith("sha256:"):
@@ -144,24 +149,43 @@ def _extract_existing_sha256(installer_path: Path) -> str:
     return validate_sha256(m.group(1))
 
 
-def update_packaging_readme(readme_path: Path, version: str, sha256_upper: str) -> None:
+def update_packaging_readme(readme_path: Path, version: str, sha256_upper: str) -> bool:
     if not readme_path.is_file():
         raise ValueError(f"missing packaging README: {readme_path}")
     text = readme_path.read_text(encoding="utf-8")
-    text, n_dir = re.subn(
-        r"Manifests for `v\d+\.\d+\.\d+` live in:\n`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/\d+\.\d+\.\d+/`",
+    dir_re = re.compile(
+        r"Manifests for `v(\d+\.\d+\.\d+)` live in:\n`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/(\d+\.\d+\.\d+)/`"
+    )
+    sha_re = re.compile(
+        r"Validated SHA-256 for `pointcloudcraft-v(\d+\.\d+\.\d+)-windows-x86_64\.zip`:\n`[0-9a-fA-F]{64}`"
+    )
+    dir_matches = list(dir_re.finditer(text))
+    sha_matches = list(sha_re.finditer(text))
+    if len(dir_matches) != 1 or len(sha_matches) != 1:
+        raise ValueError(
+            f"packaging/README.md expected exactly 1 of each anchor (manifest_dir={len(dir_matches)}, sha256={len(sha_matches)})"
+        )
+    m_dir, m_sha = dir_matches[0], sha_matches[0]
+    if not (m_dir.group(1) == m_dir.group(2) == m_sha.group(1)):
+        raise ValueError(
+            f"packaging/README.md anchors disagree on version "
+            f"(heading=v{m_dir.group(1)}, dir={m_dir.group(2)}, sha=v{m_sha.group(1)})"
+        )
+    existing_ver = m_dir.group(1)
+    if _semver_tuple(version) < _semver_tuple(existing_ver):
+        print(
+            f"skipping packaging/README.md update: existing v{existing_ver} is newer than v{version}",
+            file=sys.stderr,
+        )
+        return False
+    text = dir_re.sub(
         f"Manifests for `v{version}` live in:\n`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/{version}/`",
         text,
     )
-    text, n_sha = re.subn(
-        r"Validated SHA-256 for `pointcloudcraft-v\d+\.\d+\.\d+-windows-x86_64\.zip`:\n`[0-9a-fA-F]{64}`",
+    text = sha_re.sub(
         f"Validated SHA-256 for `pointcloudcraft-v{version}-windows-x86_64.zip`:\n`{sha256_upper}`",
         text,
     )
-    if n_dir == 0 or n_sha == 0:
-        raise ValueError(
-            f"packaging/README.md missing expected anchor(s) (manifest_dir={n_dir}, sha256={n_sha})"
-        )
     text = re.sub(
         r"manifests/n/NorthIdahoLabs/PointCloudCraft/\d+\.\d+\.\d+/",
         f"manifests/n/NorthIdahoLabs/PointCloudCraft/{version}/",
@@ -173,6 +197,7 @@ def update_packaging_readme(readme_path: Path, version: str, sha256_upper: str) 
         text,
     )
     readme_path.write_text(text, encoding="utf-8")
+    return True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -225,9 +250,11 @@ def main(argv: list[str] | None = None) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         for fname, content in expected.items():
             (out_dir / fname).write_text(content, encoding="utf-8")
+        readme_note = ""
         if args.update_readme:
-            update_packaging_readme(args.repo_root.resolve() / "packaging" / "README.md", version, digest)
-        print(f"winget manifests written: {out_dir} (sha256={digest})")
+            updated = update_packaging_readme(args.repo_root.resolve() / "packaging" / "README.md", version, digest)
+            readme_note = f", readme={'updated' if updated else 'unchanged'}"
+        print(f"winget manifests written: {out_dir} (sha256={digest}{readme_note})")
         return 0
     except (ValueError, OSError) as exc:
         print(f"generate_winget_manifests error: {exc}", file=sys.stderr)
