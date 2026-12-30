@@ -1,4 +1,7 @@
-use crate::{bug_report, commands, corridor_cmd, gcp_cmd, ground_align_cmd, volume_diff_cmd};
+use crate::{
+    bug_report, clearance_raster_cmd, commands, corridor_cmd, gcp_cmd, ground_align_cmd,
+    volume_diff_cmd,
+};
 use clap::{Parser, Subcommand};
 use pcc_core::{
     audit_scan, control_port_from_env, normalize_control_method, parse_ctl_params,
@@ -111,6 +114,10 @@ enum Commands {
     Alignment(corridor_cmd::AlignmentArgs),
     /// Semi-auto curb template stepping along a corridor alignment with Sta/Off CSV & DXF export
     TemplateStep(corridor_cmd::TemplateStepArgs),
+    /// Analyze overhead vertical or horizontal clearances with violation flags and 3D DXF vectors
+    Clearance(clearance_raster_cmd::ClearanceArgs),
+    /// Export georeferenced GeoTIFF 1.1 raster (DSM, DTM, CHM, Hillshade, Ortho RGB/Intensity) + .tfw
+    Raster(clearance_raster_cmd::RasterArgs),
     /// Build bare-earth TIN surface, marching-squares contours, and export LandXML 1.2 / 3D DXF
     Surface(commands::SurfaceArgs),
     /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
@@ -183,6 +190,8 @@ pub(crate) fn run(
         Commands::Diff(args) => volume_diff_cmd::run_diff_cmd(args)?,
         Commands::Alignment(args) => corridor_cmd::run_alignment_cmd(args)?,
         Commands::TemplateStep(args) => corridor_cmd::run_template_step_cmd(args)?,
+        Commands::Clearance(args) => clearance_raster_cmd::run_clearance_cmd(args)?,
+        Commands::Raster(args) => clearance_raster_cmd::run_raster_cmd(args)?,
         Commands::Surface(args) => commands::run_surface_cmd(args)?,
         Commands::Export(args) => commands::run_export_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,

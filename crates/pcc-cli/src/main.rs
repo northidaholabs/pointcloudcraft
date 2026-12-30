@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod bug_report;
+mod clearance_raster_cmd;
 mod cli;
 mod commands;
 mod corridor_cmd;
@@ -791,7 +792,9 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_diff"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_alignment"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_template_step"));
-        assert_eq!(tools.len(), 37);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
+        assert_eq!(tools.len(), 39);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

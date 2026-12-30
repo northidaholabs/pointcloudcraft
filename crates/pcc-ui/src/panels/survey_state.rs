@@ -4,9 +4,11 @@
 //! under the 600-line non-test ratchet across all v1.2 stacked PRs.
 
 use crate::panels::align_panel::AlignPanelState;
+use crate::panels::clearance_panel::{append_clearance_overlay_lines, ClearancePanelState};
 use crate::panels::corridor_panel::{append_corridor_overlay_lines, CorridorPanelState};
 use crate::panels::diff_panel::DiffPanelState;
 use crate::panels::ground_panel::GroundPanelState;
+use crate::panels::raster_panel::RasterPanelState;
 use crate::panels::volume_panel::{append_volume_heatmap_lines, VolumePanelState};
 use crate::PccApp;
 use eframe::egui;
@@ -20,6 +22,8 @@ pub(crate) struct SurveyEngineeringState {
     pub(crate) volume: VolumePanelState,
     pub(crate) diff: DiffPanelState,
     pub(crate) corridor: CorridorPanelState,
+    pub(crate) clearance: ClearancePanelState,
+    pub(crate) raster: RasterPanelState,
 }
 
 impl SurveyEngineeringState {
@@ -28,6 +32,8 @@ impl SurveyEngineeringState {
             || self.volume.has_bg_work()
             || self.diff.has_bg_work()
             || self.corridor.has_bg_work()
+            || self.clearance.has_bg_work()
+            || self.raster.has_bg_work()
     }
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
@@ -36,6 +42,7 @@ impl SurveyEngineeringState {
         self.volume.reset_for_new_cloud();
         self.diff.reset_for_new_cloud();
         self.corridor.reset_for_new_cloud();
+        self.clearance.reset_for_new_cloud();
     }
 }
 
@@ -45,6 +52,8 @@ impl PccApp {
         self.poll_volume_bg();
         self.poll_diff_bg();
         self.poll_corridor_bg();
+        self.poll_clearance_bg();
+        self.poll_raster_bg();
     }
 
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {
@@ -53,6 +62,8 @@ impl PccApp {
         self.draw_volume_window(ctx);
         self.draw_diff_window(ctx);
         self.draw_corridor_window(ctx);
+        self.draw_clearance_window(ctx);
+        self.draw_raster_window(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {
@@ -62,13 +73,19 @@ impl PccApp {
             self.survey.volume.result.as_ref(),
             self.survey.volume.show_heatmap,
         );
-        append_corridor_overlay_lines(
+        let with_corr = append_corridor_overlay_lines(
             with_vol,
             &self.cloud,
             self.survey.corridor.alignment.as_ref(),
             self.survey.corridor.session.as_ref(),
             self.survey.corridor.active_station,
             self.survey.corridor.show_overlay,
+        );
+        append_clearance_overlay_lines(
+            with_corr,
+            &self.cloud,
+            self.survey.clearance.report.as_ref(),
+            self.survey.clearance.show_overlay,
         )
     }
 

@@ -7,6 +7,8 @@ pub mod bev;
 pub mod bev_features;
 pub mod bug_redact;
 pub mod bug_report;
+pub mod clearance;
+mod clearance_io;
 pub mod cloud;
 pub mod control;
 pub mod copc;
@@ -22,6 +24,7 @@ pub mod export;
 pub mod fence;
 pub mod gcp;
 mod gcp_export;
+pub mod geotiff;
 pub mod ground_classify;
 pub mod inventory;
 pub mod landxml_read;
@@ -36,6 +39,7 @@ pub mod nilabs_batch;
 pub mod nilabs_extract;
 pub mod nilm;
 pub mod qa;
+pub mod raster;
 pub mod section;
 pub mod sensor_profile;
 pub mod sor;
@@ -76,6 +80,11 @@ pub use bug_report::{
     BugSeverity, BugSource, BugSubmissionReceipt, BUG_REPORT_SCHEMA_V1, DEFAULT_BUG_REPORT_URL,
     ENV_BUG_REPORT_URL, GITHUB_NEW_ISSUE_URL,
 };
+pub use clearance::{
+    analyze_clearance, clearance_to_qa_flags, ClearanceFinding, ClearanceMode, ClearanceParams,
+    ClearanceReport, CLEARANCE_DISCLAIMER,
+};
+pub use clearance_io::{write_clearance_csv, write_clearance_dxf};
 pub use cloud::{
     next_cloud_id, CloudBounds, CloudPointGpu, CloudSummary, CrsInfo, LoadStreamEvent, PointCloud,
 };
@@ -140,6 +149,10 @@ pub use gcp::{
     GCP_ERR_JSON_EXT, GCP_ERR_SYMLINK, MAX_GCP_SEARCH_RADIUS, MIN_GCP_SEARCH_RADIUS,
     NSSDA_Z_95_FACTOR,
 };
+pub use geotiff::{
+    linear_units_geokey, parse_epsg_from_crs, write_geotiff_f32, write_geotiff_gray_u8,
+    write_geotiff_rgb_u8, write_tfw_worldfile, GEOTIFF_NODATA_F32,
+};
 pub use ground_classify::{
     classify_ground_csf_in_place, classify_ground_csf_no_deltas, validate_csf_params, CsfParams,
     GroundClassifyResult, ASPRS_GROUND_CLASS, MAX_CSF_GRID_NODES,
@@ -197,6 +210,9 @@ pub use nilm::{
     NILM_NONCE_LEN, NILM_TAG_LEN,
 };
 pub use qa::{sha256_file, ExportParameters, QaDecision, QaFlag, QaQueue, QaStatus, Receipt};
+pub use raster::{
+    export_geotiff_raster, RasterParams, RasterProduct, RasterSummary, MAX_RASTER_PIXELS,
+};
 pub use section::{normalize_azimuth_deg, SectionAlignment};
 pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,

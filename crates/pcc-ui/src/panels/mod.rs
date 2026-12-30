@@ -1,5 +1,6 @@
 pub(crate) mod align_panel;
 mod chrome;
+pub(crate) mod clearance_panel;
 pub(crate) mod corridor_panel;
 pub(crate) mod diff_panel;
 pub(crate) mod draft_controls;
@@ -17,6 +18,7 @@ pub(crate) mod mcp_connect;
 mod profile_dxf_panel;
 mod profile_pane;
 pub(crate) mod quick_controls;
+pub(crate) mod raster_panel;
 mod review;
 mod scanner;
 pub(crate) mod surface_panel;

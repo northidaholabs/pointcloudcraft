@@ -406,3 +406,105 @@ fn cli_and_mcp_alignment_and_template_step_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_and_mcp_clearance_and_raster_end_to_end() {
+    let dir = temp_dir("pr4_clearance_raster");
+    let raw_laz = dir.join("raw.laz");
+    write_synthetic_unclassified_laz(&raw_laz);
+    let cl_xml = dir.join("cl.xml");
+    std::fs::write(
+        &cl_xml,
+        "<LandXML><Alignments><Alignment name=\"MAIN\" staStart=\"100.0\"><CoordGeom><Line><Start>5200001.0 500000.5</Start><End>5200001.0 500011.0</End></Line></CoordGeom></Alignment></Alignments></LandXML>",
+    )
+    .unwrap();
+
+    let clr_csv = dir.join("clr.csv");
+    let clr_dxf = dir.join("clr.dxf");
+    let cout = Command::new(pcc_bin())
+        .args([
+            "clearance",
+            &raw_laz.to_string_lossy(),
+            "--alignment",
+            &cl_xml.to_string_lossy(),
+            "--mode",
+            "vertical",
+            "--threshold",
+            "6.0",
+            "--step",
+            "2.0",
+            "--out-csv",
+            &clr_csv.to_string_lossy(),
+            "--out-dxf",
+            &clr_dxf.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cout.status.success(),
+        "pcc clearance failed: {}",
+        String::from_utf8_lossy(&cout.stderr)
+    );
+    let cj: Value = serde_json::from_slice(&cout.stdout).unwrap();
+    assert!(cj["violation_count"].as_u64().unwrap() >= 1);
+    assert!(clr_csv.is_file() && clr_dxf.is_file());
+    assert!(pcc_core::receipt_path_for_export(&clr_dxf).is_file());
+
+    let tif_out = dir.join("chm.tif");
+    let rout = Command::new(pcc_bin())
+        .args([
+            "raster",
+            &raw_laz.to_string_lossy(),
+            "--out",
+            &tif_out.to_string_lossy(),
+            "--product",
+            "chm",
+            "--cell-size",
+            "0.5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rout.status.success(),
+        "pcc raster failed: {}",
+        String::from_utf8_lossy(&rout.stderr)
+    );
+    let rj: Value = serde_json::from_slice(&rout.stdout).unwrap();
+    assert_eq!(rj["product"], "chm");
+    assert!(tif_out.is_file());
+    assert!(tif_out.with_extension("tfw").is_file());
+    assert!(pcc_core::receipt_path_for_export(&tif_out).is_file());
+
+    let mcp_tif = dir.join("dsm_mcp.tif");
+    let resps = call_mcp(&[
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "name":"pcc_clearance",
+                "arguments":{
+                    "path": raw_laz.to_string_lossy(),
+                    "alignment": cl_xml.to_string_lossy(),
+                    "mode": "vertical",
+                    "threshold": 6.0
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"pcc_export_raster",
+                "arguments":{
+                    "path": raw_laz.to_string_lossy(),
+                    "out": mcp_tif.to_string_lossy(),
+                    "product": "hillshade",
+                    "cell_size": 0.5
+                }
+            }
+        }),
+    ]);
+    assert_ne!(resps[0]["result"]["isError"], true, "{}", resps[0]);
+    assert_ne!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+    assert!(mcp_tif.is_file() && mcp_tif.with_extension("tfw").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
