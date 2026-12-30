@@ -5,6 +5,8 @@ use pcc_render::{
     OrbitCamera, PointCloudRenderer, RenderParams, SliceBox,
 };
 
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn block_on_simple<F: std::future::Future>(fut: F) -> F::Output {
     use std::pin::pin;
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -98,6 +100,7 @@ fn readback_texture_rgba(
 
 #[test]
 fn headless_wgpu_renders_demo_corridor_and_decouples_line_cache() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = create_headless_device() else {
         return;
     };
@@ -266,6 +269,7 @@ fn headless_wgpu_renders_demo_corridor_and_decouples_line_cache() {
 
 #[test]
 fn per_chunk_cpu_culling_skips_hidden_class_slice_and_sor_chunks() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = create_headless_device() else {
         return;
     };
@@ -347,6 +351,7 @@ fn per_chunk_cpu_culling_skips_hidden_class_slice_and_sor_chunks() {
 
 #[test]
 fn headless_compute_occludes_rear_wall_at_close_zoom_and_edl_adds_depth_contrast() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = create_headless_device() else {
         return;
     };
@@ -609,6 +614,7 @@ fn headless_compute_occludes_rear_wall_at_close_zoom_and_edl_adds_depth_contrast
 
 #[test]
 fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = create_headless_device() else {
         return;
     };
@@ -806,6 +812,7 @@ fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
 
 #[test]
 fn headless_u64_single_pass_compute_and_sse_spatial_chunks_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = wgpu::Instance::default();
     let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -915,4 +922,181 @@ fn headless_u64_single_pass_compute_and_sse_spatial_chunks_parity() {
         blue_bleed, 0,
         "u64 compute rear blue wall bled through front red wall ({blue_bleed} px)"
     );
+}
+
+#[test]
+fn headless_quantized_16b_chunks_match_20b_visual_parity_and_save_vram() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut pts = Vec::with_capacity(4_096);
+    for ix in -32..32 {
+        for iy in -32..32 {
+            let x = ix as f32 * 0.5;
+            let y = iy as f32 * 0.5;
+            let z = (x * 0.15).sin() * 2.0 + (y * 0.1).cos() * 1.5;
+            pts.push(CloudPointGpu::new([x, y, z], 0.7, [200, 140, 80, 255], 2));
+        }
+    }
+    let index = pcc_core::build_spatial_index(&pts, 1_024);
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds([-16.0, -16.0, -4.0], [16.0, 16.0, 4.0]);
+    let params = RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 4.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: false,
+        z_min: -4.0,
+        z_max: 4.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
+    };
+
+    let mut r20 = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r20.upload_spatial_chunks(&device, &pts, &index);
+    let vram_20 = r20.metrics().vram_bytes;
+    let mut e20 = device.create_command_encoder(&Default::default());
+    r20.render_offscreen(&device, &queue, &mut e20, &params);
+    queue.submit(Some(e20.finish()));
+    let (_, _, px20) = r20.readback_offscreen_rgba(&device, &queue).unwrap();
+
+    let mut r16 = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r16.upload_spatial_quantized_chunks(&device, &pts, &index);
+    let vram_16 = r16.metrics().vram_bytes;
+    let mut e16 = device.create_command_encoder(&Default::default());
+    r16.render_offscreen(&device, &queue, &mut e16, &params);
+    queue.submit(Some(e16.finish()));
+    let (_, _, px16) = r16.readback_offscreen_rgba(&device, &queue).unwrap();
+
+    assert!(
+        vram_16 < vram_20 && vram_16 * 10 <= vram_20 * 8 + 1024,
+        "16B quantized VRAM ({vram_16}) must save ~20% vs 20B ({vram_20})"
+    );
+    let fg = |p: &[u8]| p[0] > 60 || p[1] > 60 || p[2] > 60;
+    let mut both = 0usize;
+    let mut union = 0usize;
+    for (a, b) in px20.as_chunks::<4>().0.iter().zip(px16.as_chunks::<4>().0) {
+        let fa = fg(a);
+        let fb = fg(b);
+        if fa && fb {
+            both += 1;
+        }
+        if fa || fb {
+            union += 1;
+        }
+    }
+    assert!(union > 500);
+    let iou = both as f64 / union as f64;
+    assert!(
+        iou > 0.95,
+        "16B quantized render IoU vs 20B must exceed 0.95, got {iou:.4}"
+    );
+}
+
+#[test]
+fn headless_copc_lru_flythrough_enforces_vram_budget() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    // 1. Synthetic keyed COPC LRU test (always runs in CI).
+    let pts_per_node = 512usize;
+    let node_bytes = (pts_per_node * std::mem::size_of::<CloudPointGpu>()) as u64;
+    let budget = node_bytes * 3;
+    let mut lru = pcc_core::CopcLruStreamer::new(budget);
+    for node_id in 0..8usize {
+        let pts: Vec<CloudPointGpu> = (0..pts_per_node)
+            .map(|i| {
+                CloudPointGpu::new(
+                    [node_id as f32 * 5.0 + (i as f32 * 0.01), 0.0, 0.0],
+                    0.5,
+                    [80, 200, 120, 255],
+                    2,
+                )
+            })
+            .collect();
+        let evicted = lru.insert_and_evict(node_id, node_bytes, node_id == 0);
+        for ev in evicted {
+            renderer.evict_copc_chunk(ev as u64);
+        }
+        renderer.upsert_copc_chunk(&device, node_id as u64, &pts, 0.1);
+        assert!(
+            renderer.metrics().vram_bytes <= budget,
+            "VRAM {} exceeded budget {}",
+            renderer.metrics().vram_bytes,
+            budget
+        );
+    }
+    assert_eq!(renderer.copc_chunk_count(), 3);
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds([0.0, -5.0, -2.0], [40.0, 5.0, 2.0]);
+    let params = RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [128, 128],
+        point_size: 4.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: false,
+        z_min: -2.0,
+        z_max: 2.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
+    };
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &params);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    let fg = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[1] > 100)
+        .count();
+    assert!(fg > 10, "keyed COPC chunks must render visible pixels");
+
+    // 2. Real COPC 1.0 root-open & flythrough check when fixture is available.
+    let copc_path =
+        std::path::Path::new("/home/jim/bridge-dev/data/exports/exp_8d92a72381eb.copc.laz");
+    if copc_path.exists() {
+        renderer.clear_copc_chunks();
+        let t0 = std::time::Instant::now();
+        let src = pcc_core::CopcStreamSource::open(copc_path).expect("open real COPC");
+        let roots = src.root_node_indices();
+        let root_pts = src.decode_node(roots[0]).expect("decode root COPC");
+        renderer.upsert_copc_chunk(
+            &device,
+            roots[0] as u64,
+            &root_pts,
+            src.nodes[roots[0]].spacing as f32,
+        );
+        let first_ms = t0.elapsed().as_millis();
+        assert!(
+            first_ms < 500,
+            "real COPC open + root decode should be fast (<500 ms debug), got {first_ms} ms"
+        );
+        assert!(renderer.copc_chunk_count() == 1);
+    }
 }

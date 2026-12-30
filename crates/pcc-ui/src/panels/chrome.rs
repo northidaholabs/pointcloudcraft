@@ -533,13 +533,13 @@ impl PccApp {
                                 .color(theme::ACCENT_CYAN),
                         );
                         ui.separator();
+                        let count_label = self.copc.status_label().unwrap_or_else(|| {
+                            format!("{} pts", format_grouped_count(self.cloud.points.len()))
+                        });
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} pts",
-                                format_grouped_count(self.cloud.points.len())
-                            ))
-                            .small()
-                            .color(theme::TEXT_SECONDARY),
+                            egui::RichText::new(count_label)
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
                         );
                         ui.separator();
                         ui.label(

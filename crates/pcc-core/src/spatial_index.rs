@@ -413,6 +413,68 @@ pub struct CloudPointGpu16 {
 
 const _: () = assert!(std::mem::size_of::<CloudPointGpu16>() == 16);
 
+/// Maximum axis extent (in meters / survey units) allowed for 16-bit chunk quantization.
+/// At 64.0 m span, worst-case error is `64.0 / 65535 / 2 = 0.000488 m (< 0.5 mm)`.
+pub const MAX_QUANTIZED_CHUNK_SPAN: f32 = 64.0;
+
+/// Quantize a spatial chunk's positions into 16-byte [`CloudPointGpu16`] vertices relative to
+/// `[aabb_min, aabb_max]`. Returns `Some((verts, origin, scale))` when every axis span is
+/// `<= MAX_QUANTIZED_CHUNK_SPAN` (guaranteeing `< 1 mm` worst-case error), or `None` for wider chunks.
+pub fn quantize_chunk_points(
+    points: &[CloudPointGpu],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> Option<(Vec<CloudPointGpu16>, [f32; 3], [f32; 3])> {
+    let span = [
+        (aabb_max[0] - aabb_min[0]).max(0.0),
+        (aabb_max[1] - aabb_min[1]).max(0.0),
+        (aabb_max[2] - aabb_min[2]).max(0.0),
+    ];
+    if span
+        .iter()
+        .any(|&s| !s.is_finite() || s > MAX_QUANTIZED_CHUNK_SPAN)
+    {
+        return None;
+    }
+    let scale = [span[0] / 65535.0, span[1] / 65535.0, span[2] / 65535.0];
+    let inv = [
+        if span[0] > 1e-6 {
+            65535.0 / span[0]
+        } else {
+            0.0
+        },
+        if span[1] > 1e-6 {
+            65535.0 / span[1]
+        } else {
+            0.0
+        },
+        if span[2] > 1e-6 {
+            65535.0 / span[2]
+        } else {
+            0.0
+        },
+    ];
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        let qx = ((p.pos[0] - aabb_min[0]) * inv[0])
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        let qy = ((p.pos[1] - aabb_min[1]) * inv[1])
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        let qz = ((p.pos[2] - aabb_min[2]) * inv[2])
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        out.push(CloudPointGpu16 {
+            pos_q: [qx, qy, qz],
+            pad: 0,
+            rgba: p.rgba,
+            packed_ic: p.packed_ic,
+        });
+    }
+    Some((out, aabb_min, scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +529,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quantize_chunk_points_achieves_sub_millimeter_error_and_rejects_wide_chunks() {
+        let aabb_min = [100.0, -32.0, 5.0];
+        let aabb_max = [164.0, 32.0, 69.0]; // Exact 64 m cube
+        let mut pts = Vec::new();
+        for i in 0..500usize {
+            let t = i as f32 / 499.0;
+            pts.push(CloudPointGpu::new(
+                [
+                    aabb_min[0] + t * 64.0,
+                    aabb_min[1] + ((t * 17.0).sin() * 0.5 + 0.5) * 64.0,
+                    aabb_min[2] + ((t * 9.0).cos() * 0.5 + 0.5) * 64.0,
+                ],
+                t,
+                [120, 200, 255, 255],
+                2,
+            ));
+        }
+        let (q, origin, scale) = quantize_chunk_points(&pts, aabb_min, aabb_max).unwrap();
+        assert_eq!(q.len(), pts.len());
+        let mut max_err = 0.0f32;
+        for (orig, qp) in pts.iter().zip(&q) {
+            for k in 0..3 {
+                let rec = origin[k] + (qp.pos_q[k] as f32) * scale[k];
+                max_err = max_err.max((rec - orig.pos[k]).abs());
+            }
+            assert_eq!(qp.rgba, orig.rgba);
+            assert_eq!(qp.packed_ic, orig.packed_ic);
+        }
+        assert!(
+            max_err < 0.001,
+            "64 m quantized chunk max error must be < 1 mm, got {max_err} m"
+        );
+        // Wider than 64 m must return None for seamless 20-byte fallback.
+        assert!(quantize_chunk_points(&pts, [0.0, 0.0, 0.0], [64.1, 10.0, 10.0]).is_none());
     }
 }

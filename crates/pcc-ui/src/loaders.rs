@@ -70,7 +70,11 @@ impl PccApp {
         if let Some(prev) = self.loading.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
+        self.copc.reset();
         self.tiles.reset();
+        if self.try_open_copc_streaming(&path) {
+            return;
+        }
         let label = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -459,6 +463,7 @@ impl PccApp {
 
     pub(crate) fn has_background_work(&self) -> bool {
         self.loading.is_some()
+            || self.copc.has_bg_work()
             || self.spatial.has_bg_work()
             || self.tiles.has_bg_work()
             || self.export_rx.is_some()

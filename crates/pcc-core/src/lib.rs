@@ -7,6 +7,7 @@ pub mod bug_report;
 pub mod cloud;
 pub mod control;
 pub mod copc;
+pub mod copc_stream;
 pub mod copilot;
 pub mod dxf;
 pub mod e57_io;
@@ -67,6 +68,9 @@ pub use control::{
 pub use copc::{
     copc_node_bounds, parse_copc_info_vlr, read_copc_octree, select_visible_copc_nodes, CopcInfo,
     CopcNode,
+};
+pub use copc_stream::{
+    copc_vram_budget_from_env, CopcLruStreamer, CopcStreamSource, DEFAULT_COPC_VRAM_BUDGET_BYTES,
 };
 pub use copilot::{
     fallback_parse_intent, parse_copilot_plan, run_copilot_query, CameraViewArg, ColorModeArg,
@@ -172,8 +176,9 @@ pub use sor::{
     SOR_OUTLIER_BIT,
 };
 pub use spatial_index::{
-    build_spatial_index, materialize_chunk_points, pick_nearest_point_indexed, CloudPointGpu16,
-    SpatialChunkMeta, SpatialIndex, DEFAULT_SPATIAL_CHUNK_PTS,
+    build_spatial_index, materialize_chunk_points, pick_nearest_point_indexed,
+    quantize_chunk_points, CloudPointGpu16, SpatialChunkMeta, SpatialIndex,
+    DEFAULT_SPATIAL_CHUNK_PTS, MAX_QUANTIZED_CHUNK_SPAN,
 };
 pub use surface::{
     atomic_write_bytes, build_bare_earth_surface, validate_surface_output_path, write_contours_dxf,

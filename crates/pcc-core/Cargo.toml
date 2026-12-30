@@ -22,6 +22,7 @@ getrandom.workspace = true
 glam.workspace = true
 hex.workspace = true
 las.workspace = true
+laz = "0.12"
 ort = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true

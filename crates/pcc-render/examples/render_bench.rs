@@ -6,8 +6,9 @@
 
 use glam::{Mat4, Vec3};
 use pcc_core::{
-    build_spatial_index, pick_nearest_point_indexed, pick_nearest_point_to_ray_ex, CloudPointGpu,
-    PointCloud, DEFAULT_SPATIAL_CHUNK_PTS,
+    build_spatial_index, pick_nearest_point_indexed, pick_nearest_point_to_ray_ex,
+    select_visible_copc_nodes, CloudPointGpu, CopcLruStreamer, CopcStreamSource, PointCloud,
+    DEFAULT_SPATIAL_CHUNK_PTS,
 };
 use pcc_render::{
     build_ground_grid, build_slice_box_lines, ColorMode, IntensityColormap, OrbitCamera,
@@ -95,15 +96,21 @@ fn median(mut vals: Vec<f64>) -> f64 {
     vals[vals.len() / 2]
 }
 
-fn parse_args() -> (Option<PathBuf>, Option<usize>) {
+fn parse_args() -> (Option<PathBuf>, Option<PathBuf>, Option<usize>) {
     let mut laz = None;
+    let mut copc = None;
     let mut synthetic = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--laz" | "--copc" => {
+            "--laz" => {
                 if let Some(p) = args.next() {
                     laz = Some(PathBuf::from(p));
+                }
+            }
+            "--copc" => {
+                if let Some(p) = args.next() {
+                    copc = Some(PathBuf::from(p));
                 }
             }
             "--synthetic" => {
@@ -114,11 +121,146 @@ fn parse_args() -> (Option<PathBuf>, Option<usize>) {
             _ => {}
         }
     }
-    (laz, synthetic)
+    (laz, copc, synthetic)
+}
+
+fn run_copc_bench(path: &std::path::Path) {
+    let instance = wgpu::Instance::default();
+    let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .expect("no GPU adapter found");
+    let info = adapter.get_info();
+    let (device, queue) = block_on_simple(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("pcc_copc_bench"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
+        None,
+    ))
+    .expect("failed to create device");
+
+    let t_open = Instant::now();
+    let src = CopcStreamSource::open(path).expect("failed to open COPC");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut lru = CopcLruStreamer::new(256 * 1024 * 1024);
+    let roots = src.root_node_indices();
+    let t_root = Instant::now();
+    for ridx in &roots {
+        let pts = src.decode_node(*ridx).expect("decode root");
+        let bytes = (pts.len() * std::mem::size_of::<CloudPointGpu>()) as u64;
+        lru.insert_and_evict(*ridx, bytes, true);
+        renderer.upsert_copc_chunk(&device, *ridx as u64, &pts, src.nodes[*ridx].spacing as f32);
+    }
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(src.bounds.min_local, src.bounds.max_local);
+    let aspect = WIDTH as f32 / HEIGHT as f32;
+    let params = RenderParams {
+        view_proj: cam.view_proj(aspect),
+        viewport_size: [WIDTH, HEIGHT],
+        point_size: 2.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.6,
+        use_compute_raster: false,
+        z_min: src.bounds.min_local[2],
+        z_max: src.bounds.max_local[2],
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox {
+            enabled: false,
+            min: src.bounds.min_local,
+            max: src.bounds.max_local,
+        },
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
+    };
+    let mut enc0 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc0, &params);
+    queue.submit(Some(enc0.finish()));
+    device.poll(wgpu::Maintain::Wait);
+    let root_first_frame_ms = t_root.elapsed().as_secs_f64() * 1000.0;
+
+    // Stream up to 64 highest-SSE nodes and measure steady-state render time.
+    let eye = cam.eye();
+    let cam_world = [
+        src.origin_world.x + eye.x as f64,
+        src.origin_world.y + eye.y as f64,
+        src.origin_world.z + eye.z as f64,
+    ];
+    let picked = select_visible_copc_nodes(
+        &src.nodes,
+        cam_world,
+        HEIGHT as f32,
+        cam.fov_y_rad,
+        4_000_000,
+    );
+    let reqs = lru.select_requests(&src.nodes, &picked, 64);
+    let t_stream = Instant::now();
+    for idx in reqs {
+        if let Ok(pts) = src.decode_node(idx) {
+            let bytes = (pts.len() * std::mem::size_of::<CloudPointGpu>()) as u64;
+            let ev = lru.insert_and_evict(idx, bytes, false);
+            for e in ev {
+                renderer.evict_copc_chunk(e as u64);
+            }
+            renderer.upsert_copc_chunk(&device, idx as u64, &pts, src.nodes[idx].spacing as f32);
+        }
+    }
+    let stream_ms = t_stream.elapsed().as_secs_f64() * 1000.0;
+
+    let mut samples = Vec::with_capacity(TIMED);
+    for i in 0..(WARMUP + TIMED) {
+        let mut p = params;
+        p.view_proj *= Mat4::from_rotation_z((i as f32) * 0.002);
+        let t0 = Instant::now();
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc, &p);
+        queue.submit(Some(enc.finish()));
+        device.poll(wgpu::Maintain::Wait);
+        if i >= WARMUP {
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let med = median(samples);
+    println!("=== PointCloudCraft COPC Streaming Bench (1920x1080) ===");
+    println!("adapter: {} ({:?})", info.name, info.backend);
+    println!(
+        "copc: {} | total_pts={} | total_nodes={} | open={:.1} ms | root_first_frame={:.1} ms",
+        src.name,
+        src.total_points,
+        src.nodes.len(),
+        open_ms,
+        root_first_frame_ms
+    );
+    println!(
+        "streamed={} / {} nodes in {:.1} ms | vram={:.2} MB | steady_wall={:.3} ms ({:.1} FPS)",
+        renderer.copc_chunk_count(),
+        src.nodes.len(),
+        stream_ms,
+        renderer.metrics().vram_bytes as f64 / (1024.0 * 1024.0),
+        med,
+        if med > 0.001 { 1000.0 / med } else { 0.0 }
+    );
 }
 
 fn main() {
-    let (laz_path, synthetic_n) = parse_args();
+    let (laz_path, copc_path, synthetic_n) = parse_args();
+    if let Some(p) = copc_path {
+        run_copc_bench(&p);
+        return;
+    }
     let t_load = Instant::now();
     let cloud = if let Some(p) = laz_path {
         PointCloud::from_las_path(&p).expect("failed to load LAZ/COPC")
@@ -413,6 +555,24 @@ fn main() {
     p_cs_u64_sse.sse_lod_enabled = true;
     p_cs_u64_sse.point_size = 2.0;
     run_case(&mut renderer, "compute_u64_sse_pt2.0", p_cs_u64_sse, false);
+
+    // Tier C: 16-byte quantized spatial chunks VRAM & SSE LOD comparison.
+    let vram_20b = renderer.metrics().vram_bytes;
+    let t_q16 = Instant::now();
+    renderer.upload_spatial_quantized_chunks(&device, &cloud.points, &spatial);
+    device.poll(wgpu::Maintain::Wait);
+    let q16_ms = t_q16.elapsed().as_secs_f64() * 1000.0;
+    let vram_16b = renderer.metrics().vram_bytes;
+    let mut p_q16_sse = base_params;
+    p_q16_sse.sse_lod_enabled = true;
+    run_case(&mut renderer, "hw_q16_sse_lod", p_q16_sse, false);
+    println!(
+        "  q16_vram: {:.1} MB vs 20B {:.1} MB (saved {:.1}%) | upload={:.1} ms",
+        vram_16b as f64 / (1024.0 * 1024.0),
+        vram_20b as f64 / (1024.0 * 1024.0),
+        (1.0 - (vram_16b as f64 / vram_20b.max(1) as f64)) * 100.0,
+        q16_ms
+    );
 
     // Line-only update cost (measures drafting / measure / QA clicks on static camera).
     let p_line = base_params;
