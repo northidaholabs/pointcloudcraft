@@ -19,6 +19,9 @@ pub(crate) struct ViewportCallback {
     pub(crate) pending_upload: Option<Arc<Vec<CloudPointGpu>>>,
     pub(crate) pending_spatial_upload:
         Option<(Arc<Vec<CloudPointGpu>>, Arc<pcc_core::SpatialIndex>)>,
+    pub(crate) clear_copc: bool,
+    pub(crate) pending_copc_evicts: Vec<u64>,
+    pub(crate) pending_copc_upserts: Vec<(u64, Vec<CloudPointGpu>, f32)>,
     pub(crate) clear_gpu_points: bool,
     pub(crate) pending_chunks: Vec<Vec<CloudPointGpu>>,
     pub(crate) pending_lod_rebuild: Option<Arc<Vec<CloudPointGpu>>>,
@@ -40,6 +43,15 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             }
             if let Some(points) = &self.pending_upload {
                 renderer.upload_points(device, points);
+            }
+            if self.clear_copc {
+                renderer.clear_copc_chunks();
+            }
+            for ev in &self.pending_copc_evicts {
+                renderer.evict_copc_chunk(*ev);
+            }
+            for (k, pts, sp) in &self.pending_copc_upserts {
+                renderer.upsert_copc_chunk(device, *k, pts, *sp);
             }
             if let Some((points, index)) = &self.pending_spatial_upload {
                 renderer.upload_spatial_chunks(device, points, index);

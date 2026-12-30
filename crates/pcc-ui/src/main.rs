@@ -2,6 +2,7 @@ mod adapt_bridge;
 mod ai_bridge;
 mod cli_args;
 mod control_server;
+mod copc_bridge;
 mod export_actions;
 mod file_actions;
 mod inventory_bridge;
@@ -96,6 +97,7 @@ struct PccApp {
     fast_orbit_lod: bool,
     drag_res_scale: bool,
     spatial: spatial_bridge::SpatialIndexState,
+    copc: copc_bridge::CopcStreamState,
     slice: SliceBox,
     show_slicer: bool,
     show_profile: bool,
@@ -279,6 +281,7 @@ impl PccApp {
             fast_orbit_lod: false,
             drag_res_scale: true,
             spatial: spatial_bridge::SpatialIndexState::default(),
+            copc: copc_bridge::CopcStreamState::default(),
             slice,
             show_slicer: false,
             show_profile: true,
@@ -399,6 +402,7 @@ impl eframe::App for PccApp {
         self.poll_workspace_and_dxf_dialogs();
         self.poll_gcp_dialogs();
         self.poll_background_load();
+        self.poll_copc_stream();
         self.poll_spatial_index();
         self.poll_background_export();
         self.poll_background_profile();
@@ -642,6 +646,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         fast_orbit_lod: false,
         drag_res_scale: true,
         spatial: spatial_bridge::SpatialIndexState::default(),
+        copc: copc_bridge::CopcStreamState::default(),
         slice: SliceBox::default(),
         show_slicer: false,
         show_profile: true,

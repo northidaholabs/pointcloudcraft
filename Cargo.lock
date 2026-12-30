@@ -2953,6 +2953,7 @@ dependencies = [
  "glam",
  "hex",
  "las",
+ "laz",
  "ort",
  "pcc-features",
  "rayon",

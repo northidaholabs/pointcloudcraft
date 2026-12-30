@@ -142,7 +142,7 @@ impl PccApp {
         }
     }
 
-    /// Pick nearest visible point using `SpatialIndex` when ready, falling back to linear scan.
+    /// Pick nearest visible point using `SpatialIndex` or resident COPC nodes when ready.
     pub(crate) fn pick_cloud_point(
         &self,
         orig: [f32; 3],
@@ -151,6 +151,15 @@ impl PccApp {
         slice_bounds: Option<([f32; 3], [f32; 3])>,
         ortho_radius: Option<f32>,
     ) -> Option<(usize, CloudPointGpu)> {
+        if self.copc.is_active() {
+            return self.pick_copc_resident_point(
+                orig,
+                dir,
+                max_tan_angle,
+                slice_bounds,
+                ortho_radius,
+            );
+        }
         if let Some(index) = self
             .spatial
             .index

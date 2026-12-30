@@ -166,6 +166,47 @@ impl PointCloudRenderer {
         }
     }
 
+    /// Upload spatially partitioned chunks using 16-byte quantized VBOs for every leaf whose
+    /// max axis span is `<= 64.0 m` (`< 1 mm` error), falling back seamlessly to 20-byte VBOs
+    /// for wider chunks.
+    pub fn upload_spatial_quantized_chunks(
+        &mut self,
+        device: &wgpu::Device,
+        points: &[CloudPointGpu],
+        index: &SpatialIndex,
+    ) {
+        self.clear_points();
+        if points.is_empty() || index.chunks.is_empty() {
+            return;
+        }
+        for (ci, meta) in index.chunks.iter().enumerate() {
+            let chunk_pts = materialize_chunk_points(points, index, ci);
+            if chunk_pts.is_empty() {
+                continue;
+            }
+            if let Some(qchunk) = self.quantized.try_build_chunk(
+                device,
+                &format!("pcc_spatial_q16_{ci}"),
+                &chunk_pts,
+                meta.spacing_est,
+                true,
+            ) {
+                self.quantized_chunks.push(qchunk);
+            } else {
+                let chunk = self.build_chunk(
+                    device,
+                    &format!("pcc_spatial_vbo_{ci}"),
+                    &chunk_pts,
+                    meta.spacing_est,
+                    true,
+                );
+                self.vertex_buffers.push(chunk);
+            }
+        }
+        self.points_revision = self.points_revision.wrapping_add(1);
+        self.last_render_key = None;
+    }
+
     /// Direct-to-VRAM chunked upload of packed `CloudPointGpu` vertices.
     pub fn upload_points(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
         self.clear_points();

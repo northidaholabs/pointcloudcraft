@@ -196,3 +196,11 @@ features:
     required_terms:
       - "SSE|Screen-Space Error|LOD"
       - "64-bit|compute"
+
+  - id: "copc_streaming_and_q16_chunks"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "COPC|out-of-core"
+      - "quantized|LRU"

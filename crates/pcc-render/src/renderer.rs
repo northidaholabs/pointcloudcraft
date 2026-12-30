@@ -4,12 +4,14 @@ use crate::frustum::ViewFrustum;
 use crate::lines::LineVertexGpu;
 use crate::lod::compute_sse_draw_count;
 use crate::metrics::RenderMetrics;
+use crate::quantized::{draw_quantized_chunks, QuantizedChunkVbo, QuantizedPipelines};
 use crate::targets::OffscreenTargets;
 use crate::types::{
     chunk_is_visible, pack_render_flags, safe_intensity_bounds, BlitUniformsGpu, PointVboChunk,
     RenderCacheKey, RenderParams, UniformsGpu, EARLY_Z_FAST_POINT_SIZE_PX, INTERACTIVE_LOD_BUDGET,
 };
 use pcc_core::CloudPointGpu;
+use std::collections::BTreeMap;
 use wgpu::util::DeviceExt;
 
 const BG_CLEAR_COLOR: wgpu::Color = wgpu::Color {
@@ -26,6 +28,7 @@ pub struct PointCloudRenderer {
     pub(crate) blit_pipeline: wgpu::RenderPipeline,
     pub(crate) compute: ComputeRasterizer,
     pub(crate) compute_u64: Option<ComputeRasterizerU64>,
+    pub(crate) quantized: QuantizedPipelines,
     pub(crate) used_u64_last_frame: bool,
     pub(crate) uniform_buffer: wgpu::Buffer,
     pub(crate) uniform_bind_group: wgpu::BindGroup,
@@ -33,6 +36,8 @@ pub struct PointCloudRenderer {
     pub(crate) blit_bind_group_layout: wgpu::BindGroupLayout,
     pub(crate) blit_sampler: wgpu::Sampler,
     pub(crate) vertex_buffers: Vec<PointVboChunk>,
+    pub(crate) quantized_chunks: Vec<QuantizedChunkVbo>,
+    pub(crate) copc_chunks: BTreeMap<u64, PointVboChunk>,
     pub(crate) lod_vertex_buffer: Option<PointVboChunk>,
     pub(crate) lod_budget: usize,
     pub(crate) line_buffer: Option<wgpu::Buffer>,
@@ -301,6 +306,7 @@ impl PointCloudRenderer {
         let compute = ComputeRasterizer::new(device, &uniform_buffer, color_format);
         let compute_u64 = ComputeRasterizerU64::is_supported(device)
             .then(|| ComputeRasterizerU64::new(device, color_format));
+        let quantized = QuantizedPipelines::new(device, &uniform_bgl, color_format);
 
         Self {
             point_pipeline,
@@ -309,6 +315,7 @@ impl PointCloudRenderer {
             blit_pipeline,
             compute,
             compute_u64,
+            quantized,
             used_u64_last_frame: false,
             uniform_buffer,
             uniform_bind_group,
@@ -316,6 +323,8 @@ impl PointCloudRenderer {
             blit_bind_group_layout,
             blit_sampler,
             vertex_buffers: Vec::new(),
+            quantized_chunks: Vec::new(),
+            copc_chunks: BTreeMap::new(),
             lod_vertex_buffer: None,
             lod_budget: INTERACTIVE_LOD_BUDGET,
             line_buffer: None,
@@ -377,6 +386,12 @@ impl PointCloudRenderer {
     /// Snapshot of renderer pass counters and tracked VRAM bytes.
     pub fn metrics(&self) -> RenderMetrics {
         let mut vram_bytes: u64 = self.vertex_buffers.iter().map(|c| c.byte_len).sum();
+        vram_bytes += self
+            .quantized_chunks
+            .iter()
+            .map(|c| c.byte_len)
+            .sum::<u64>();
+        vram_bytes += self.copc_chunks.values().map(|c| c.byte_len).sum::<u64>();
         if let Some(lod) = &self.lod_vertex_buffer {
             vram_bytes += lod.byte_len;
         }
@@ -404,6 +419,8 @@ impl PointCloudRenderer {
     /// Clear all uploaded point VBOs (used at the start of a progressive streaming load).
     pub fn clear_points(&mut self) {
         self.vertex_buffers.clear();
+        self.quantized_chunks.clear();
+        self.copc_chunks.clear();
         self.lod_vertex_buffer = None;
         self.points_revision = self.points_revision.wrapping_add(1);
         self.last_render_key = None;
@@ -553,7 +570,7 @@ impl PointCloudRenderer {
                     }
                 }
             } else {
-                for chunk in &self.vertex_buffers {
+                for chunk in self.vertex_buffers.iter().chain(self.copc_chunks.values()) {
                     if chunk_is_visible(chunk, &frustum, params) {
                         let dc = pick_draw_count(chunk);
                         visible_chunks.push((chunk, dc));
@@ -565,8 +582,12 @@ impl PointCloudRenderer {
             self.drawn_chunks_last_frame = visible_chunks.len();
             self.drawn_points_last_frame = visible_chunks.iter().map(|&(_, n)| n as u64).sum();
 
+            // Fall back seamlessly to hardware q16 + standard pass when quantized chunks exist.
             let run_compute = params.use_compute_raster
-                && (!self.vertex_buffers.is_empty() || self.lod_vertex_buffer.is_some());
+                && self.quantized_chunks.is_empty()
+                && (!self.vertex_buffers.is_empty()
+                    || !self.copc_chunks.is_empty()
+                    || self.lod_vertex_buffer.is_some());
 
             self.used_u64_last_frame = false;
             if run_compute {
@@ -639,6 +660,18 @@ impl PointCloudRenderer {
                         pass.draw(0..3, 0..draw_count);
                     }
                 }
+                let (qc, qp, qculled) = draw_quantized_chunks(
+                    &mut pass,
+                    &self.quantized,
+                    &self.quantized_chunks,
+                    &self.uniform_bind_group,
+                    &frustum,
+                    params,
+                    draw_point_size,
+                );
+                self.drawn_chunks_last_frame += qc;
+                self.drawn_points_last_frame += qp;
+                self.culled_chunks_last_frame += qculled;
             }
         }
 
