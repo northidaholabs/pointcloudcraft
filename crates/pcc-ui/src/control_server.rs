@@ -308,11 +308,12 @@ mod tests {
         use std::net::TcpStream;
 
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        // Use a short 150ms pre-auth read timeout so the test exercises real slot reclaim quickly.
+        // Use a 600ms pre-auth read timeout so the test exercises real slot reclaim reliably
+        // even under slow CI runner scheduling jitter (e.g. macOS VMs).
         let (port, _rx) = spawn_control_server_on_listener(
             listener,
             "busy-test-tok".into(),
-            Duration::from_millis(150),
+            Duration::from_millis(600),
             || {},
         )
         .unwrap();
@@ -323,7 +324,7 @@ mod tests {
             stalled.push(TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap());
         }
         // Brief pause so the accept thread acquires all 8 slots.
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(120));
 
         // 9th connection must receive -32002 Server Busy immediately.
         let ninth = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
@@ -337,8 +338,8 @@ mod tests {
         let busy_resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(busy_resp["error"]["code"], -32002);
 
-        // Wait past the 150ms pre-auth read timeout so idle handlers exit and reclaim slots.
-        std::thread::sleep(Duration::from_millis(250));
+        // Wait past the 600ms pre-auth read timeout so idle handlers exit and reclaim slots.
+        std::thread::sleep(Duration::from_millis(800));
         drop(stalled);
 
         // New connection must now be accepted and reach auth (-32001, not -32002).
