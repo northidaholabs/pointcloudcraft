@@ -733,6 +733,7 @@ impl PccApp {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        self.draw_gcp_align_actions(ui);
                         if ui
                             .add(theme::pill_button("Export Residual CSV…", false))
                             .clicked()

@@ -163,6 +163,7 @@ impl PccApp {
                 self.local_adapt.reset_for_new_cloud();
                 self.gcp.reset_for_new_cloud();
                 self.surface.reset_for_new_cloud();
+                self.survey.reset_for_new_cloud();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
                 self.pending_prior_artifacts = None;
@@ -259,6 +260,7 @@ impl PccApp {
                     self.local_adapt.reset_for_new_cloud();
                     self.gcp.reset_for_new_cloud();
                     self.surface.reset_for_new_cloud();
+                    self.survey.reset_for_new_cloud();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
                     self.pending_prior_artifacts = None;
@@ -280,6 +282,7 @@ impl PccApp {
                         has_rgb: false,
                         has_classifications: false,
                         points: Arc::new(Vec::new()),
+                        registration: None,
                     };
                     self.refresh_lines();
                     if let Some(load) = &mut self.loading {
@@ -477,6 +480,7 @@ impl PccApp {
             || self.x9_scanner.has_bg_work()
             || self.gcp.has_bg_work()
             || self.surface.has_bg_work()
+            || self.survey.has_bg_work()
             || self.narrow_ai_health_rx.is_some()
             || self.local_adapt.in_flight.is_some()
             || self.local_adapt.adapters_rx.is_some()

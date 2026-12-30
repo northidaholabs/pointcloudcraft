@@ -206,3 +206,20 @@ features:
     required_terms:
       - "COPC|out-of-core"
       - "quantized|LRU"
+
+  # --- Unreleased (v1.2 survey engineering stack) ---
+  - id: "csf_bare_earth_ground_classifier"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Cloth Simulation|CSF"
+      - "bare-earth|Ground"
+
+  - id: "datum_helmert_icp_registration"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Helmert|ICP"
+      - "ΔZ|datum"

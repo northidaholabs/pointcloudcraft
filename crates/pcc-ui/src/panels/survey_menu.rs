@@ -1,0 +1,57 @@
+//! Compact `Survey` tools dropdown in the secondary precision strip.
+
+use crate::theme;
+use crate::PccApp;
+use eframe::egui;
+
+impl PccApp {
+    pub(crate) fn draw_survey_tools_menu(&mut self, ui: &mut egui::Ui) {
+        let active = self.survey.ground.show_window || self.survey.align.show_window;
+        ui.menu_button(
+            egui::RichText::new("Survey").small().color(if active {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_PRIMARY
+            }),
+            |ui| {
+                if ui
+                    .button("Bare-Earth Ground (CSF)…")
+                    .on_hover_text(
+                        "Pure-Rust Cloth Simulation Filter: classify raw scans into ASPRS Ground (2) vs Non-Ground (undoable)",
+                    )
+                    .clicked()
+                {
+                    self.survey.ground.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Datum & 3D Align / ICP…")
+                    .on_hover_text(
+                        "Apply GCP vertical bias (ΔZ), 3D Helmert control registration, or point-to-plane ICP alignment",
+                    )
+                    .clicked()
+                {
+                    self.survey.align.show_window = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .button("GCP Check-Shots…")
+                    .on_hover_text("Import PNEZD/PENZD check-shots and inspect RMSE_Z / NSSDA 95%")
+                    .clicked()
+                {
+                    self.gcp.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("TIN Surface & Contours…")
+                    .on_hover_text("Build bare-earth TIN DTM and export LandXML 1.2 / contours DXF")
+                    .clicked()
+                {
+                    self.surface.show_window = true;
+                    ui.close_menu();
+                }
+            },
+        );
+    }
+}

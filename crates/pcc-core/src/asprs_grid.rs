@@ -407,6 +407,7 @@ mod tests {
             has_rgb: true,
             has_classifications: false,
             points: Arc::new(gpu_pts),
+            registration: None,
         }
     }
 

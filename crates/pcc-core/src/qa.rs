@@ -222,6 +222,8 @@ pub struct Receipt {
     pub overlay_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_summary: Option<crate::GcpSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<crate::RegistrationProvenance>,
 }
 
 /// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
@@ -419,6 +421,7 @@ impl Receipt {
             overlay_source_file: None,
             overlay_sha256: None,
             gcp_summary: None,
+            registration: cloud.registration.clone(),
         })
     }
 

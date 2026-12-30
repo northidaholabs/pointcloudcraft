@@ -5,6 +5,8 @@ All notable changes to PointCloudCraft are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Pure-Rust Cloth Simulation Filter (CSF) bare-earth ground classifier (`pcc classify-ground` / `pcc_classify_ground` / `Survey -> Bare-Earth Ground (CSF)…`)**: classifies raw unclassified scans into ASPRS Class 2 (Ground) vs non-ground strictly in place (preserving point order) with compact undoable class deltas (`FenceUndoData`), unlocking `Ground+Road`, `Road Z-Slab`, and `TIN DTM` on any unclassified scan.
+- **Datum shift, 3D Helmert control registration & point-to-plane ICP (`pcc align` / `pcc_align` / `GCP -> Apply ΔZ Bias` / `Survey -> Datum & 3D Align / ICP…`)**: one-click vertical bias removal from GCP Check-Shots residuals (`-mean_dz`), pure-Rust 6/7-parameter Helmert registration via 3×3 Jacobi SVD, and voxelized point-to-plane ICP fine alignment with before/after RMSE and `registration` transform provenance persisted into `receipt.json`.
 - **Unified `.nilm` bundle support for Stage-2 `topo_head.nilm` and `airborne-v1.nilm`**: extended `ModelManifest` and `VerifiedModelBundle` to verify optional `topo_head` and `airborne` entries matching `corridor/package_release.py`, added in-memory `ort` loading (`TopoModelSource::Bytes`) so encrypted bundles run Stage-2 `TopoPatchNet` without plaintext ONNX on disk.
 
 ## [1.1.0] - 2026-12-30

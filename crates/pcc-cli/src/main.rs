@@ -4,6 +4,8 @@ mod bug_report;
 mod cli;
 mod commands;
 mod gcp_cmd;
+mod ground_align_cmd;
+mod v12_mcp;
 
 use pcc_core::{audit_scan, control_port_from_env, send_control_request, PointCloud};
 #[cfg(test)]
@@ -57,401 +59,407 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 "capabilities": { "tools": {} }
             }
         }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": [
-                    {
-                        "name": "pcc_inspect_cloud",
-                        "description": "Headlessly inspect a local .las/.laz point cloud (or synthetic demo corridor if path omitted) and return CRS, f64 bounds, point count, and ASPRS class counts.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
-                            }
+        "tools/list" => {
+            let mut resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                {
+                    "name": "pcc_inspect_cloud",
+                    "description": "Headlessly inspect a local .las/.laz point cloud (or synthetic demo corridor if path omitted) and return CRS, f64 bounds, point count, and ASPRS class counts.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
                         }
-                    },
-                    {
-                        "name": "pcc_audit_scan",
-                        "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density, CRS warnings, UAV/mobile-LiDAR spec readiness) on a local .las/.laz file.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_audit_scan",
+                    "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density, CRS warnings, UAV/mobile-LiDAR spec readiness) on a local .las/.laz file.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
                         }
-                    },
-                    {
-                        "name": "pcc_live_state",
-                        "description": "Read the live state of a running PointCloudCraft desktop window (cloud, CRS, lens, profile station, QA flags).",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    },
-                    {
-                        "name": "pcc_live_audit",
-                        "description": "Run a deterministic scan quality audit on the cloud currently loaded in the live PointCloudCraft window.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    },
-                    {
-                        "name": "pcc_live_open",
-                        "description": "Open a local .las/.laz file (or demo:true) in the live PointCloudCraft desktop window.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string" },
-                                "demo": { "type": "boolean" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_live_state",
+                    "description": "Read the live state of a running PointCloudCraft desktop window (cloud, CRS, lens, profile station, QA flags).",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "pcc_live_audit",
+                    "description": "Run a deterministic scan quality audit on the cloud currently loaded in the live PointCloudCraft window.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "pcc_live_open",
+                    "description": "Open a local .las/.laz file (or demo:true) in the live PointCloudCraft desktop window.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "demo": { "type": "boolean" }
                         }
-                    },
-                    {
-                        "name": "pcc_append_clouds",
-                        "description": "Append one or more .las/.laz/.ply/.tzf point cloud tiles into the live composite cloud in shared f64 origin_world coordinates.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["paths"],
-                            "properties": {
-                                "paths": { "type": "array", "items": { "type": "string" } }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_append_clouds",
+                    "description": "Append one or more .las/.laz/.ply/.tzf point cloud tiles into the live composite cloud in shared f64 origin_world coordinates.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["paths"],
+                        "properties": {
+                            "paths": { "type": "array", "items": { "type": "string" } }
                         }
-                    },
-                    {
-                        "name": "pcc_live_view",
-                        "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], intensity_colormap: grayscale|paint|ironbow, edl: bool, point_size: 1-8, auto_point_size: bool, orthographic: bool, ground_road_preset: bool, hide_noise: bool, sor_filter: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera: top|top_ortho|iso|front|fit, focus_qa, sync_3d, step_profile).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "lens": { "type": "string" },
-                                "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min <= max - 0.02 and max <= 1.0" },
-                                "intensity_colormap": { "type": "string", "enum": ["grayscale", "paint", "ironbow"], "description": "GPU intensity colormap ramp ('paint' defaults intensity_range to [0.20, 0.72] and edl to false unless overridden)" },
-                                "edl": { "type": "boolean", "description": "Enable/disable Eye-Dome Lighting" },
-                                "point_size": { "type": "number", "description": "Manual point size in logical pixels (1.0-8.0)" },
-                                "auto_point_size": { "type": "boolean", "description": "Enable/disable zoom-adaptive point sizing" },
-                                "orthographic": { "type": "boolean", "description": "Toggle true Orthographic projection (zero perspective tilt)" },
-                                "ground_road_preset": { "type": "boolean", "description": "true: isolate ASPRS Ground (2) + Road (11); false: show all classes" },
-                                "hide_noise": { "type": "boolean", "description": "true: hide ASPRS Low/High Noise classes (7, 18); false: restore them" },
-                                "sor_filter": { "type": "boolean", "description": "true: run & hide Statistical Outlier Removal (k-NN spray/multipath filter); false: show all" },
-                                "slice_enabled": { "type": "boolean", "description": "Enable/disable 3D clip box" },
-                                "slice_z": { "type": "array", "items": { "type": "number" }, "description": "Z clip bounds [z_min, z_max] in local meters (resets X/Y to cloud bounds and clamps to Z bounds)" },
-                                "road_z_slab": { "type": "boolean", "description": "true: ground-anchored road elevation Z-slab (-0.45 m .. +0.65 m); false: disable clip box" },
-                                "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
-                                "hidden_classes": { "type": "array", "items": { "type": "integer" }, "description": "ASPRS class codes (0-31) to hide on GPU (empty array shows all classes)" },
-                                "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
-                                "qa_status_filter": { "type": "string", "description": "Filter Glass-Box QA queue & 3D pins by status: all | pending | accepted | rejected" },
-                                "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
-                                "camera": { "type": "string", "description": "top | top_ortho | iso | front | fit" },
-                                "focus_qa": { "type": "string" },
-                                "sync_3d": { "type": "boolean" },
-                                "step_profile": { "type": "number" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_live_view",
+                    "description": "Control the live PointCloudCraft 3D viewport (lens, intensity_range: [min,max], intensity_colormap: grayscale|paint|ironbow, edl: bool, point_size: 1-8, auto_point_size: bool, orthographic: bool, ground_road_preset: bool, hide_noise: bool, sor_filter: bool, slice_enabled: bool, slice_z: [zmin,zmax], road_z_slab: bool, highlight_class, hidden_classes, hidden_overlay_layers, qa_status_filter, show_grid, camera: top|top_ortho|iso|front|fit, focus_qa, sync_3d, step_profile).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "lens": { "type": "string" },
+                            "intensity_range": { "type": "array", "items": { "type": "number" }, "description": "Intensity contrast stretch [min, max] with 0.0 <= min <= max - 0.02 and max <= 1.0" },
+                            "intensity_colormap": { "type": "string", "enum": ["grayscale", "paint", "ironbow"], "description": "GPU intensity colormap ramp ('paint' defaults intensity_range to [0.20, 0.72] and edl to false unless overridden)" },
+                            "edl": { "type": "boolean", "description": "Enable/disable Eye-Dome Lighting" },
+                            "point_size": { "type": "number", "description": "Manual point size in logical pixels (1.0-8.0)" },
+                            "auto_point_size": { "type": "boolean", "description": "Enable/disable zoom-adaptive point sizing" },
+                            "orthographic": { "type": "boolean", "description": "Toggle true Orthographic projection (zero perspective tilt)" },
+                            "ground_road_preset": { "type": "boolean", "description": "true: isolate ASPRS Ground (2) + Road (11); false: show all classes" },
+                            "hide_noise": { "type": "boolean", "description": "true: hide ASPRS Low/High Noise classes (7, 18); false: restore them" },
+                            "sor_filter": { "type": "boolean", "description": "true: run & hide Statistical Outlier Removal (k-NN spray/multipath filter); false: show all" },
+                            "slice_enabled": { "type": "boolean", "description": "Enable/disable 3D clip box" },
+                            "slice_z": { "type": "array", "items": { "type": "number" }, "description": "Z clip bounds [z_min, z_max] in local meters (resets X/Y to cloud bounds and clamps to Z bounds)" },
+                            "road_z_slab": { "type": "boolean", "description": "true: ground-anchored road elevation Z-slab (-0.45 m .. +0.65 m); false: disable clip box" },
+                            "highlight_class": { "description": "ASPRS class code (0-255), friendly name ('poles', 'ground', 'road', 'veg', 'building', 'water', 'wire', 'clear'), or null to clear spotlight" },
+                            "hidden_classes": { "type": "array", "items": { "type": "integer" }, "description": "ASPRS class codes (0-31) to hide on GPU (empty array shows all classes)" },
+                            "hidden_overlay_layers": { "type": "array", "items": { "type": "string" }, "description": "CAD/QA layer names to hide from 3D overlay, 3D pins, and QA queue" },
+                            "qa_status_filter": { "type": "string", "description": "Filter Glass-Box QA queue & 3D pins by status: all | pending | accepted | rejected" },
+                            "show_grid": { "type": "boolean", "description": "Toggle ground reference grid visibility" },
+                            "camera": { "type": "string", "description": "top | top_ortho | iso | front | fit" },
+                            "focus_qa": { "type": "string" },
+                            "sync_3d": { "type": "boolean" },
+                            "step_profile": { "type": "number" }
                         }
-                    },
-                    {
-                        "name": "pcc_live_screenshot",
-                        "description": "Capture a PNG screenshot of the live PointCloudCraft window to a local path for visual inspection.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["out"],
-                            "properties": {
-                                "out": { "type": "string", "description": "Destination .png file path" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_live_screenshot",
+                    "description": "Capture a PNG screenshot of the live PointCloudCraft window to a local path for visual inspection.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["out"],
+                        "properties": {
+                            "out": { "type": "string", "description": "Destination .png file path" }
                         }
-                    },
-                    {
-                        "name": "pcc_extract",
-                        "description": "Extract 3D CAD features ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the loaded cloud. Strictly local-only by default (127.0.0.1:8787, never silently uploads NDA files); pass target:'cloud' only with explicit opt-in.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["workflow"],
-                            "properties": {
-                                "workflow": { "type": "string", "description": "corridor | canopy" },
-                                "target": { "type": "string", "description": "local (default) | cloud | auto" },
-                                "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_extract",
+                    "description": "Extract 3D CAD features ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the loaded cloud. Strictly local-only by default (127.0.0.1:8787, never silently uploads NDA files); pass target:'cloud' only with explicit opt-in.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["workflow"],
+                        "properties": {
+                            "workflow": { "type": "string", "description": "corridor | canopy" },
+                            "target": { "type": "string", "description": "local (default) | cloud | auto" },
+                            "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
                         }
-                    },
-                    {
-                        "name": "pcc_run_narrow_ai",
-                        "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target defaults strictly to local; pass target:'cloud' only for explicit opt-in).",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["workflow"],
-                            "properties": {
-                                "workflow": { "type": "string", "description": "corridor | canopy" },
-                                "target": { "type": "string", "description": "local (default) | cloud | auto" },
-                                "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_run_narrow_ai",
+                    "description": "Run a North Idaho Labs Narrow AI workflow ('corridor' = Roadway Extraction AI, 'canopy' = Canopy & Tree AI) on the cloud currently loaded in PointCloudCraft (target defaults strictly to local; pass target:'cloud' only for explicit opt-in).",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["workflow"],
+                        "properties": {
+                            "workflow": { "type": "string", "description": "corridor | canopy" },
+                            "target": { "type": "string", "description": "local (default) | cloud | auto" },
+                            "force": { "type": "boolean", "description": "Override workflow-vs-scan domain mismatch pre-flight guard" }
                         }
-                    },
-                    {
-                        "name": "pcc_batch_submit",
-                        "description": "Submit a FIFO batch queue of .las/.laz tiles and Narrow AI workflows ('corridor', 'canopy') to the live PointCloudCraft desktop window.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["files", "workflows"],
-                            "properties": {
-                                "files": { "type": "array", "items": { "type": "string" } },
-                                "workflows": { "type": "array", "items": { "type": "string" } },
-                                "target": { "type": "string", "description": "local (default) | cloud | auto" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_batch_submit",
+                    "description": "Submit a FIFO batch queue of .las/.laz tiles and Narrow AI workflows ('corridor', 'canopy') to the live PointCloudCraft desktop window.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["files", "workflows"],
+                        "properties": {
+                            "files": { "type": "array", "items": { "type": "string" } },
+                            "workflows": { "type": "array", "items": { "type": "string" } },
+                            "target": { "type": "string", "description": "local (default) | cloud | auto" }
                         }
-                    },
-                    {
-                        "name": "pcc_batch_status",
-                        "description": "Inspect the live FIFO Batch Queue status (queued/running/completed/failed items) in PointCloudCraft.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    },
-                    {
-                        "name": "pcc_load_overlay",
-                        "description": "Overlay an extracted 3D DXF file, North Idaho Labs qa_flags.json, and/or ASPRS classification grid (*-asprs-grid.bin; auto-discovered beside dxf_path if omitted) onto the live viewport.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "dxf_path": { "type": "string", "description": "Path to 3D .dxf file" },
-                                "qa_json_path": { "type": "string", "description": "Path to corridor.deliver qa_flags.json" },
-                                "asprs_grid_path": { "type": "string", "description": "Optional path to PCCASPR1 *-asprs-grid.bin file" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_batch_status",
+                    "description": "Inspect the live FIFO Batch Queue status (queued/running/completed/failed items) in PointCloudCraft.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "pcc_load_overlay",
+                    "description": "Overlay an extracted 3D DXF file, North Idaho Labs qa_flags.json, and/or ASPRS classification grid (*-asprs-grid.bin; auto-discovered beside dxf_path if omitted) onto the live viewport.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "dxf_path": { "type": "string", "description": "Path to 3D .dxf file" },
+                            "qa_json_path": { "type": "string", "description": "Path to corridor.deliver qa_flags.json" },
+                            "asprs_grid_path": { "type": "string", "description": "Optional path to PCCASPR1 *-asprs-grid.bin file" }
                         }
-                    },
-                    {
-                        "name": "pcc_measure",
-                        "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, cloud-to-DXF offset, and 2D cross-section profile DXF overlay/measurement (pass p1+p2, points array, nearest_dxf_from + optional layer, profile_slice / profile_p1+profile_p2 / snap_dxf / clear_profile_measure, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "p1": { "type": "array", "items": { "type": "number" } },
-                                "p2": { "type": "array", "items": { "type": "number" } },
-                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
-                                "nearest_dxf_from": { "type": "array", "items": { "type": "number" }, "description": "World [x, y, z] point to project onto nearest visible DXF line/point (ignores slice box)" },
-                                "layer": { "type": "string", "description": "Optional DXF layer filter for nearest_dxf_from" },
-                                "offset_mode": { "type": "string", "enum": ["xy", "3d"], "description": "Projection mode for nearest_dxf_from: 'xy' (default, exact plan offset) or '3d'" },
-                                "snap_from_cloud": { "type": "boolean", "description": "Snap nearest_dxf_from to the nearest visible cloud return first (respects slice box if enabled)" },
-                                "focus": { "type": "boolean", "description": "Focus viewport camera on measured midpoint (nearest_dxf_from)" },
-                                "focus_distance": { "type": "number", "description": "Camera distance in meters when focus is true (default 5.0)" },
-                                "measure_mode": { "type": "boolean" },
-                                "dxf_snap": { "type": "boolean" },
-                                "show_in_ui": { "type": "boolean", "description": "Show nearest_dxf_from segment in the live UI (default true)" },
-                                "clear_first": { "type": "boolean", "description": "Clear existing measure points before adding nearest_dxf_from (default false)" },
-                                "set_ui_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
-                                "clear": { "type": "boolean" },
-                                "profile_slice": { "type": "boolean", "description": "Inspect/measure inside the active 2D cross-section profile DXF overlay" },
-                                "profile_p1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "First [cross, z] point in active 2D profile" },
-                                "profile_p2": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "Second [cross, z] point in active 2D profile" },
-                                "snap_dxf": { "type": "boolean", "description": "Snap profile_p1/profile_p2 to nearest DXF piercing/vertex marker within tight tolerance when DXF overlay is enabled (default true)" },
-                                "clear_profile_measure": { "type": "boolean", "description": "Clear 2D profile measurement points" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_measure",
+                    "description": "Measure exact f64 3D slope/horizontal distance, delta-Z, grade%, 2D polygon area, cloud-to-DXF offset, and 2D cross-section profile DXF overlay/measurement (pass p1+p2, points array, nearest_dxf_from + optional layer, profile_slice / profile_p1+profile_p2 / snap_dxf / clear_profile_measure, measure_mode, dxf_snap, clear:true, or {} to read active UI measurements).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "p1": { "type": "array", "items": { "type": "number" } },
+                            "p2": { "type": "array", "items": { "type": "number" } },
+                            "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                            "nearest_dxf_from": { "type": "array", "items": { "type": "number" }, "description": "World [x, y, z] point to project onto nearest visible DXF line/point (ignores slice box)" },
+                            "layer": { "type": "string", "description": "Optional DXF layer filter for nearest_dxf_from" },
+                            "offset_mode": { "type": "string", "enum": ["xy", "3d"], "description": "Projection mode for nearest_dxf_from: 'xy' (default, exact plan offset) or '3d'" },
+                            "snap_from_cloud": { "type": "boolean", "description": "Snap nearest_dxf_from to the nearest visible cloud return first (respects slice box if enabled)" },
+                            "focus": { "type": "boolean", "description": "Focus viewport camera on measured midpoint (nearest_dxf_from)" },
+                            "focus_distance": { "type": "number", "description": "Camera distance in meters when focus is true (default 5.0)" },
+                            "measure_mode": { "type": "boolean" },
+                            "dxf_snap": { "type": "boolean" },
+                            "show_in_ui": { "type": "boolean", "description": "Show nearest_dxf_from segment in the live UI (default true)" },
+                            "clear_first": { "type": "boolean", "description": "Clear existing measure points before adding nearest_dxf_from (default false)" },
+                            "set_ui_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                            "clear": { "type": "boolean" },
+                            "profile_slice": { "type": "boolean", "description": "Inspect/measure inside the active 2D cross-section profile DXF overlay" },
+                            "profile_p1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "First [cross, z] point in active 2D profile" },
+                            "profile_p2": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }, "description": "Second [cross, z] point in active 2D profile" },
+                            "snap_dxf": { "type": "boolean", "description": "Snap profile_p1/profile_p2 to nearest DXF piercing/vertex marker within tight tolerance when DXF overlay is enabled (default true)" },
+                            "clear_profile_measure": { "type": "boolean", "description": "Clear 2D profile measurement points" }
                         }
-                    },
-                    {
-                        "name": "pcc_draft_polyline",
-                        "description": "Add a manual 3D polyline to the live PointCloudCraft DXF draft layer, or undo/redo/clear drafted linework.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "layer": { "type": "string", "description": "R12 DXF layer name (e.g. CURB, EDGE_OF_PAVEMENT)" },
-                                "vertices": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
-                                "closed": { "type": "boolean", "description": "Close polygon (requires >= 3 vertices; exports DXF R12 flag 70=9)" },
-                                "undo": { "type": "boolean" },
-                                "redo": { "type": "boolean" },
-                                "clear": { "type": "boolean" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_draft_polyline",
+                    "description": "Add a manual 3D polyline to the live PointCloudCraft DXF draft layer, or undo/redo/clear drafted linework.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "layer": { "type": "string", "description": "R12 DXF layer name (e.g. CURB, EDGE_OF_PAVEMENT)" },
+                            "vertices": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                            "closed": { "type": "boolean", "description": "Close polygon (requires >= 3 vertices; exports DXF R12 flag 70=9)" },
+                            "undo": { "type": "boolean" },
+                            "redo": { "type": "boolean" },
+                            "clear": { "type": "boolean" }
                         }
-                    },
-                    {
-                        "name": "pcc_profile_section",
-                        "description": "Set an arbitrary-bearing 2D cross-section alignment (origin_xy, azimuth_deg, station, depth, half_width, or 2-point p1/p2 baseline defaulting station to midpoint; do not combine p1/p2 with azimuth_deg or origin_xy), reset:true to return to Station X, or {} to query. origin_xy, p1, and p2 are f64 world coordinates by default (coord_space:'world', subtracting cloud origin_world in f64); pass coord_space:'local' for local cloud coordinates.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "coord_space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for origin_xy, p1, p2 (default 'world' in f64; subtracts origin_world)" },
-                                "origin_xy": { "type": "array", "items": { "type": "number" }, "description": "Baseline origin [x, y] (f64 world by default, or local)" },
-                                "azimuth_deg": { "type": "number" },
-                                "station": { "type": "number" },
-                                "depth": { "type": "number" },
-                                "half_width": { "type": "number" },
-                                "p1": { "type": "array", "items": { "type": "number" }, "description": "Baseline start [x, y] (f64 world by default, or local)" },
-                                "p2": { "type": "array", "items": { "type": "number" }, "description": "Baseline end [x, y] (f64 world by default, or local)" },
-                                "reset": { "type": "boolean" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_profile_section",
+                    "description": "Set an arbitrary-bearing 2D cross-section alignment (origin_xy, azimuth_deg, station, depth, half_width, or 2-point p1/p2 baseline defaulting station to midpoint; do not combine p1/p2 with azimuth_deg or origin_xy), reset:true to return to Station X, or {} to query. origin_xy, p1, and p2 are f64 world coordinates by default (coord_space:'world', subtracting cloud origin_world in f64); pass coord_space:'local' for local cloud coordinates.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "coord_space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for origin_xy, p1, p2 (default 'world' in f64; subtracts origin_world)" },
+                            "origin_xy": { "type": "array", "items": { "type": "number" }, "description": "Baseline origin [x, y] (f64 world by default, or local)" },
+                            "azimuth_deg": { "type": "number" },
+                            "station": { "type": "number" },
+                            "depth": { "type": "number" },
+                            "half_width": { "type": "number" },
+                            "p1": { "type": "array", "items": { "type": "number" }, "description": "Baseline start [x, y] (f64 world by default, or local)" },
+                            "p2": { "type": "array", "items": { "type": "number" }, "description": "Baseline end [x, y] (f64 world by default, or local)" },
+                            "reset": { "type": "boolean" }
                         }
-                    },
-                    {
-                        "name": "pcc_save_workspace",
-                        "description": "Save the current PointCloudCraft workspace (camera, class visibility, grid, QA decisions, drafted polylines) to a .pcc.json file.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["path"],
-                            "properties": {
-                                "path": { "type": "string", "description": "Destination .pcc.json file path" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_save_workspace",
+                    "description": "Save the current PointCloudCraft workspace (camera, class visibility, grid, QA decisions, drafted polylines) to a .pcc.json file.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "path": { "type": "string", "description": "Destination .pcc.json file path" }
                         }
-                    },
-                    {
-                        "name": "pcc_load_workspace",
-                        "description": "Restore a saved PointCloudCraft .pcc.json workspace file into the live desktop window.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["path"],
-                            "properties": {
-                                "path": { "type": "string", "description": "Path to .pcc.json workspace file" }
-                            }
+                    }
+                },
+                {
+                    "name": "pcc_load_workspace",
+                    "description": "Restore a saved PointCloudCraft .pcc.json workspace file into the live desktop window.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "path": { "type": "string", "description": "Path to .pcc.json workspace file" }
                         }
-                    },
-                    {
-                        "name": "pcc_review_feature",
-                        "description": "Punchcard Feature Review control: switch tab ('qa'|'features'), punch action ('accept'|'reject'|'next'|'prev'), jump to a specific feature ('focus_id'), list visible features ('list': true), add a human-verified 3D point ({layer, pos:[x,y,z]}), or pass {} to inspect per-layer punchcard progress.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "tab": { "type": "string", "description": "qa | features" },
-                                "action": { "type": "string", "description": "accept | reject | next | prev" },
-                                "focus_id": { "type": "string", "description": "Jump camera & halo directly to a specific feature_id" },
-                                "list": { "type": "boolean", "description": "Include up to 200 visible review features in the response" },
-                                "add_point": {
-                                    "type": "object",
-                                    "properties": {
-                                        "layer": { "type": "string" },
-                                        "pos": { "type": "array", "items": { "type": "number" } }
-                                    }
+                    }
+                },
+                {
+                    "name": "pcc_review_feature",
+                    "description": "Punchcard Feature Review control: switch tab ('qa'|'features'), punch action ('accept'|'reject'|'next'|'prev'), jump to a specific feature ('focus_id'), list visible features ('list': true), add a human-verified 3D point ({layer, pos:[x,y,z]}), or pass {} to inspect per-layer punchcard progress.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "tab": { "type": "string", "description": "qa | features" },
+                            "action": { "type": "string", "description": "accept | reject | next | prev" },
+                            "focus_id": { "type": "string", "description": "Jump camera & halo directly to a specific feature_id" },
+                            "list": { "type": "boolean", "description": "Include up to 200 visible review features in the response" },
+                            "add_point": {
+                                "type": "object",
+                                "properties": {
+                                    "layer": { "type": "string" },
+                                    "pos": { "type": "array", "items": { "type": "number" } }
                                 }
                             }
                         }
-                    },
-                    {
-                        "name": "pcc_edit_feature",
-                        "description": "Edit 3D survey polylines, point assets (POLE/SIGN/SIGNAL), and QA flags inline with full Undo/Redo: move_vertex, delete_vertex, split, join, reassign_layer, move_point, reclassify_point, move_qa_flag, reclassify_qa_flag, or move_qa_vertex.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["action"],
-                            "properties": {
-                                "action": { "type": "string", "description": "move_vertex | delete_vertex | split | join | reassign_layer | move_point | reclassify_point | move_qa_flag | reclassify_qa_flag | move_qa_vertex" },
-                                "target": { "type": "string", "description": "overlay | drafted (polylines) or overlay | added (points)" },
-                                "poly_idx": { "type": "integer", "description": "Polyline index (for move_vertex, delete_vertex, split, reassign_layer)" },
-                                "point_idx": { "type": "integer", "description": "Point asset index (for move_point, reclassify_point)" },
-                                "flag_id": { "type": "string", "description": "QA flag ID such as QA-001 (for move_qa_flag, reclassify_qa_flag, move_qa_vertex)" },
-                                "flag_idx": { "type": "integer", "description": "Alternative 0-based QA flag index" },
-                                "vertex_idx": { "type": "integer", "description": "Vertex index (for move_vertex, delete_vertex, split, move_qa_vertex)" },
-                                "pos": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (for move_vertex, move_point)" },
-                                "pos_local": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] local coordinates (for move_qa_flag, move_qa_vertex)" },
-                                "pos_world": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (alternative for move_qa_flag, move_qa_vertex)" },
-                                "poly_a": { "type": "integer", "description": "First polyline index (for join)" },
-                                "poly_b": { "type": "integer", "description": "Second polyline index (for join)" },
-                                "layer": { "type": "string", "description": "New R12-safe DXF layer name (for reassign_layer, reclassify_point, reclassify_qa_flag)" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_fence_edit",
-                        "description": "Apply a 2D world-XY polygon fence edit to visible cloud points (respecting class_mask and slice box) with exact reversible Undo/Redo. hide_inside performs Hide Inside (→ Class 7 Noise) and hide_outside performs Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked) rather than permanently deleting points.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["action"],
-                            "properties": {
-                                "action": { "type": "string", "enum": ["reclassify", "hide_inside", "hide_outside", "undo"], "description": "Fence edit action" },
-                                "polygon_xy": { "type": "array", "maxItems": pcc_core::MAX_FENCE_VERTICES, "items": { "type": "array", "items": { "type": "number" } }, "description": "2D world-XY polygon vertices [[x, y], ...] (3..=10000 finite vertices; omitted for undo)" },
-                                "target_class": { "type": "integer", "minimum": 0, "maximum": 31, "description": "Target ASPRS classification (0..=31) for action 'reclassify'" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_adapt_local",
-                        "description": "Fine-tune a local site adapter from the current cloud's reviewed QA pins (zero cloud upload) via POST /api/corridor/adapt.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "adapter_name": { "type": "string", "description": "Optional adapter name (defaults to sanitized cloud name)" },
-                                "activate": { "type": "boolean", "description": "Activate promoted adapter as default (default true)" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_extract_native",
-                        "description": "Run 1-click native ONNX corridor extraction (zero Docker, zero Python, 100% offline). Pass path (with live!=true) to extract headlessly without a GUI window, or omit path / pass live:true to extract on the live PointCloudCraft window and overlay results.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "Optional local .las/.laz path (runs headless when provided and live!=true)" },
-                                "out_dxf": { "type": "string", "description": "Optional output R12 3D .dxf file path or directory" },
-                                "model_dir": { "type": "string", "description": "Optional local ONNX model directory containing model-manifest.json" },
-                                "profile": { "type": "string", "description": "Sensor profile routing: auto (default) | mls | airborne" },
-                                "live": { "type": "boolean", "description": "Force routing to live PointCloudCraft window even when path is provided" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_live_ui",
-                        "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, and window size (or pass {} to query UI state).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "show_extract": { "type": "boolean" },
-                                "show_mcp_connect": { "type": "boolean" },
-                                "show_x9_scanner": { "type": "boolean" },
-                                "extract_tab": { "type": "string", "description": "single | batch | history" },
-                                "show_palette": { "type": "boolean" },
-                                "show_guide": { "type": "boolean" },
-                                "show_profile": { "type": "boolean" },
-                                "review_tab": { "type": "string", "description": "qa | features" },
-                                "qa_action": { "type": "object" },
-                                "window_size": { "type": "array", "items": { "type": "number" } },
-                                "reset_class_mask": { "type": "boolean" },
-                                "solo_class_bits": { "type": "integer" },
-                                "toggle_class_bits": { "type": "integer" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_x9_status",
-                        "description": "Query or refresh live Trimble X9 Bridge status, projects, registration verdicts, mission coverage, and next-station plan in PointCloudCraft.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "bridge_url": { "type": "string", "description": "Optional X9 bridge base URL (default http://127.0.0.1:8795/v1)" },
-                                "token": { "type": "string", "description": "Optional bearer token" },
-                                "project_id": { "type": "string", "description": "Optional project_id to focus" },
-                                "refresh": { "type": "boolean", "description": "Probe live bridge before returning (default true)" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_x9_sync",
-                        "description": "Download registered .tzf stations from the X9 Bridge, merge levelled 3D clouds into the live PointCloudCraft viewport, and place 3D station and next-station tripod markers.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "bridge_url": { "type": "string", "description": "Optional X9 bridge base URL" },
-                                "token": { "type": "string", "description": "Optional bearer token" },
-                                "project_id": { "type": "string", "description": "Optional project_id to sync" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "pcc_export_survey",
-                        "description": "Export survey deliverables (dxf, laz, las, csv_pnezd, csv_penzd, geojson) + SHA-256 receipt.json from the live PointCloudCraft window.",
-                        "inputSchema": commands::export_survey_mcp_schema()
-                    },
-                    {
-                        "name": "pcc_load_gcp",
-                        "description": "Import a GCP / check-shot CSV (.csv/.txt) into the live PointCloudCraft window, compute vertical residuals (bias, std_dz, RMSE_Z, NSSDA 95%), and display color-coded 3D pins.",
-                        "inputSchema": gcp_cmd::mcp_input_schema()
-                    },
-                    {
-                        "name": "pcc_build_surface",
-                        "description": "Build a bare-earth favor-low-points TIN surface and marching-squares contours on the live PointCloudCraft window, with optional LandXML 1.2 (.xml) and 3D DXF (.dxf) export.",
-                        "inputSchema": commands::build_surface_mcp_schema()
-                    },
-                    {
-                        "name": "pcc_report_bug",
-                        "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
-                        "inputSchema": bug_report::mcp_input_schema()
-                    },
-                    {
-                        "name": "pcc_set_units",
-                        "description": "Override interpreted CRS label / source linear units (meters, us_ft, intl_ft, or 'auto'/null) and optional DXF export units ('same'/null to match source) without mutating raw source files. All fields are optional; omitted fields preserve their current values.",
-                        "inputSchema": commands::set_units_input_schema()
                     }
-                ]
+                },
+                {
+                    "name": "pcc_edit_feature",
+                    "description": "Edit 3D survey polylines, point assets (POLE/SIGN/SIGNAL), and QA flags inline with full Undo/Redo: move_vertex, delete_vertex, split, join, reassign_layer, move_point, reclassify_point, move_qa_flag, reclassify_qa_flag, or move_qa_vertex.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "description": "move_vertex | delete_vertex | split | join | reassign_layer | move_point | reclassify_point | move_qa_flag | reclassify_qa_flag | move_qa_vertex" },
+                            "target": { "type": "string", "description": "overlay | drafted (polylines) or overlay | added (points)" },
+                            "poly_idx": { "type": "integer", "description": "Polyline index (for move_vertex, delete_vertex, split, reassign_layer)" },
+                            "point_idx": { "type": "integer", "description": "Point asset index (for move_point, reclassify_point)" },
+                            "flag_id": { "type": "string", "description": "QA flag ID such as QA-001 (for move_qa_flag, reclassify_qa_flag, move_qa_vertex)" },
+                            "flag_idx": { "type": "integer", "description": "Alternative 0-based QA flag index" },
+                            "vertex_idx": { "type": "integer", "description": "Vertex index (for move_vertex, delete_vertex, split, move_qa_vertex)" },
+                            "pos": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (for move_vertex, move_point)" },
+                            "pos_local": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] local coordinates (for move_qa_flag, move_qa_vertex)" },
+                            "pos_world": { "type": "array", "items": { "type": "number" }, "description": "New [x, y, z] f64 world coordinates (alternative for move_qa_flag, move_qa_vertex)" },
+                            "poly_a": { "type": "integer", "description": "First polyline index (for join)" },
+                            "poly_b": { "type": "integer", "description": "Second polyline index (for join)" },
+                            "layer": { "type": "string", "description": "New R12-safe DXF layer name (for reassign_layer, reclassify_point, reclassify_qa_flag)" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_fence_edit",
+                    "description": "Apply a 2D world-XY polygon fence edit to visible cloud points (respecting class_mask and slice box) with exact reversible Undo/Redo. hide_inside performs Hide Inside (→ Class 7 Noise) and hide_outside performs Crop Outside (→ Class 7 Noise; points remain in cloud & exports unless masked) rather than permanently deleting points.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["reclassify", "hide_inside", "hide_outside", "undo"], "description": "Fence edit action" },
+                            "polygon_xy": { "type": "array", "maxItems": pcc_core::MAX_FENCE_VERTICES, "items": { "type": "array", "items": { "type": "number" } }, "description": "2D world-XY polygon vertices [[x, y], ...] (3..=10000 finite vertices; omitted for undo)" },
+                            "target_class": { "type": "integer", "minimum": 0, "maximum": 31, "description": "Target ASPRS classification (0..=31) for action 'reclassify'" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_adapt_local",
+                    "description": "Fine-tune a local site adapter from the current cloud's reviewed QA pins (zero cloud upload) via POST /api/corridor/adapt.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "adapter_name": { "type": "string", "description": "Optional adapter name (defaults to sanitized cloud name)" },
+                            "activate": { "type": "boolean", "description": "Activate promoted adapter as default (default true)" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_extract_native",
+                    "description": "Run 1-click native ONNX corridor extraction (zero Docker, zero Python, 100% offline). Pass path (with live!=true) to extract headlessly without a GUI window, or omit path / pass live:true to extract on the live PointCloudCraft window and overlay results.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Optional local .las/.laz path (runs headless when provided and live!=true)" },
+                            "out_dxf": { "type": "string", "description": "Optional output R12 3D .dxf file path or directory" },
+                            "model_dir": { "type": "string", "description": "Optional local ONNX model directory containing model-manifest.json" },
+                            "profile": { "type": "string", "description": "Sensor profile routing: auto (default) | mls | airborne" },
+                            "live": { "type": "boolean", "description": "Force routing to live PointCloudCraft window even when path is provided" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_live_ui",
+                    "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, and window size (or pass {} to query UI state).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "show_extract": { "type": "boolean" },
+                            "show_mcp_connect": { "type": "boolean" },
+                            "show_x9_scanner": { "type": "boolean" },
+                            "extract_tab": { "type": "string", "description": "single | batch | history" },
+                            "show_palette": { "type": "boolean" },
+                            "show_guide": { "type": "boolean" },
+                            "show_profile": { "type": "boolean" },
+                            "review_tab": { "type": "string", "description": "qa | features" },
+                            "qa_action": { "type": "object" },
+                            "window_size": { "type": "array", "items": { "type": "number" } },
+                            "reset_class_mask": { "type": "boolean" },
+                            "solo_class_bits": { "type": "integer" },
+                            "toggle_class_bits": { "type": "integer" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_x9_status",
+                    "description": "Query or refresh live Trimble X9 Bridge status, projects, registration verdicts, mission coverage, and next-station plan in PointCloudCraft.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "bridge_url": { "type": "string", "description": "Optional X9 bridge base URL (default http://127.0.0.1:8795/v1)" },
+                            "token": { "type": "string", "description": "Optional bearer token" },
+                            "project_id": { "type": "string", "description": "Optional project_id to focus" },
+                            "refresh": { "type": "boolean", "description": "Probe live bridge before returning (default true)" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_x9_sync",
+                    "description": "Download registered .tzf stations from the X9 Bridge, merge levelled 3D clouds into the live PointCloudCraft viewport, and place 3D station and next-station tripod markers.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "bridge_url": { "type": "string", "description": "Optional X9 bridge base URL" },
+                            "token": { "type": "string", "description": "Optional bearer token" },
+                            "project_id": { "type": "string", "description": "Optional project_id to sync" }
+                        }
+                    }
+                },
+                {
+                    "name": "pcc_export_survey",
+                    "description": "Export survey deliverables (dxf, laz, las, csv_pnezd, csv_penzd, geojson) + SHA-256 receipt.json from the live PointCloudCraft window.",
+                    "inputSchema": commands::export_survey_mcp_schema()
+                },
+                {
+                    "name": "pcc_load_gcp",
+                    "description": "Import a GCP / check-shot CSV (.csv/.txt) into the live PointCloudCraft window, compute vertical residuals (bias, std_dz, RMSE_Z, NSSDA 95%), and display color-coded 3D pins.",
+                    "inputSchema": gcp_cmd::mcp_input_schema()
+                },
+                {
+                    "name": "pcc_build_surface",
+                    "description": "Build a bare-earth favor-low-points TIN surface and marching-squares contours on the live PointCloudCraft window, with optional LandXML 1.2 (.xml) and 3D DXF (.dxf) export.",
+                    "inputSchema": commands::build_surface_mcp_schema()
+                },
+                {
+                    "name": "pcc_report_bug",
+                    "description": "Build a redacted pcc.bug_report.v1 diagnostic bundle locally (air-gap default submit:false). Never attaches raw clouds, filenames, home paths, or tokens. Set submit:true only with explicit human approval to POST to cad.northidaholabs.com/api/corridor/bugs.",
+                    "inputSchema": bug_report::mcp_input_schema()
+                },
+                {
+                    "name": "pcc_set_units",
+                    "description": "Override interpreted CRS label / source linear units (meters, us_ft, intl_ft, or 'auto'/null) and optional DXF export units ('same'/null to match source) without mutating raw source files. All fields are optional; omitted fields preserve their current values.",
+                    "inputSchema": commands::set_units_input_schema()
+                }
+            ]
             }
-        }),
+            });
+            if let Some(arr) = resp["result"]["tools"].as_array_mut() {
+                arr.extend(v12_mcp::v12_mcp_tool_defs());
+            }
+            resp
+        }
         "tools/call" => {
             let Some(params) = req.get("params").and_then(|p| p.as_object()) else {
                 return Some(json!({
@@ -684,11 +692,14 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         )
                     }
                 }
-                _ => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": format!("Unknown tool: {}", name) }
-                }),
+                other => match v12_mcp::try_handle_v12_mcp_tool(other, &args_val, port) {
+                    Some(res) => mcp_tool_result(id, res),
+                    None => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("Unknown tool: {}", name) }
+                    }),
+                },
             }
         }
         _ => json!({
@@ -772,7 +783,9 @@ mod tests {
         }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_survey"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_fence_edit"));
-        assert_eq!(tools.len(), 31);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_classify_ground"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_align"));
+        assert_eq!(tools.len(), 33);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

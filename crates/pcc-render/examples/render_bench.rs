@@ -85,6 +85,7 @@ fn synthetic_corridor(n: usize) -> PointCloud {
         has_rgb: true,
         has_classifications: true,
         points: std::sync::Arc::new(pts),
+        registration: None,
     }
 }
 

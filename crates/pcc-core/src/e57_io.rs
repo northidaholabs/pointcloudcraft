@@ -630,6 +630,7 @@ pub fn load_e57_path(path: &Path, cancel: &AtomicBool) -> Result<PointCloud> {
             has_rgb: decoded.has_rgb,
             has_classifications: false,
             points: Arc::new(decoded.points),
+            registration: None,
         })
     })?;
     cloud.input_sha256 = Some(hash);

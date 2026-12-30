@@ -839,6 +839,7 @@ mod tests {
             has_rgb: false,
             has_classifications: false,
             points: Arc::new(gpu_pts),
+            registration: None,
         };
 
         let scene = build_bev_scene_from_cloud(&cloud).expect("us-ft bev scene");
