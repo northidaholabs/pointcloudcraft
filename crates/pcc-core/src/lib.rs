@@ -70,7 +70,8 @@ pub use copc::{
     CopcNode,
 };
 pub use copc_stream::{
-    copc_vram_budget_from_env, CopcLruStreamer, CopcStreamSource, DEFAULT_COPC_VRAM_BUDGET_BYTES,
+    copc_vram_budget_from_env, CopcLruStreamer, CopcStreamSource, MaterializedRegion,
+    DEFAULT_COPC_VRAM_BUDGET_BYTES,
 };
 pub use copilot::{
     fallback_parse_intent, parse_copilot_plan, run_copilot_query, CameraViewArg, ColorModeArg,

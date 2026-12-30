@@ -1006,6 +1006,203 @@ fn headless_quantized_16b_chunks_match_20b_visual_parity_and_save_vram() {
 }
 
 #[test]
+fn headless_compute_raster_on_quantized_16b_chunks_parity() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    // 1. Default device (32-bit 2-pass compute fallback) on 16B quantized spatial chunks.
+    let mut pts = Vec::with_capacity(4_096);
+    for ix in -32..32 {
+        for iy in -32..32 {
+            let x = ix as f32 * 0.5;
+            let y = iy as f32 * 0.5;
+            let z = (x * 0.15).sin() * 2.0 + (y * 0.1).cos() * 1.5;
+            pts.push(CloudPointGpu::new([x, y, z], 0.7, [200, 140, 80, 255], 2));
+        }
+    }
+    let index = pcc_core::build_spatial_index(&pts, 1_024);
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds([-16.0, -16.0, -4.0], [16.0, 16.0, 4.0]);
+    let params = RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 4.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: true,
+        z_min: -4.0,
+        z_max: 4.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
+    };
+
+    let mut r20 = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r20.upload_spatial_chunks(&device, &pts, &index);
+    let vram_20 = r20.metrics().vram_bytes;
+    let mut e20 = device.create_command_encoder(&Default::default());
+    r20.render_offscreen(&device, &queue, &mut e20, &params);
+    queue.submit(Some(e20.finish()));
+    assert_eq!(r20.compute_pass_count(), 1);
+    let (_, _, px20) = r20.readback_offscreen_rgba(&device, &queue).unwrap();
+
+    let mut r16 = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r16.upload_spatial_quantized_chunks(&device, &pts, &index);
+    let vram_16 = r16.metrics().vram_bytes;
+    let mut e16 = device.create_command_encoder(&Default::default());
+    r16.render_offscreen(&device, &queue, &mut e16, &params);
+    queue.submit(Some(e16.finish()));
+    assert_eq!(
+        r16.compute_pass_count(),
+        1,
+        "compute raster must execute directly on 16B quantized chunks"
+    );
+    let (_, _, px16) = r16.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert!(
+        vram_16 < vram_20 && vram_16 * 10 <= vram_20 * 8 + 1024,
+        "16B quantized compute VRAM ({vram_16}) must save ~20% vs 20B ({vram_20})"
+    );
+    let fg = |p: &[u8]| p[0] > 60 || p[1] > 60 || p[2] > 60;
+    let mut both = 0usize;
+    let mut union = 0usize;
+    for (a, b) in px20.as_chunks::<4>().0.iter().zip(px16.as_chunks::<4>().0) {
+        let fa = fg(a);
+        let fb = fg(b);
+        if fa && fb {
+            both += 1;
+        }
+        if fa || fb {
+            union += 1;
+        }
+    }
+    assert!(union > 500);
+    let iou = both as f64 / union as f64;
+    assert!(
+        iou > 0.90,
+        "32-bit compute q16 IoU vs 20B compute must exceed 0.90, got {iou:.4}"
+    );
+
+    // 2. Single-pass 64-bit atomicMin compute on 16B quantized chunks when adapter supports it.
+    let instance = wgpu::Instance::default();
+    let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    })) else {
+        return;
+    };
+    let sup = adapter.features();
+    if !sup.contains(wgpu::Features::SHADER_INT64)
+        || !sup.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX)
+    {
+        return;
+    }
+    let Ok((d64, q64)) = block_on_simple(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("pcc_u64_q16_test_device"),
+            required_features: wgpu::Features::SHADER_INT64
+                | wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX,
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
+        None,
+    )) else {
+        return;
+    };
+
+    let mut walls = Vec::new();
+    for ix in -20..=20 {
+        for iz in -20..=20 {
+            walls.push(CloudPointGpu::new(
+                [ix as f32 * 0.14, 0.0, iz as f32 * 0.14],
+                0.8,
+                [245, 5, 5, 255],
+                6,
+            ));
+        }
+    }
+    for ix in -85..=85 {
+        for iz in -85..=85 {
+            walls.push(CloudPointGpu::new(
+                [ix as f32 * 0.06, 3.0, iz as f32 * 0.06],
+                0.8,
+                [5, 5, 245, 255],
+                6,
+            ));
+        }
+    }
+    let windex = pcc_core::build_spatial_index(&walls, 4_096);
+    let mut wcam = OrbitCamera::default();
+    wcam.focus_on([0.0, 0.0, 0.0], 8.0);
+    wcam.yaw = -std::f32::consts::FRAC_PI_2;
+    wcam.pitch = 0.0;
+    let wparams = RenderParams {
+        view_proj: wcam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 8.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: true,
+        z_min: -5.0,
+        z_max: 5.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled: true,
+        sse_pixel_threshold: 1.2,
+    };
+
+    let mut rq64 = PointCloudRenderer::new(&d64, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert!(rq64.has_u64_compute());
+    rq64.upload_spatial_quantized_chunks(&d64, &walls, &windex);
+    let mut enc64 = d64.create_command_encoder(&Default::default());
+    rq64.render_offscreen(&d64, &q64, &mut enc64, &wparams);
+    q64.submit(Some(enc64.finish()));
+    assert!(
+        rq64.used_u64_compute_last_frame(),
+        "64-bit compute must execute directly on 16B quantized chunks"
+    );
+    let (w, _h, rgba) = rq64.readback_offscreen_rgba(&d64, &q64).unwrap();
+    let mut red_center = 0usize;
+    let mut blue_bleed = 0usize;
+    for y in 55..105 {
+        for x in 55..105 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            if r > 180 && b < 80 && g < 80 {
+                red_center += 1;
+            } else if b > 150 && r < 80 {
+                blue_bleed += 1;
+            }
+        }
+    }
+    assert!(
+        red_center > 2_000,
+        "u64 compute q16 expected solid red front wall, got {red_center}"
+    );
+    assert_eq!(
+        blue_bleed, 0,
+        "u64 compute q16 rear blue wall bled through front red wall ({blue_bleed} px)"
+    );
+}
+
+#[test]
 fn headless_copc_lru_flythrough_enforces_vram_budget() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = create_headless_device() else {

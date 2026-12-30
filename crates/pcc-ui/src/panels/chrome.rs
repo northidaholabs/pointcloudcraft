@@ -390,6 +390,23 @@ impl PccApp {
                     {
                         self.surface.show_window = !self.surface.show_window;
                     }
+                    if self.copc.is_active() {
+                        let busy = self.copc.materialize_rx.is_some();
+                        let label = if busy {
+                            "Loading Region…"
+                        } else {
+                            "Load Region"
+                        };
+                        if ui
+                            .add_enabled(!busy, theme::pill_button(label, true))
+                            .on_hover_text(
+                                "Materialize active Clip Box (or camera focus box) into a flat cloud for Fence, Surface, Profile & AI Extract",
+                            )
+                            .clicked()
+                        {
+                            self.start_copc_materialize_region();
+                        }
+                    }
 
                     if let Some(cls) = self.highlight_class {
                         ui.separator();
@@ -647,6 +664,24 @@ impl PccApp {
                             changed = true;
                         }
                     });
+                    if self.copc.is_active() {
+                        ui.add_space(4.0);
+                        let busy = self.copc.materialize_rx.is_some();
+                        let lbl = if busy {
+                            "Loading Region…"
+                        } else {
+                            "Load Sliced Region"
+                        };
+                        if ui
+                            .add_enabled(!busy, theme::pill_button(lbl, true))
+                            .on_hover_text(
+                                "Decode and load points inside this Clip Box for Fence, Surface, Profile & AI Extract",
+                            )
+                            .clicked()
+                        {
+                            self.start_copc_materialize_region();
+                        }
+                    }
                     if changed {
                         self.refresh_lines();
                     }

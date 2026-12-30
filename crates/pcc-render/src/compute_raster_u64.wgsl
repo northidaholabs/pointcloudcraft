@@ -27,6 +27,11 @@ struct ChunkMeta {
     point_size: f32,
 };
 
+struct ChunkQ16Uniform {
+    origin: vec4<f32>,
+    scale: vec4<f32>,
+};
+
 @group(0) @binding(0)
 var<uniform> u: Uniforms;
 @group(0) @binding(1)
@@ -37,6 +42,8 @@ var<storage, read_write> fb_packed: array<atomic<u64>>;
 var<storage, read> points_raw: array<u32>;
 @group(1) @binding(1)
 var<uniform> chunk_info: ChunkMeta;
+@group(1) @binding(2)
+var<uniform> q16_u: ChunkQ16Uniform;
 
 fn asprs_color(cls: u32) -> vec3<f32> {
     switch cls {
@@ -85,28 +92,7 @@ fn intensity_ramp(t: f32, cmap: u32) -> vec3<f32> {
     return col;
 }
 
-@compute @workgroup_size(256)
-fn cs_raster_u64(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let buf_pts = arrayLength(&points_raw) / 5u;
-    let limit = select(buf_pts, min(chunk_info.point_count, buf_pts), chunk_info.point_count > 0u);
-    if (idx >= limit) {
-        return;
-    }
-    let base = idx * 5u;
-    let packed_ic = points_raw[base + 4u];
-    let cls_check = packed_ic & 0xFFu;
-    if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
-        return;
-    }
-    if ((u.render_flags & 0x100u) != 0u && (packed_ic & 0x100u) != 0u) {
-        return;
-    }
-    let pos = vec3<f32>(
-        bitcast<f32>(points_raw[base + 0u]),
-        bitcast<f32>(points_raw[base + 1u]),
-        bitcast<f32>(points_raw[base + 2u]),
-    );
+fn shade_and_splat_u64(pos: vec3<f32>, rgba_u32: u32, packed_ic: u32) {
     if (u.slice_enabled != 0u) {
         if (pos.x < u.slice_min.x || pos.x > u.slice_max.x ||
             pos.y < u.slice_min.y || pos.y > u.slice_max.y ||
@@ -123,9 +109,9 @@ fn cs_raster_u64(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let rgba = unpack4x8unorm(points_raw[base + 3u]);
+    let rgba = unpack4x8unorm(rgba_u32);
     let intensity = f32(packed_ic >> 16u) / 65535.0;
-    let classification = cls_check;
+    let classification = packed_ic & 0xFFu;
     var base_color: vec3<f32>;
     if (u.color_mode == 0u) {
         base_color = rgba.rgb;
@@ -158,6 +144,57 @@ fn cs_raster_u64(@builtin(global_invocation_id) gid: vec3<u32>) {
     let color_u32 = pack4x8unorm(vec4<f32>(final_col, 1.0));
     let packed = (u64(depth_u32) << 32u) | u64(color_u32);
     atomicMin(&fb_packed[pix], packed);
+}
+
+@compute @workgroup_size(256)
+fn cs_raster_u64(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let buf_pts = arrayLength(&points_raw) / 5u;
+    let limit = select(buf_pts, min(chunk_info.point_count, buf_pts), chunk_info.point_count > 0u);
+    if (idx >= limit) {
+        return;
+    }
+    let base = idx * 5u;
+    let packed_ic = points_raw[base + 4u];
+    let cls_check = packed_ic & 0xFFu;
+    if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        return;
+    }
+    if ((u.render_flags & 0x100u) != 0u && (packed_ic & 0x100u) != 0u) {
+        return;
+    }
+    let pos = vec3<f32>(
+        bitcast<f32>(points_raw[base + 0u]),
+        bitcast<f32>(points_raw[base + 1u]),
+        bitcast<f32>(points_raw[base + 2u]),
+    );
+    shade_and_splat_u64(pos, points_raw[base + 3u], packed_ic);
+}
+
+@compute @workgroup_size(256)
+fn cs_raster_u64_q16(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let buf_pts = arrayLength(&points_raw) / 4u;
+    let limit = select(buf_pts, min(chunk_info.point_count, buf_pts), chunk_info.point_count > 0u);
+    if (idx >= limit) {
+        return;
+    }
+    let base = idx * 4u;
+    let packed_ic = points_raw[base + 3u];
+    let cls_check = packed_ic & 0xFFu;
+    if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
+        return;
+    }
+    if ((u.render_flags & 0x100u) != 0u && (packed_ic & 0x100u) != 0u) {
+        return;
+    }
+    let w0 = points_raw[base + 0u];
+    let w1 = points_raw[base + 1u];
+    let qx = f32(w0 & 0xFFFFu);
+    let qy = f32(w0 >> 16u);
+    let qz = f32(w1 & 0xFFFFu);
+    let pos = q16_u.origin.xyz + vec3<f32>(qx, qy, qz) * q16_u.scale.xyz;
+    shade_and_splat_u64(pos, points_raw[base + 2u], packed_ic);
 }
 
 // Clear / dilate / resolve view the same 8-byte/pixel buffer as plain `u32` pairs [lo=rgba, hi=depth].

@@ -1,11 +1,12 @@
 //! Out-of-core COPC 1.0 streaming bridge: `<200 ms` root open, frustum+SSE background decode,
 //! strict VRAM LRU eviction, resident-node ray picking, and status-bar telemetry.
 
-use crate::viewport::default_color_mode_for_cloud;
+use crate::viewport::{compute_class_counts, default_color_mode_for_cloud};
 use crate::PccApp;
 use pcc_core::{
     copc_vram_budget_from_env, pick_nearest_point_to_ray_ex, select_visible_copc_nodes,
-    CloudPointGpu, CopcLruStreamer, CopcStreamSource, PointCloud, QaQueue,
+    CloudBounds, CloudPointGpu, CopcLruStreamer, CopcStreamSource, MaterializedRegion, PointCloud,
+    QaQueue,
 };
 use pcc_render::{SliceBox, ViewFrustum};
 use std::collections::BTreeMap;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_IN_FLIGHT_PER_FRAME: usize = 6;
+const MAX_MATERIALIZE_POINTS: usize = 8_000_000;
 
 pub(crate) struct CopcDecodedNode {
     pub(crate) source_id: u64,
@@ -24,12 +26,15 @@ pub(crate) struct CopcDecodedNode {
     pub(crate) points: Vec<CloudPointGpu>,
 }
 
+pub(crate) type CopcMaterializeRx = Receiver<Result<(u64, MaterializedRegion), String>>;
+
 pub(crate) struct CopcStreamState {
     pub(crate) source: Option<Arc<CopcStreamSource>>,
     pub(crate) lru: CopcLruStreamer,
     pub(crate) resident_points: BTreeMap<u64, Vec<CloudPointGpu>>,
     pub(crate) decode_tx: Option<Sender<usize>>,
     pub(crate) decode_rx: Option<Receiver<CopcDecodedNode>>,
+    pub(crate) materialize_rx: Option<CopcMaterializeRx>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) pending_upserts: Vec<(u64, Vec<CloudPointGpu>, f32)>,
     pub(crate) pending_evicts: Vec<u64>,
@@ -45,6 +50,7 @@ impl Default for CopcStreamState {
             resident_points: BTreeMap::new(),
             decode_tx: None,
             decode_rx: None,
+            materialize_rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             pending_upserts: Vec::new(),
             pending_evicts: Vec::new(),
@@ -61,7 +67,9 @@ impl CopcStreamState {
 
     pub(crate) fn has_bg_work(&self) -> bool {
         self.source.is_some()
-            && (!self.pending_upserts.is_empty() || !self.pending_evicts.is_empty())
+            && (!self.pending_upserts.is_empty()
+                || !self.pending_evicts.is_empty()
+                || self.materialize_rx.is_some())
     }
 
     pub(crate) fn status_label(&self) -> Option<String> {
@@ -86,6 +94,7 @@ impl CopcStreamState {
         self.resident_points.clear();
         self.decode_tx = None;
         self.decode_rx = None;
+        self.materialize_rx = None;
         self.pending_upserts.clear();
         self.pending_evicts.clear();
         self.last_cam_sig = None;
@@ -234,10 +243,149 @@ impl PccApp {
         true
     }
 
+    pub(crate) fn copc_target_region_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let src = self.copc.source.as_ref()?;
+        if self.slice.enabled {
+            return Some((
+                [
+                    self.slice.min[0].min(self.slice.max[0]),
+                    self.slice.min[1].min(self.slice.max[1]),
+                    self.slice.min[2].min(self.slice.max[2]),
+                ],
+                [
+                    self.slice.min[0].max(self.slice.max[0]),
+                    self.slice.min[1].max(self.slice.max[1]),
+                    self.slice.min[2].max(self.slice.max[2]),
+                ],
+            ));
+        }
+        let bmin = src.bounds.min_local;
+        let bmax = src.bounds.max_local;
+        let half = (self.camera.distance * 0.6).clamp(15.0, 150.0);
+        let lo = [
+            (self.camera.target.x - half).max(bmin[0]),
+            (self.camera.target.y - half).max(bmin[1]),
+            bmin[2],
+        ];
+        let hi = [
+            (self.camera.target.x + half).min(bmax[0]),
+            (self.camera.target.y + half).min(bmax[1]),
+            bmax[2],
+        ];
+        Some((lo, hi))
+    }
+
+    pub(crate) fn start_copc_materialize_region(&mut self) {
+        if self.copc.materialize_rx.is_some() {
+            self.status_msg = "COPC region materialize already in progress…".into();
+            return;
+        }
+        let Some(src) = self.copc.source.as_ref().map(Arc::clone) else {
+            self.status_msg =
+                "Load Region is only available while streaming a .copc.laz file".into();
+            return;
+        };
+        let Some((lo, hi)) = self.copc_target_region_bounds() else {
+            return;
+        };
+        let src_id = src.id;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = src
+                .materialize_region(lo, hi, MAX_MATERIALIZE_POINTS)
+                .map(|r| (src_id, r))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.copc.materialize_rx = Some(rx);
+        self.status_msg = "Materializing COPC region for CAD/AI tools…".into();
+    }
+
     pub(crate) fn poll_copc_stream(&mut self) {
         let Some(src) = self.copc.source.as_ref().map(Arc::clone) else {
             return;
         };
+        let mat_done = self
+            .copc
+            .materialize_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("materialization worker disconnected".into()))
+                }
+            });
+        if let Some(msg) = mat_done {
+            self.copc.materialize_rx = None;
+            match msg {
+                Ok((src_id, region)) if src_id == src.id => {
+                    if region.points.is_empty() {
+                        self.status_msg =
+                            "No COPC points inside target region — widen Clip Box or zoom out"
+                                .into();
+                    } else {
+                        let mut min_l = [f32::INFINITY; 3];
+                        let mut max_l = [f32::NEG_INFINITY; 3];
+                        for p in &region.points {
+                            for k in 0..3 {
+                                min_l[k] = min_l[k].min(p.pos[k]);
+                                max_l[k] = max_l[k].max(p.pos[k]);
+                            }
+                        }
+                        let o = src.origin_world;
+                        let bounds = CloudBounds {
+                            min_world: [
+                                o.x + min_l[0] as f64,
+                                o.y + min_l[1] as f64,
+                                o.z + min_l[2] as f64,
+                            ],
+                            max_world: [
+                                o.x + max_l[0] as f64,
+                                o.y + max_l[1] as f64,
+                                o.z + max_l[2] as f64,
+                            ],
+                            min_local: min_l,
+                            max_local: max_l,
+                        };
+                        let pts_len = region.points.len();
+                        let truncated = region.truncated;
+                        let decoded = region.nodes_decoded;
+                        let pts_arc = Arc::new(region.points);
+                        self.copc.reset();
+                        self.invalidate_spatial_index();
+                        self.cloud = PointCloud {
+                            id: pcc_core::next_cloud_id(),
+                            source_path: Some(src.path.clone()),
+                            input_sha256: None,
+                            name: format!("{} [Region]", src.name),
+                            is_demo: false,
+                            origin_world: o,
+                            bounds,
+                            crs: src.crs.clone(),
+                            has_rgb: src.has_rgb,
+                            has_classifications: src.has_classifications,
+                            points: Arc::clone(&pts_arc),
+                        };
+                        self.class_counts = compute_class_counts(&self.cloud.points);
+                        self.pending_gpu_upload = Some(pts_arc);
+                        self.schedule_spatial_index_build();
+                        self.refresh_lines();
+                        self.status_msg = format!(
+                            "Loaded {} pts from {} COPC nodes{} — Fence, Surface, Profile & AI Extract ready",
+                            pts_len,
+                            decoded,
+                            if truncated { " (capped at 8M pts)" } else { "" }
+                        );
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.status_msg = format!("COPC region materialize failed: {e}");
+                }
+            }
+        }
         let mut arrived = Vec::new();
         if let Some(rx) = &self.copc.decode_rx {
             for _ in 0..8 {
@@ -348,5 +496,50 @@ impl PccApp {
             }
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+
+    #[test]
+    fn copc_target_region_bounds_prefers_enabled_slice_else_camera_box() {
+        let mut app = test_app(false);
+        // Inactive safety: palette command and helper report informational status cleanly.
+        app.execute_command("copc:materialize");
+        assert!(app.status_msg.contains("copc.laz"));
+        assert!(app.copc_target_region_bounds().is_none());
+
+        let src = CopcStreamSource::open(Path::new(
+            "/home/jim/bridge-dev/data/exports/exp_8d92a72381eb.copc.laz",
+        ));
+        let Ok(src) = src else {
+            return;
+        };
+        app.copc.source = Some(Arc::new(src));
+        app.slice = SliceBox {
+            enabled: true,
+            min: [10.0, 20.0, 1.0],
+            max: [-5.0, 30.0, 4.0],
+        };
+        let (lo, hi) = app.copc_target_region_bounds().expect("slice bounds");
+        assert_eq!(lo, [-5.0, 20.0, 1.0]);
+        assert_eq!(hi, [10.0, 30.0, 4.0]);
+
+        app.slice.enabled = false;
+        let bmin = app.copc.source.as_ref().unwrap().bounds.min_local;
+        let bmax = app.copc.source.as_ref().unwrap().bounds.max_local;
+        app.camera.target = glam::Vec3::new(
+            (bmin[0] + bmax[0]) * 0.5,
+            (bmin[1] + bmax[1]) * 0.5,
+            (bmin[2] + bmax[2]) * 0.5,
+        );
+        app.camera.distance = 40.0;
+        let (clo, chi) = app.copc_target_region_bounds().expect("camera bounds");
+        assert!(clo[0] >= bmin[0] && chi[0] <= bmax[0]);
+        assert_eq!(clo[2], bmin[2]);
+        assert_eq!(chi[2], bmax[2]);
     }
 }

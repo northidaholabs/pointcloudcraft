@@ -1,6 +1,7 @@
 //! Single-pass 64-bit `atomicMin` compute rasterizer (Vulkan / DX12 / Metal MSL 2.4+).
 //! Automatically instantiated only when `SHADER_INT64 | SHADER_INT64_ATOMIC_MIN_MAX` are enabled.
 
+use crate::quantized::QuantizedChunkVbo;
 use crate::types::{ChunkMetaGpu, PointVboChunk};
 use wgpu;
 
@@ -9,6 +10,7 @@ pub(crate) struct ComputeU64RenderCtx<'a> {
     pub(crate) fb_size: [u32; 2],
     pub(crate) draw_point_size: f32,
     pub(crate) visible_chunks: &'a [(&'a PointVboChunk, u32)],
+    pub(crate) visible_q16_chunks: &'a [(&'a QuantizedChunkVbo, u32)],
     pub(crate) points_view: &'a wgpu::TextureView,
     pub(crate) depth_view: &'a wgpu::TextureView,
 }
@@ -16,12 +18,14 @@ pub(crate) struct ComputeU64RenderCtx<'a> {
 pub(crate) struct ComputeRasterizerU64 {
     cs_clear: wgpu::ComputePipeline,
     cs_raster: wgpu::ComputePipeline,
+    cs_raster_q16: wgpu::ComputePipeline,
     cs_dilate_h: wgpu::ComputePipeline,
     resolve: wgpu::RenderPipeline,
     resolve_v: wgpu::RenderPipeline,
     clear_bgl: wgpu::BindGroupLayout,
     global_bgl: wgpu::BindGroupLayout,
     pub(crate) chunk_bgl: wgpu::BindGroupLayout,
+    pub(crate) q16_chunk_bgl: wgpu::BindGroupLayout,
     dilate_bgl: wgpu::BindGroupLayout,
     resolve_bgl: wgpu::BindGroupLayout,
     fb_meta_buffer: wgpu::Buffer,
@@ -98,6 +102,14 @@ impl ComputeRasterizerU64 {
                 u_entry(1, wgpu::ShaderStages::COMPUTE),
             ],
         });
+        let q16_chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pcc_cs_u64_q16_chunk_bgl"),
+            entries: &[
+                s_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                u_entry(1, wgpu::ShaderStages::COMPUTE),
+                u_entry(2, wgpu::ShaderStages::COMPUTE),
+            ],
+        });
         let dilate_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pcc_cs_u64_dilate_bgl"),
             entries: &[
@@ -135,6 +147,11 @@ impl ComputeRasterizerU64 {
             "pcc_cs_u64_raster",
             "cs_raster_u64",
             &[&global_bgl, &chunk_bgl],
+        );
+        let cs_raster_q16 = make_cs(
+            "pcc_cs_u64_raster_q16",
+            "cs_raster_u64_q16",
+            &[&global_bgl, &q16_chunk_bgl],
         );
         let cs_dilate_h = make_cs("pcc_cs_u64_dilate_h", "cs_dilate_h_u64", &[&dilate_bgl]);
 
@@ -182,12 +199,14 @@ impl ComputeRasterizerU64 {
         Self {
             cs_clear,
             cs_raster,
+            cs_raster_q16,
             cs_dilate_h,
             resolve,
             resolve_v,
             clear_bgl,
             global_bgl,
             chunk_bgl,
+            q16_chunk_bgl,
             dilate_bgl,
             resolve_bgl,
             fb_meta_buffer,
@@ -346,6 +365,7 @@ impl ComputeRasterizerU64 {
             fb_size,
             draw_point_size,
             visible_chunks,
+            visible_q16_chunks,
             points_view,
             depth_view,
         } = ctx;
@@ -376,22 +396,43 @@ impl ComputeRasterizerU64 {
                 label: Some("pcc_cs_u64_raster_pass"),
                 timestamp_writes: None,
             });
-            rpass.set_pipeline(&self.cs_raster);
             rpass.set_bind_group(0, global_bg, &[]);
-            for &(chunk, draw_count) in visible_chunks {
-                if draw_count == 0 {
-                    continue;
+            if !visible_chunks.is_empty() {
+                rpass.set_pipeline(&self.cs_raster);
+                for &(chunk, draw_count) in visible_chunks {
+                    if draw_count == 0 {
+                        continue;
+                    }
+                    let cm = ChunkMetaGpu {
+                        point_count: draw_count,
+                        fb_width: fb_w,
+                        fb_height: fb_h,
+                        point_size: draw_point_size,
+                    };
+                    queue.write_buffer(&chunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
+                    if let Some(bg) = &chunk.storage_u64_bg {
+                        rpass.set_bind_group(1, bg, &[]);
+                        rpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+                    }
                 }
-                let cm = ChunkMetaGpu {
-                    point_count: draw_count,
-                    fb_width: fb_w,
-                    fb_height: fb_h,
-                    point_size: draw_point_size,
-                };
-                queue.write_buffer(&chunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
-                if let Some(bg) = &chunk.storage_u64_bg {
-                    rpass.set_bind_group(1, bg, &[]);
-                    rpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+            }
+            if !visible_q16_chunks.is_empty() {
+                rpass.set_pipeline(&self.cs_raster_q16);
+                for &(qchunk, draw_count) in visible_q16_chunks {
+                    if draw_count == 0 {
+                        continue;
+                    }
+                    let cm = ChunkMetaGpu {
+                        point_count: draw_count,
+                        fb_width: fb_w,
+                        fb_height: fb_h,
+                        point_size: draw_point_size,
+                    };
+                    queue.write_buffer(&qchunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
+                    if let Some(bg) = &qchunk.storage_u64_bg {
+                        rpass.set_bind_group(1, bg, &[]);
+                        rpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+                    }
                 }
             }
             drop(rpass);
