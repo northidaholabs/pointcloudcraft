@@ -64,7 +64,8 @@ jobs:
       - name: Unit tests (CPU-only across all crates)
         run: |
           cargo test -p pcc-features -p pcc-core -p pcc-cli -- --nocapture
-          cargo test -p pcc-render --lib -p pcc-ui --lib -- --nocapture
+          cargo test -p pcc-render --lib -- --nocapture
+          cargo test -p pcc-ui --bin pointcloudcraft -- --nocapture
 
       - name: Compile UI & render crates
         run: cargo test --workspace --no-run
