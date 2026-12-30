@@ -184,12 +184,15 @@ impl PointCloudRenderer {
             if chunk_pts.is_empty() {
                 continue;
             }
+            let cs64_q16_bgl = self.compute_u64.as_ref().map(|c| &c.q16_chunk_bgl);
             if let Some(qchunk) = self.quantized.try_build_chunk(
                 device,
                 &format!("pcc_spatial_q16_{ci}"),
                 &chunk_pts,
                 meta.spacing_est,
                 true,
+                &self.compute.q16_chunk_bgl,
+                cs64_q16_bgl,
             ) {
                 self.quantized_chunks.push(qchunk);
             } else {

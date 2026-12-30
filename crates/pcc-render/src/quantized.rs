@@ -1,5 +1,6 @@
 //! 16-byte quantized spatial chunk renderer (`CloudPointGpu16` for chunks with span `<= 64 m`).
 
+use crate::types::ChunkMetaGpu;
 use bytemuck::{Pod, Zeroable};
 use pcc_core::{quantize_chunk_points, CloudPointGpu};
 use wgpu::util::DeviceExt;
@@ -13,7 +14,10 @@ pub(crate) struct ChunkQ16UniformGpu {
 
 pub(crate) struct QuantizedChunkVbo {
     pub(crate) buffer: wgpu::Buffer,
+    pub(crate) meta_buffer: wgpu::Buffer,
     pub(crate) uniform_bind_group: wgpu::BindGroup,
+    pub(crate) storage_bg: wgpu::BindGroup,
+    pub(crate) storage_u64_bg: Option<wgpu::BindGroup>,
     pub(crate) count: u32,
     pub(crate) byte_len: u64,
     pub(crate) aabb_min: [f32; 3],
@@ -123,6 +127,7 @@ impl QuantizedPipelines {
     }
 
     /// Try uploading `slice` as a 16-byte quantized VBO (returns `None` if span `> 64 m`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_build_chunk(
         &self,
         device: &wgpu::Device,
@@ -130,6 +135,8 @@ impl QuantizedPipelines {
         slice: &[CloudPointGpu],
         spacing_est: f32,
         is_shuffled: bool,
+        cs32_q16_bgl: &wgpu::BindGroupLayout,
+        cs64_q16_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Option<QuantizedChunkVbo> {
         let mut aabb_min = [f32::INFINITY; 3];
         let mut aabb_max = [f32::NEG_INFINITY; 3];
@@ -152,7 +159,18 @@ impl QuantizedPipelines {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytes,
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+        });
+        let init_meta = ChunkMetaGpu {
+            point_count: qpts.len() as u32,
+            fb_width: 0,
+            fb_height: 0,
+            point_size: 1.0,
+        };
+        let meta_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_meta")),
+            contents: bytemuck::bytes_of(&init_meta),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let u = ChunkQ16UniformGpu {
             origin: [origin[0], origin[1], origin[2], 0.0],
@@ -171,9 +189,50 @@ impl QuantizedPipelines {
                 resource: ubuf.as_entire_binding(),
             }],
         });
+        let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("{label}_cs32_bg")),
+            layout: cs32_q16_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: meta_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ubuf.as_entire_binding(),
+                },
+            ],
+        });
+        let storage_u64_bg = cs64_q16_bgl.map(|bgl| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{label}_cs64_bg")),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: meta_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: ubuf.as_entire_binding(),
+                    },
+                ],
+            })
+        });
         Some(QuantizedChunkVbo {
             buffer,
+            meta_buffer,
             uniform_bind_group: bg,
+            storage_bg,
+            storage_u64_bg,
             count: qpts.len() as u32,
             byte_len: bytes.len() as u64,
             aabb_min,
@@ -213,19 +272,16 @@ pub(crate) fn q16_chunk_is_visible(
     frustum.intersects_aabb(chunk.aabb_min, chunk.aabb_max)
 }
 
-/// Draw visible 16-byte quantized spatial chunks into an active render pass.
-/// Returns `(drawn_chunks, drawn_points, culled_chunks)`.
+/// Draw pre-culled visible 16-byte quantized spatial chunks into an active render pass.
 pub(crate) fn draw_quantized_chunks<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     quantized: &'a QuantizedPipelines,
-    chunks: &'a [QuantizedChunkVbo],
+    visible_chunks: &[(&'a QuantizedChunkVbo, u32)],
     uniform_bind_group: &'a wgpu::BindGroup,
-    frustum: &crate::frustum::ViewFrustum,
-    params: &crate::types::RenderParams,
     draw_point_size: f32,
-) -> (usize, u64, usize) {
-    if chunks.is_empty() {
-        return (0, 0, 0);
+) {
+    if visible_chunks.is_empty() {
+        return;
     }
     let pipe = if draw_point_size <= crate::types::EARLY_Z_FAST_POINT_SIZE_PX {
         &quantized.pipeline_fast
@@ -234,37 +290,12 @@ pub(crate) fn draw_quantized_chunks<'a>(
     };
     pass.set_pipeline(pipe);
     pass.set_bind_group(0, uniform_bind_group, &[]);
-    let mut drawn_chunks = 0usize;
-    let mut drawn_points = 0u64;
-    let mut culled_chunks = 0usize;
-    for chunk in chunks {
-        if !q16_chunk_is_visible(chunk, frustum, params) {
-            culled_chunks += 1;
-            continue;
-        }
-        let draw_count = if params.sse_lod_enabled && chunk.is_shuffled {
-            crate::lod::compute_sse_draw_count(
-                chunk.aabb_min,
-                chunk.aabb_max,
-                chunk.count,
-                chunk.spacing_est,
-                chunk.is_shuffled,
-                params.view_proj,
-                params.viewport_size,
-                params.sse_pixel_threshold,
-                params.interactive_lod,
-            )
-        } else {
-            chunk.count
-        };
+    for &(chunk, draw_count) in visible_chunks {
         if draw_count == 0 {
             continue;
         }
         pass.set_bind_group(1, &chunk.uniform_bind_group, &[]);
         pass.set_vertex_buffer(0, chunk.buffer.slice(..));
         pass.draw(0..3, 0..draw_count);
-        drawn_chunks += 1;
-        drawn_points += draw_count as u64;
     }
-    (drawn_chunks, drawn_points, culled_chunks)
 }

@@ -566,6 +566,15 @@ fn main() {
     let mut p_q16_sse = base_params;
     p_q16_sse.sse_lod_enabled = true;
     run_case(&mut renderer, "hw_q16_sse_lod", p_q16_sse, false);
+    let mut p_q16_cs_u64_sse = p_q16_sse;
+    p_q16_cs_u64_sse.use_compute_raster = true;
+    p_q16_cs_u64_sse.point_size = 2.0;
+    run_case(
+        &mut renderer,
+        "compute_u64_q16_sse_pt2.0",
+        p_q16_cs_u64_sse,
+        false,
+    );
     println!(
         "  q16_vram: {:.1} MB vs 20B {:.1} MB (saved {:.1}%) | upload={:.1} ms",
         vram_16b as f64 / (1024.0 * 1024.0),

@@ -52,6 +52,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "open dxf",
     "save workspace",
     "load workspace",
+    "copc:materialize",
 ];
 
 /// Return filtered palette commands in the exact order shown in the UI and executed by Enter:
@@ -407,6 +408,8 @@ impl PccApp {
             self.refresh_narrow_ai_health();
         } else if c == "gcp" {
             self.gcp.show_window = !self.gcp.show_window;
+        } else if c == "copc:materialize" {
+            self.start_copc_materialize_region();
         } else if c == "x9 scanner" || c == "x9" || c == "scanner" {
             self.x9_scanner.show_window = true;
             if !self.x9_scanner.connected {

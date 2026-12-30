@@ -54,7 +54,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                 renderer.upsert_copc_chunk(device, *k, pts, *sp);
             }
             if let Some((points, index)) = &self.pending_spatial_upload {
-                renderer.upload_spatial_chunks(device, points, index);
+                renderer.upload_spatial_quantized_chunks(device, points, index);
             }
             for chunk in &self.pending_chunks {
                 renderer.append_point_chunk(device, chunk);

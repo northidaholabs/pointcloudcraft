@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,11 +36,36 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
+      - name: File-size ratchet check
+        if: runner.os == 'Linux'
+        run: |
+          python3 -c '
+          import pathlib
+          root = pathlib.Path("crates")
+          violations = []
+          for p in sorted(root.rglob("*.rs")):
+              rel = str(p)
+              if rel.endswith("pcc-core/src/cloud.rs") or "/tests/" in rel:
+                  continue
+              cut = p.read_text().split("#[cfg(test)]")[0]
+              n = len(cut.splitlines())
+              limit = 600 if rel.endswith("pcc-ui/src/main.rs") else 800
+              if n > limit:
+                  violations.append((rel, n, limit))
+          if violations:
+              print("VIOLATIONS:", violations)
+              raise SystemExit(1)
+          print("line-count ratchet: PASS")
+          '
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Unit tests (features + core + cli)
-        run: cargo test -p pcc-features -p pcc-core -p pcc-cli -- --nocapture
+      - name: Unit tests (CPU-only across all crates)
+        run: |
+          cargo test -p pcc-features -p pcc-core -p pcc-cli -- --nocapture
+          cargo test -p pcc-render --lib -- --nocapture
+          cargo test -p pcc-ui --bin pointcloudcraft -- --nocapture
 
       - name: Compile UI & render crates
         run: cargo test --workspace --no-run

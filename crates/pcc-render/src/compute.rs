@@ -1,5 +1,6 @@
 //! Pure-WGSL compute-shader software rasterizer (32-bit 2-pass atomicMin + separable dilation).
 
+use crate::quantized::QuantizedChunkVbo;
 use crate::types::{ChunkMetaGpu, PointVboChunk};
 use wgpu;
 
@@ -8,6 +9,7 @@ pub(crate) struct ComputeRenderCtx<'a> {
     pub(crate) fb_size: [u32; 2],
     pub(crate) draw_point_size: f32,
     pub(crate) visible_chunks: &'a [(&'a PointVboChunk, u32)],
+    pub(crate) visible_q16_chunks: &'a [(&'a QuantizedChunkVbo, u32)],
     pub(crate) points_view: &'a wgpu::TextureView,
     pub(crate) depth_view: &'a wgpu::TextureView,
 }
@@ -17,11 +19,14 @@ pub(crate) struct ComputeRasterizer {
     cs_clear_pipeline: wgpu::ComputePipeline,
     cs_depth_pipeline: wgpu::ComputePipeline,
     cs_color_pipeline: wgpu::ComputePipeline,
+    cs_depth_q16_pipeline: wgpu::ComputePipeline,
+    cs_color_q16_pipeline: wgpu::ComputePipeline,
     cs_dilate_h_pipeline: wgpu::ComputePipeline,
     resolve_pipeline: wgpu::RenderPipeline,
     resolve_v_pipeline: wgpu::RenderPipeline,
     global_bgl: wgpu::BindGroupLayout,
     pub(crate) chunk_bgl: wgpu::BindGroupLayout,
+    pub(crate) q16_chunk_bgl: wgpu::BindGroupLayout,
     dilate_bgl: wgpu::BindGroupLayout,
     resolve_bgl: wgpu::BindGroupLayout,
     chunk_meta_buffer: wgpu::Buffer,
@@ -113,6 +118,41 @@ impl ComputeRasterizer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let q16_chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pcc_cs_q16_chunk_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -224,6 +264,11 @@ impl ComputeRasterizer {
             bind_group_layouts: &[&global_bgl, &chunk_bgl],
             push_constant_ranges: &[],
         });
+        let cs_raster_q16_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_cs_raster_q16_layout"),
+            bind_group_layouts: &[&global_bgl, &q16_chunk_bgl],
+            push_constant_ranges: &[],
+        });
         let cs_dilate_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pcc_cs_dilate_layout"),
             bind_group_layouts: &[&dilate_bgl],
@@ -259,6 +304,24 @@ impl ComputeRasterizer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let cs_depth_q16_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pcc_cs_depth_q16"),
+                layout: Some(&cs_raster_q16_layout),
+                module: &shader,
+                entry_point: Some("cs_depth_q16"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let cs_color_q16_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pcc_cs_color_q16"),
+                layout: Some(&cs_raster_q16_layout),
+                module: &shader,
+                entry_point: Some("cs_color_q16"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let cs_dilate_h_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("pcc_cs_dilate_h"),
@@ -310,11 +373,14 @@ impl ComputeRasterizer {
             cs_clear_pipeline,
             cs_depth_pipeline,
             cs_color_pipeline,
+            cs_depth_q16_pipeline,
+            cs_color_q16_pipeline,
             cs_dilate_h_pipeline,
             resolve_pipeline,
             resolve_v_pipeline,
             global_bgl,
             chunk_bgl,
+            q16_chunk_bgl,
             dilate_bgl,
             resolve_bgl,
             chunk_meta_buffer,
@@ -502,6 +568,7 @@ impl ComputeRasterizer {
             fb_size,
             draw_point_size,
             visible_chunks,
+            visible_q16_chunks,
             points_view,
             depth_view,
         } = ctx;
@@ -532,21 +599,40 @@ impl ComputeRasterizer {
                 label: Some("pcc_cs_depth_pass"),
                 timestamp_writes: None,
             });
-            dpass.set_pipeline(&self.cs_depth_pipeline);
             dpass.set_bind_group(0, global_bg, &[]);
-            for &(chunk, draw_count) in visible_chunks {
-                if draw_count == 0 {
-                    continue;
+            if !visible_chunks.is_empty() {
+                dpass.set_pipeline(&self.cs_depth_pipeline);
+                for &(chunk, draw_count) in visible_chunks {
+                    if draw_count == 0 {
+                        continue;
+                    }
+                    let cm = ChunkMetaGpu {
+                        point_count: draw_count,
+                        fb_width: fb_w,
+                        fb_height: fb_h,
+                        point_size: draw_point_size,
+                    };
+                    queue.write_buffer(&chunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
+                    dpass.set_bind_group(1, &chunk.storage_bg, &[]);
+                    dpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
                 }
-                let cm = ChunkMetaGpu {
-                    point_count: draw_count,
-                    fb_width: fb_w,
-                    fb_height: fb_h,
-                    point_size: draw_point_size,
-                };
-                queue.write_buffer(&chunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
-                dpass.set_bind_group(1, &chunk.storage_bg, &[]);
-                dpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+            }
+            if !visible_q16_chunks.is_empty() {
+                dpass.set_pipeline(&self.cs_depth_q16_pipeline);
+                for &(qchunk, draw_count) in visible_q16_chunks {
+                    if draw_count == 0 {
+                        continue;
+                    }
+                    let cm = ChunkMetaGpu {
+                        point_count: draw_count,
+                        fb_width: fb_w,
+                        fb_height: fb_h,
+                        point_size: draw_point_size,
+                    };
+                    queue.write_buffer(&qchunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
+                    dpass.set_bind_group(1, &qchunk.storage_bg, &[]);
+                    dpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+                }
             }
             drop(dpass);
 
@@ -554,14 +640,26 @@ impl ComputeRasterizer {
                 label: Some("pcc_cs_color_pass"),
                 timestamp_writes: None,
             });
-            colpass.set_pipeline(&self.cs_color_pipeline);
             colpass.set_bind_group(0, global_bg, &[]);
-            for &(chunk, draw_count) in visible_chunks {
-                if draw_count == 0 {
-                    continue;
+            if !visible_chunks.is_empty() {
+                colpass.set_pipeline(&self.cs_color_pipeline);
+                for &(chunk, draw_count) in visible_chunks {
+                    if draw_count == 0 {
+                        continue;
+                    }
+                    colpass.set_bind_group(1, &chunk.storage_bg, &[]);
+                    colpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
                 }
-                colpass.set_bind_group(1, &chunk.storage_bg, &[]);
-                colpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+            }
+            if !visible_q16_chunks.is_empty() {
+                colpass.set_pipeline(&self.cs_color_q16_pipeline);
+                for &(qchunk, draw_count) in visible_q16_chunks {
+                    if draw_count == 0 {
+                        continue;
+                    }
+                    colpass.set_bind_group(1, &qchunk.storage_bg, &[]);
+                    colpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
+                }
             }
             drop(colpass);
 

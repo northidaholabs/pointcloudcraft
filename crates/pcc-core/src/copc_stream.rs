@@ -53,6 +53,24 @@ pub struct CopcStreamSource {
     file_len: u64,
 }
 
+/// Result of materializing an axis-aligned local-space sub-region from a COPC 1.0 file.
+#[derive(Debug, Clone)]
+pub struct MaterializedRegion {
+    pub points: Vec<CloudPointGpu>,
+    pub nodes_decoded: usize,
+    pub total_matching_nodes: usize,
+    pub truncated: bool,
+}
+
+fn aabb_overlaps_local(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 3]) -> bool {
+    a_min[0] <= b_max[0]
+        && a_max[0] >= b_min[0]
+        && a_min[1] <= b_max[1]
+        && a_max[1] >= b_min[1]
+        && a_min[2] <= b_max[2]
+        && a_max[2] >= b_min[2]
+}
+
 impl CopcStreamSource {
     /// Open a `.copc.laz` file and parse its header, LASzip VLR, and COPC octree hierarchy.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -268,6 +286,89 @@ impl CopcStreamSource {
             ));
         }
         Ok(out)
+    }
+
+    /// Decode and crop all COPC octree nodes overlapping `[min_local, max_local]` into a flat
+    /// `Vec<CloudPointGpu>` for CAD / Fence / Surface / Native AI tools.
+    /// Processes matching nodes coarse-to-fine in parallel batches and stops early at `max_points`.
+    pub fn materialize_region(
+        &self,
+        min_local: [f32; 3],
+        max_local: [f32; 3],
+        max_points: usize,
+    ) -> Result<MaterializedRegion> {
+        use rayon::prelude::*;
+
+        let lo = [
+            min_local[0].min(max_local[0]),
+            min_local[1].min(max_local[1]),
+            min_local[2].min(max_local[2]),
+        ];
+        let hi = [
+            min_local[0].max(max_local[0]),
+            min_local[1].max(max_local[1]),
+            min_local[2].max(max_local[2]),
+        ];
+
+        let mut matching: Vec<usize> = (0..self.nodes.len())
+            .filter(|&idx| {
+                self.node_local_bounds(idx)
+                    .is_some_and(|(nlo, nhi)| aabb_overlaps_local(nlo, nhi, lo, hi))
+            })
+            .collect();
+        matching.sort_by_key(|&idx| (self.nodes[idx].level, idx));
+        let total_matching_nodes = matching.len();
+
+        let mut points = Vec::new();
+        let mut nodes_decoded = 0usize;
+        let mut truncated = false;
+        const BATCH_SIZE: usize = 32;
+
+        'outer: for (batch_i, batch) in matching.chunks(BATCH_SIZE).enumerate() {
+            if max_points > 0 && points.len() >= max_points {
+                truncated = true;
+                break;
+            }
+            let decoded_batch: Vec<Result<Vec<CloudPointGpu>>> =
+                batch.par_iter().map(|&idx| self.decode_node(idx)).collect();
+            for res in decoded_batch {
+                let node_pts = res?;
+                nodes_decoded += 1;
+                let mut iter = node_pts.into_iter().filter(|p| {
+                    p.pos[0] >= lo[0]
+                        && p.pos[0] <= hi[0]
+                        && p.pos[1] >= lo[1]
+                        && p.pos[1] <= hi[1]
+                        && p.pos[2] >= lo[2]
+                        && p.pos[2] <= hi[2]
+                });
+                if max_points == 0 {
+                    truncated = iter.next().is_some();
+                    break 'outer;
+                }
+                for pt in iter {
+                    if points.len() >= max_points {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    points.push(pt);
+                }
+            }
+            if batch_i + 1 < matching.len().div_ceil(BATCH_SIZE)
+                && max_points > 0
+                && points.len() >= max_points
+            {
+                truncated = true;
+                break;
+            }
+        }
+
+        Ok(MaterializedRegion {
+            points,
+            nodes_decoded,
+            total_matching_nodes,
+            truncated,
+        })
     }
 }
 
@@ -495,5 +596,120 @@ mod tests {
             assert!((s_min - full.bounds.min_world[k]).abs() < 0.005);
             assert!((s_max - full.bounds.max_world[k]).abs() < 0.005);
         }
+    }
+
+    #[test]
+    fn copc_materialize_region_matches_filtered_full_las_and_respects_cap() {
+        let path = Path::new("/home/jim/bridge-dev/data/exports/exp_8d92a72381eb.copc.laz");
+        if !path.exists() {
+            return;
+        }
+        let src = CopcStreamSource::open(path).expect("open COPC source");
+        let bmin = src.bounds.min_local;
+        let bmax = src.bounds.max_local;
+        let cx = (bmin[0] + bmax[0]) * 0.5;
+        let cy = (bmin[1] + bmax[1]) * 0.5;
+        let hx = (bmax[0] - bmin[0]) * 0.2;
+        let hy = (bmax[1] - bmin[1]) * 0.2;
+        let lo = [cx - hx, cy - hy, bmin[2]];
+        let hi = [cx + hx, cy + hy, bmax[2]];
+
+        let region = src
+            .materialize_region(lo, hi, 10_000_000)
+            .expect("materialize region");
+        assert!(!region.points.is_empty());
+        assert!(!region.truncated);
+        assert_eq!(region.nodes_decoded, region.total_matching_nodes);
+
+        // Brute-force all COPC nodes with the exact same `src.origin_world` to prove zero missed nodes.
+        use rayon::prelude::*;
+        let exact_copc_count: usize = (0..src.nodes.len())
+            .into_par_iter()
+            .map(|i| {
+                src.decode_node(i)
+                    .expect("decode node")
+                    .into_iter()
+                    .filter(|p| {
+                        p.pos[0] >= lo[0]
+                            && p.pos[0] <= hi[0]
+                            && p.pos[1] >= lo[1]
+                            && p.pos[1] <= hi[1]
+                            && p.pos[2] >= lo[2]
+                            && p.pos[2] <= hi[2]
+                    })
+                    .count()
+            })
+            .sum();
+        assert_eq!(region.points.len(), exact_copc_count);
+
+        // Cross-check against full LAS loader (uses actual point min/max for origin_world,
+        // so allow 1e-4 m epsilon around the crop planes for f32 round-trip ULP).
+        let full = PointCloud::from_las_path(path).expect("load full LAS");
+        let eps = 1e-4_f32;
+        let mut strict_in = 0usize;
+        let mut padded_in = 0usize;
+        let mut exp_min = [f64::INFINITY; 3];
+        let mut exp_max = [f64::NEG_INFINITY; 3];
+        for p in full.points.iter() {
+            let wx = full.origin_world.x + p.pos[0] as f64;
+            let wy = full.origin_world.y + p.pos[1] as f64;
+            let wz = full.origin_world.z + p.pos[2] as f64;
+            let lx = (wx - src.origin_world.x) as f32;
+            let ly = (wy - src.origin_world.y) as f32;
+            let lz = (wz - src.origin_world.z) as f32;
+            if lx >= lo[0] + eps
+                && lx <= hi[0] - eps
+                && ly >= lo[1] + eps
+                && ly <= hi[1] - eps
+                && lz >= lo[2] + eps
+                && lz <= hi[2] - eps
+            {
+                strict_in += 1;
+            }
+            if lx >= lo[0] - eps
+                && lx <= hi[0] + eps
+                && ly >= lo[1] - eps
+                && ly <= hi[1] + eps
+                && lz >= lo[2] - eps
+                && lz <= hi[2] + eps
+            {
+                padded_in += 1;
+                exp_min[0] = exp_min[0].min(wx);
+                exp_min[1] = exp_min[1].min(wy);
+                exp_min[2] = exp_min[2].min(wz);
+                exp_max[0] = exp_max[0].max(wx);
+                exp_max[1] = exp_max[1].max(wy);
+                exp_max[2] = exp_max[2].max(wz);
+            }
+        }
+        assert!(
+            region.points.len() >= strict_in && region.points.len() <= padded_in,
+            "materialized count {} outside [{strict_in}, {padded_in}]",
+            region.points.len()
+        );
+
+        let mut got_min = [f64::INFINITY; 3];
+        let mut got_max = [f64::NEG_INFINITY; 3];
+        for p in &region.points {
+            let wx = src.origin_world.x + p.pos[0] as f64;
+            let wy = src.origin_world.y + p.pos[1] as f64;
+            let wz = src.origin_world.z + p.pos[2] as f64;
+            got_min[0] = got_min[0].min(wx);
+            got_min[1] = got_min[1].min(wy);
+            got_min[2] = got_min[2].min(wz);
+            got_max[0] = got_max[0].max(wx);
+            got_max[1] = got_max[1].max(wy);
+            got_max[2] = got_max[2].max(wz);
+        }
+        for k in 0..3 {
+            assert!((got_min[k] - exp_min[k]).abs() < 0.005);
+            assert!((got_max[k] - exp_max[k]).abs() < 0.005);
+        }
+
+        let capped = src
+            .materialize_region(lo, hi, 5_000)
+            .expect("materialize capped region");
+        assert_eq!(capped.points.len(), 5_000);
+        assert!(capped.truncated);
     }
 }

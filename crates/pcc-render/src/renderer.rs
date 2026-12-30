@@ -4,7 +4,9 @@ use crate::frustum::ViewFrustum;
 use crate::lines::LineVertexGpu;
 use crate::lod::compute_sse_draw_count;
 use crate::metrics::RenderMetrics;
-use crate::quantized::{draw_quantized_chunks, QuantizedChunkVbo, QuantizedPipelines};
+use crate::quantized::{
+    draw_quantized_chunks, q16_chunk_is_visible, QuantizedChunkVbo, QuantizedPipelines,
+};
 use crate::targets::OffscreenTargets;
 use crate::types::{
     chunk_is_visible, pack_render_flags, safe_intensity_bounds, BlitUniformsGpu, PointVboChunk,
@@ -544,6 +546,7 @@ impl PointCloudRenderer {
 
             let frustum = ViewFrustum::from_view_proj(params.view_proj);
             let mut visible_chunks: Vec<(&PointVboChunk, u32)> = Vec::new();
+            let mut visible_q16_chunks: Vec<(&QuantizedChunkVbo, u32)> = Vec::new();
             let pick_draw_count = |chunk: &PointVboChunk| -> u32 {
                 if params.sse_lod_enabled && chunk.is_shuffled {
                     compute_sse_draw_count(
@@ -578,14 +581,41 @@ impl PointCloudRenderer {
                         self.culled_chunks_last_frame += 1;
                     }
                 }
+                for qchunk in &self.quantized_chunks {
+                    if q16_chunk_is_visible(qchunk, &frustum, params) {
+                        let dc = if params.sse_lod_enabled && qchunk.is_shuffled {
+                            compute_sse_draw_count(
+                                qchunk.aabb_min,
+                                qchunk.aabb_max,
+                                qchunk.count,
+                                qchunk.spacing_est,
+                                qchunk.is_shuffled,
+                                params.view_proj,
+                                self.targets.size,
+                                params.sse_pixel_threshold,
+                                params.interactive_lod,
+                            )
+                        } else {
+                            qchunk.count
+                        };
+                        visible_q16_chunks.push((qchunk, dc));
+                    } else {
+                        self.culled_chunks_last_frame += 1;
+                    }
+                }
             }
-            self.drawn_chunks_last_frame = visible_chunks.len();
-            self.drawn_points_last_frame = visible_chunks.iter().map(|&(_, n)| n as u64).sum();
+            self.drawn_chunks_last_frame = visible_chunks.len() + visible_q16_chunks.len();
+            self.drawn_points_last_frame =
+                visible_chunks.iter().map(|&(_, n)| n as u64).sum::<u64>()
+                    + visible_q16_chunks
+                        .iter()
+                        .map(|&(_, n)| n as u64)
+                        .sum::<u64>();
 
-            // Fall back seamlessly to hardware q16 + standard pass when quantized chunks exist.
+            // Compute raster supports both 20-byte chunks and 16-byte quantized spatial chunks.
             let run_compute = params.use_compute_raster
-                && self.quantized_chunks.is_empty()
                 && (!self.vertex_buffers.is_empty()
+                    || !self.quantized_chunks.is_empty()
                     || !self.copc_chunks.is_empty()
                     || self.lod_vertex_buffer.is_some());
 
@@ -603,6 +633,7 @@ impl PointCloudRenderer {
                             fb_size: self.targets.size,
                             draw_point_size,
                             visible_chunks: &visible_chunks,
+                            visible_q16_chunks: &visible_q16_chunks,
                             points_view,
                             depth_view,
                         },
@@ -617,6 +648,7 @@ impl PointCloudRenderer {
                             fb_size: self.targets.size,
                             draw_point_size,
                             visible_chunks: &visible_chunks,
+                            visible_q16_chunks: &visible_q16_chunks,
                             points_view,
                             depth_view,
                         },
@@ -660,18 +692,13 @@ impl PointCloudRenderer {
                         pass.draw(0..3, 0..draw_count);
                     }
                 }
-                let (qc, qp, qculled) = draw_quantized_chunks(
+                draw_quantized_chunks(
                     &mut pass,
                     &self.quantized,
-                    &self.quantized_chunks,
+                    &visible_q16_chunks,
                     &self.uniform_bind_group,
-                    &frustum,
-                    params,
                     draw_point_size,
                 );
-                self.drawn_chunks_last_frame += qc;
-                self.drawn_points_last_frame += qp;
-                self.culled_chunks_last_frame += qculled;
             }
         }
 

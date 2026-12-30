@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use crate::test_app;
     use glam::DVec3;
-    use pcc_core::{PointCloud, Receipt, ERR_APPEND_CONTROL_CHAR, ERR_APPEND_SYMLINK};
+    use pcc_core::{PointCloud, Receipt, ERR_APPEND_CONTROL_CHAR};
     use std::path::Path;
 
     fn write_state_plane_ply(path: &Path, ox: f64, oy: f64, oz: f64, count: usize) {
@@ -381,6 +381,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use pcc_core::ERR_APPEND_SYMLINK;
             let dir = std::env::temp_dir().join(format!("pcc_rpc_sym_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("mkdir");
