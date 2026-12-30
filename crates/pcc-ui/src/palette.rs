@@ -39,6 +39,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "align",
     "volume",
     "diff",
+    "corridor",
     "X9 Scanner",
     "Connect AI Agent (MCP)",
     "Processed History (Recent AI Runs)",
@@ -140,8 +141,16 @@ impl PccApp {
                         "ASPRS lens unavailable: scan has no ASPRS classifications".into();
                 }
             }
-            egui::Key::OpenBracket => self.step_profile(-self.profile_step),
-            egui::Key::CloseBracket => self.step_profile(self.profile_step),
+            egui::Key::OpenBracket => {
+                if !self.try_step_corridor_station(-self.survey.corridor.step_dist) {
+                    self.step_profile(-self.profile_step);
+                }
+            }
+            egui::Key::CloseBracket => {
+                if !self.try_step_corridor_station(self.survey.corridor.step_dist) {
+                    self.step_profile(self.profile_step);
+                }
+            }
             egui::Key::F => {
                 self.camera
                     .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
@@ -281,6 +290,7 @@ impl PccApp {
                     self.punch_active_feature(FeatureReviewStatus::Rejected);
                 }
             },
+            egui::Key::Space if self.try_space_template_step() => {}
             egui::Key::Space if self.show_qa => {
                 self.step_visible_review(1);
             }
@@ -420,6 +430,8 @@ impl PccApp {
             self.survey.volume.show_window = true;
         } else if c == "diff" || c == "deviation" {
             self.survey.diff.show_window = true;
+        } else if c == "corridor" || c == "alignment" || c == "curb" {
+            self.survey.corridor.show_window = true;
         } else if c == "copc:materialize" {
             self.start_copc_materialize_region();
         } else if c == "x9 scanner" || c == "x9" || c == "scanner" {

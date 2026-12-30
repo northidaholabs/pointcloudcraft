@@ -1,5 +1,6 @@
 pub(crate) mod align_panel;
 mod chrome;
+pub(crate) mod corridor_panel;
 pub(crate) mod diff_panel;
 pub(crate) mod draft_controls;
 mod dxf_geometry;

@@ -3,6 +3,7 @@
 mod bug_report;
 mod cli;
 mod commands;
+mod corridor_cmd;
 mod gcp_cmd;
 mod ground_align_cmd;
 mod v12_mcp;
@@ -788,7 +789,9 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_align"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_volume"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_diff"));
-        assert_eq!(tools.len(), 35);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_alignment"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_template_step"));
+        assert_eq!(tools.len(), 37);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

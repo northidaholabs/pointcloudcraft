@@ -373,6 +373,7 @@ impl PccApp {
                                             .small()
                                             .color(theme::TEXT_SECONDARY),
                                     );
+                                    self.draw_qa_station_label(ui, flag.pos_local);
                                 });
                                 theme::paint_card_stripe(ui, out.response.rect, color);
                                 let resp = out.response.interact(egui::Sense::click());
