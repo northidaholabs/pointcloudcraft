@@ -1,21 +1,21 @@
 # PointCloudCraft Packaging & Registry Submissions
 
 ## 1. WinGet (`microsoft/winget-pkgs`)
-Manifests for `v0.6.0` live in:
-`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/0.6.0/`
+Manifests for `v1.0.0` live in:
+`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/1.0.0/`
 
-Validated SHA-256 for `pointcloudcraft-v0.6.0-windows-x86_64.zip`:
-`ABC67F0CAA5FA7AFC251E24FE7EFC031B5B2551DFE72890EDE4B77C804295095`
+Validated SHA-256 for `pointcloudcraft-v1.0.0-windows-x86_64.zip`:
+`B6F2EAB5AEA66FA39D9FECAAACF58FF14F58133119D07B05DF347B75996074EA`
 
-Submit from Windows (or fork `microsoft/winget-pkgs` and copy the `manifests/n/NorthIdahoLabs/PointCloudCraft/0.6.0/` folder):
+Submit from Windows (or fork `microsoft/winget-pkgs` and copy the `manifests/n/NorthIdahoLabs/PointCloudCraft/1.0.0/` folder):
 ```powershell
-winget validate --manifest packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\0.6.0
-wingetcreate submit packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\0.6.0
+winget validate --manifest packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\1.0.0
+wingetcreate submit packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\1.0.0
 ```
-*(First PR to `microsoft/winget-pkgs` prompts the Microsoft CLA in GitHub.)*
+*(First PR to `microsoft/winget-pkgs` prompts the Microsoft CLA in GitHub. Note: `0.6.0` is submitted in `microsoft/winget-pkgs#519929` — wait for it to merge before submitting `1.0.0` as an update PR.)*
 
 ## 2. Official MCP Registry (`server.json`)
-`server.json` follows the `2025-07-09` MCP Registry schema (`com.northidaholabs/pointcloudcraft`, stdio `pcc mcp`). Note: swap the `packages` entry to the published distribution artifact once `mcp-publisher` validates live registry resolution (`pcc` ships as native GitHub Release archives today, not an OCI image).
+`server.json` follows the `2025-12-11` MCP Registry schema (`io.github.northidaholabs/pointcloudcraft`, OCI image `ghcr.io/northidaholabs/pointcloudcraft` running `mcp`). `.github/workflows/publish-mcp.yml` is now auto-chained from `.github/workflows/release.yml` via `workflow_call` on `v*` tag pushes, with `workflow_dispatch` still available for manual re-runs.
 
 ```bash
 mcp-publisher login github
