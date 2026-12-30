@@ -3,6 +3,12 @@ name: Publish MCP Registry (GHCR OCI)
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version (without leading v) to package and publish"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       version:
@@ -28,7 +34,7 @@ jobs:
         id: ver
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_call" ]; then
             VERSION="${{ inputs.version }}"
           elif [ "${GITHUB_EVENT_NAME}" = "release" ]; then
             VERSION="${{ github.event.release.tag_name }}"
