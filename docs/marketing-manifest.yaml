@@ -188,9 +188,10 @@ features:
       - "LandXML"
       - "TIN|DTM|contour"
 
-  # --- Unreleased (v1.1 rendering stack) ---
+  # --- Shipped in v1.1.0 ---
   - id: "spatial_sse_lod_and_u64_compute"
-    since: "unreleased"
+    pr: "#80, #81"
+    since: "1.1.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -198,7 +199,8 @@ features:
       - "64-bit|compute"
 
   - id: "copc_streaming_and_q16_chunks"
-    since: "unreleased"
+    pr: "#82, #83"
+    since: "1.1.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
