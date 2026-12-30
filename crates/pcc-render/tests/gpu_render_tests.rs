@@ -140,6 +140,8 @@ fn headless_wgpu_renders_demo_corridor_and_decouples_line_cache() {
         hide_sor_outliers: false,
         ortho_edl_scale: 0.0,
         slice,
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
     };
 
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -310,6 +312,8 @@ fn per_chunk_cpu_culling_skips_hidden_class_slice_and_sor_chunks() {
         hide_sor_outliers: false,
         ortho_edl_scale: 0.0,
         slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
     };
 
     // Hide class 6 -> chunk 1 culled.
@@ -396,6 +400,8 @@ fn headless_compute_occludes_rear_wall_at_close_zoom_and_edl_adds_depth_contrast
         hide_sor_outliers: false,
         ortho_edl_scale: 0.0,
         slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
     };
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.render_offscreen(&device, &queue, &mut enc, &params);
@@ -645,6 +651,8 @@ fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
             hide_sor_outliers: hide_sor,
             ortho_edl_scale: cam.ortho_edl_scale(),
             slice: SliceBox::default(),
+            sse_lod_enabled: false,
+            sse_pixel_threshold: 1.2,
         };
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.render_offscreen(&device, &queue, &mut enc, &params);
@@ -743,6 +751,8 @@ fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
                 hide_sor_outliers: false,
                 ortho_edl_scale: cam.ortho_edl_scale(),
                 slice: SliceBox::default(),
+                sse_lod_enabled: false,
+                sse_pixel_threshold: 1.2,
             };
             let mut enc = device.create_command_encoder(&Default::default());
             renderer.render_offscreen(&device, &queue, &mut enc, &p);
@@ -792,4 +802,117 @@ fn headless_intensity_colormaps_sor_hide_and_ortho_edl() {
         );
         renderer.upload_points(&device, &[inlier, outlier]);
     }
+}
+
+#[test]
+fn headless_u64_single_pass_compute_and_sse_spatial_chunks_parity() {
+    let instance = wgpu::Instance::default();
+    let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    })) else {
+        return;
+    };
+    let sup = adapter.features();
+    let has_u64 = sup.contains(wgpu::Features::SHADER_INT64)
+        && sup.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX);
+    if !has_u64 {
+        return;
+    }
+    let Ok((device, queue)) = block_on_simple(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("pcc_u64_test_device"),
+            required_features: wgpu::Features::SHADER_INT64
+                | wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX,
+            required_limits: adapter.limits(),
+            memory_hints: Default::default(),
+        },
+        None,
+    )) else {
+        return;
+    };
+
+    // Front red wall (y = 0) occluding rear blue wall (y = 3).
+    let mut pts = Vec::new();
+    for ix in -20..=20 {
+        for iz in -20..=20 {
+            pts.push(CloudPointGpu::new(
+                [ix as f32 * 0.14, 0.0, iz as f32 * 0.14],
+                0.8,
+                [245, 5, 5, 255],
+                6,
+            ));
+        }
+    }
+    for ix in -85..=85 {
+        for iz in -85..=85 {
+            pts.push(CloudPointGpu::new(
+                [ix as f32 * 0.06, 3.0, iz as f32 * 0.06],
+                0.8,
+                [5, 5, 245, 255],
+                6,
+            ));
+        }
+    }
+
+    let index = pcc_core::build_spatial_index(&pts, 4_096);
+    let mut cam = OrbitCamera::default();
+    cam.focus_on([0.0, 0.0, 0.0], 8.0);
+    cam.yaw = -std::f32::consts::FRAC_PI_2;
+    cam.pitch = 0.0;
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert!(renderer.has_u64_compute());
+    renderer.upload_spatial_chunks(&device, &pts, &index);
+
+    let params = RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 8.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: true,
+        z_min: -5.0,
+        z_max: 5.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled: true,
+        sse_pixel_threshold: 1.2,
+    };
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &params);
+    queue.submit(Some(enc.finish()));
+    assert!(renderer.used_u64_compute_last_frame());
+
+    let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_eq!((w, h), (160, 160));
+    let mut red_center = 0usize;
+    let mut blue_bleed = 0usize;
+    for y in 55..105 {
+        for x in 55..105 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            if r > 180 && b < 80 && g < 80 {
+                red_center += 1;
+            } else if b > 150 && r < 80 {
+                blue_bleed += 1;
+            }
+        }
+    }
+    assert!(
+        red_center > 2_000,
+        "u64 compute expected solid red front wall, got {red_center}"
+    );
+    assert_eq!(
+        blue_bleed, 0,
+        "u64 compute rear blue wall bled through front red wall ({blue_bleed} px)"
+    );
 }

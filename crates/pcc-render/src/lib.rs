@@ -1,7 +1,10 @@
 pub mod camera;
+pub mod chunks;
 pub mod compute;
+pub mod compute_u64;
 pub mod frustum;
 pub mod lines;
+pub mod lod;
 pub mod metrics;
 pub mod renderer;
 pub mod targets;
@@ -13,6 +16,7 @@ pub use lines::{
     build_dxf_overlay_lines, build_ground_grid, build_slice_box_lines, push_segment_lines,
     LineVertexGpu,
 };
+pub use lod::compute_sse_draw_count;
 pub use metrics::{GpuTimer, RenderMetrics, TimerSlot};
 pub use renderer::PointCloudRenderer;
 pub use types::{

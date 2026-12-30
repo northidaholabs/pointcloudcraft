@@ -76,6 +76,8 @@ impl PccApp {
         let pts = Arc::make_mut(&mut self.cloud.points);
         let stats = flag_statistical_outliers(pts, DEFAULT_SOR_K, DEFAULT_SOR_STD_RATIO);
         self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+        self.invalidate_spatial_index();
+        self.schedule_spatial_index_build();
         self.practitioner_fx.sor_cloud_key = Some(PractitionerFxState::cloud_key(&self.cloud));
         self.practitioner_fx.sor_outlier_count = stats.outlier_count;
         Ok(stats.outlier_count)

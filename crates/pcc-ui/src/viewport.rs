@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct ViewportCallback {
     pub(crate) params: RenderParams,
     pub(crate) pending_upload: Option<Arc<Vec<CloudPointGpu>>>,
+    pub(crate) pending_spatial_upload:
+        Option<(Arc<Vec<CloudPointGpu>>, Arc<pcc_core::SpatialIndex>)>,
     pub(crate) clear_gpu_points: bool,
     pub(crate) pending_chunks: Vec<Vec<CloudPointGpu>>,
     pub(crate) pending_lod_rebuild: Option<Arc<Vec<CloudPointGpu>>>,
@@ -38,6 +40,9 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             }
             if let Some(points) = &self.pending_upload {
                 renderer.upload_points(device, points);
+            }
+            if let Some((points, index)) = &self.pending_spatial_upload {
+                renderer.upload_spatial_chunks(device, points, index);
             }
             for chunk in &self.pending_chunks {
                 renderer.append_point_chunk(device, chunk);

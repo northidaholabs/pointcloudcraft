@@ -7,7 +7,7 @@ pub(crate) struct ComputeRenderCtx<'a> {
     pub(crate) uniform_buffer: &'a wgpu::Buffer,
     pub(crate) fb_size: [u32; 2],
     pub(crate) draw_point_size: f32,
-    pub(crate) visible_chunks: &'a [&'a PointVboChunk],
+    pub(crate) visible_chunks: &'a [(&'a PointVboChunk, u32)],
     pub(crate) points_view: &'a wgpu::TextureView,
     pub(crate) depth_view: &'a wgpu::TextureView,
 }
@@ -100,16 +100,28 @@ impl ComputeRasterizer {
         });
         let chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pcc_cs_chunk_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let dilate_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pcc_cs_dilate_bgl"),
@@ -522,9 +534,19 @@ impl ComputeRasterizer {
             });
             dpass.set_pipeline(&self.cs_depth_pipeline);
             dpass.set_bind_group(0, global_bg, &[]);
-            for chunk in visible_chunks {
+            for &(chunk, draw_count) in visible_chunks {
+                if draw_count == 0 {
+                    continue;
+                }
+                let cm = ChunkMetaGpu {
+                    point_count: draw_count,
+                    fb_width: fb_w,
+                    fb_height: fb_h,
+                    point_size: draw_point_size,
+                };
+                queue.write_buffer(&chunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
                 dpass.set_bind_group(1, &chunk.storage_bg, &[]);
-                dpass.dispatch_workgroups(chunk.count.div_ceil(256), 1, 1);
+                dpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
             }
             drop(dpass);
 
@@ -534,9 +556,12 @@ impl ComputeRasterizer {
             });
             colpass.set_pipeline(&self.cs_color_pipeline);
             colpass.set_bind_group(0, global_bg, &[]);
-            for chunk in visible_chunks {
+            for &(chunk, draw_count) in visible_chunks {
+                if draw_count == 0 {
+                    continue;
+                }
                 colpass.set_bind_group(1, &chunk.storage_bg, &[]);
-                colpass.dispatch_workgroups(chunk.count.div_ceil(256), 1, 1);
+                colpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
             }
             drop(colpass);
 

@@ -5,7 +5,10 @@
 //!   cargo run --release -p pcc-render --example render_bench -- --synthetic <N>
 
 use glam::{Mat4, Vec3};
-use pcc_core::{pick_nearest_point_to_ray_ex, CloudPointGpu, PointCloud};
+use pcc_core::{
+    build_spatial_index, pick_nearest_point_indexed, pick_nearest_point_to_ray_ex, CloudPointGpu,
+    PointCloud, DEFAULT_SPATIAL_CHUNK_PTS,
+};
 use pcc_render::{
     build_ground_grid, build_slice_box_lines, ColorMode, IntensityColormap, OrbitCamera,
     PointCloudRenderer, RenderParams, SliceBox,
@@ -134,8 +137,12 @@ fn main() {
     let info = adapter.get_info();
 
     let supported = adapter.features();
-    let has_u64_atomic = supported.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX);
+    let has_u64_atomic = supported.contains(wgpu::Features::SHADER_INT64)
+        && supported.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX);
     let mut req_features = wgpu::Features::empty();
+    if has_u64_atomic {
+        req_features |= wgpu::Features::SHADER_INT64 | wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX;
+    }
     let has_ts_both = supported.contains(wgpu::Features::TIMESTAMP_QUERY)
         && supported.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
     if has_ts_both {
@@ -239,6 +246,8 @@ fn main() {
         hide_sor_outliers: false,
         ortho_edl_scale: 0.0,
         slice: full_slice,
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
     };
 
     let run_case = |renderer: &mut PointCloudRenderer,
@@ -357,6 +366,54 @@ fn main() {
     p_cs8.point_size = 8.0;
     run_case(&mut renderer, "compute_pt8.0", p_cs8, false);
 
+    // Tier B: build SpatialIndex, upload spatially shuffled chunks, and benchmark SSE LOD + u64 compute + indexed pick.
+    let t_idx = Instant::now();
+    let spatial = build_spatial_index(&cloud.points, DEFAULT_SPATIAL_CHUNK_PTS);
+    let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
+    let t_supload = Instant::now();
+    renderer.upload_spatial_chunks(&device, &cloud.points, &spatial);
+    device.poll(wgpu::Maintain::Wait);
+    let supload_ms = t_supload.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "  spatial_index: {} chunks | build={:.1} ms | upload={:.1} ms | u64_active={}",
+        spatial.chunks.len(),
+        idx_ms,
+        supload_ms,
+        renderer.has_u64_compute()
+    );
+
+    let mut p_sse = base_params;
+    p_sse.sse_lod_enabled = true;
+    p_sse.sse_pixel_threshold = 1.2;
+    run_case(&mut renderer, "hw_persp_sse_lod", p_sse, false);
+    println!(
+        "    drawn_points={} / {} ({:.1}%)",
+        renderer.metrics().drawn_points_last_frame,
+        cloud.points.len(),
+        (renderer.metrics().drawn_points_last_frame as f64 / cloud.points.len().max(1) as f64)
+            * 100.0
+    );
+
+    let mut p_slab_sp = base_params;
+    p_slab_sp.slice = z_slab;
+    run_case(&mut renderer, "spatial_hw_zslab", p_slab_sp, false);
+
+    let mut p_cs_u64_2 = base_params;
+    p_cs_u64_2.use_compute_raster = true;
+    p_cs_u64_2.point_size = 2.0;
+    run_case(&mut renderer, "compute_u64_pt2.0", p_cs_u64_2, false);
+
+    let mut p_cs_u64_8 = base_params;
+    p_cs_u64_8.use_compute_raster = true;
+    p_cs_u64_8.point_size = 8.0;
+    run_case(&mut renderer, "compute_u64_pt8.0", p_cs_u64_8, false);
+
+    let mut p_cs_u64_sse = base_params;
+    p_cs_u64_sse.use_compute_raster = true;
+    p_cs_u64_sse.sse_lod_enabled = true;
+    p_cs_u64_sse.point_size = 2.0;
+    run_case(&mut renderer, "compute_u64_sse_pt2.0", p_cs_u64_sse, false);
+
     // Line-only update cost (measures drafting / measure / QA clicks on static camera).
     let p_line = base_params;
     {
@@ -393,9 +450,29 @@ fn main() {
         );
         pick_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
+    let mut ipick_ms = Vec::with_capacity(10);
+    for i in 0..10 {
+        let sx = (WIDTH as f32) * (0.2 + 0.06 * i as f32);
+        let sy = (HEIGHT as f32) * 0.5;
+        let (orig, dir) = cam_persp.screen_ray(sx, sy, WIDTH as f32, HEIGHT as f32);
+        let t0 = Instant::now();
+        let _hit = pick_nearest_point_indexed(
+            &cloud.points,
+            &spatial,
+            orig,
+            dir,
+            0.015,
+            u32::MAX,
+            None,
+            None,
+            false,
+        );
+        ipick_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
     println!(
-        "  cpu_ray_pick_10rays_med: {:.3} ms | cam_target={:?}",
+        "  cpu_ray_pick_10rays_med: {:.3} ms | indexed_ray_pick_10rays_med: {:.3} ms | cam_target={:?}",
         median(pick_ms),
+        median(ipick_ms),
         Vec3::from_array(cam_persp.target.to_array())
     );
 }

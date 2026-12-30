@@ -30,6 +30,7 @@ pub mod qa;
 pub mod section;
 pub mod sensor_profile;
 pub mod sor;
+pub mod spatial_index;
 pub mod surface;
 pub mod surface_io;
 pub mod topo_head;
@@ -169,6 +170,10 @@ pub use sensor_profile::{
 pub use sor::{
     clear_sor_outliers, flag_statistical_outliers, SorStats, DEFAULT_SOR_K, DEFAULT_SOR_STD_RATIO,
     SOR_OUTLIER_BIT,
+};
+pub use spatial_index::{
+    build_spatial_index, materialize_chunk_points, pick_nearest_point_indexed, CloudPointGpu16,
+    SpatialChunkMeta, SpatialIndex, DEFAULT_SPATIAL_CHUNK_PTS,
 };
 pub use surface::{
     atomic_write_bytes, build_bare_earth_surface, validate_surface_output_path, write_contours_dxf,
