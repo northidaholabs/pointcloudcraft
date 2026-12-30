@@ -4,6 +4,8 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
 ### Performance
 - **16-byte quantized compute rasterization & GUI adoption**: added `cs_raster_u64_q16` (single-pass 64-bit `atomicMin`) plus `cs_depth_q16` / `cs_color_q16` (32-bit fallback) so `Compute Rasterizer` runs directly on 16-byte quantized spatial chunks without falling back to hardware raster, switched desktop spatial uploads to `upload_spatial_quantized_chunks`, and delivered faster wall times with full VRAM savings (`compute_u64_q16_sse_pt2.0`: `0.612 ms` wall / `0.374 ms` GPU / `1,633 FPS` with `-18.4%` VRAM on Boreas 200m; `1.608 ms` wall / `0.715 ms` GPU / `621.8 FPS` with `-7.0%` VRAM on USGS 28.8M).
 - **COPC 1.0 region-materialize bridge**: added `CopcStreamSource::materialize_region` (coarse-to-fine parallel batch decode with early point cap), `MaterializedRegion`, async `Load Region` / `Load Sliced Region` controls when streaming `.copc.laz`, and the `copc:materialize` palette command so Fence, Surface, Profile, and Native ONNX extract work on cropped sub-regions of massive COPC files.
