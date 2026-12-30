@@ -56,6 +56,41 @@ pub(crate) fn v12_mcp_tool_defs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "pcc_volume",
+            "description": "Compute earthwork Cut / Fill / Net volumes (m³/yd³/ft³) and 2D/3D areas inside a closed polygon against a fixed datum, best-fit plane, LandXML (.xml) surface, or reference cloud.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional input .las/.laz path (headless mode)" },
+                    "polygon_xy": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                    "polygon_file": { "type": "string" },
+                    "datum_z": { "type": "number" },
+                    "reference": { "type": "string" },
+                    "cell_size": { "type": "number" },
+                    "live": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "pcc_diff",
+            "description": "Compute signed Cloud-to-Cloud (ΔZ / Δ3D) or Cloud-to-Surface (LandXML) change detection with P50/P95/RMSE stats, 21-bin histogram, and optional QA flags.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional input .las/.laz path (headless mode)" },
+                    "reference": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["c2c_dz", "c2c_3d", "c2s_dz"] },
+                    "tolerance": { "type": "number" },
+                    "cell_size": { "type": "number" },
+                    "max_distance": { "type": "number" },
+                    "colorize": { "type": "boolean" },
+                    "push_qa": { "type": "boolean" },
+                    "use_loaded_dtm": { "type": "boolean" },
+                    "live": { "type": "boolean" }
+                }
+            }
+        }),
     ]
 }
 
@@ -295,6 +330,148 @@ pub(crate) fn try_handle_v12_mcp_tool(
                 Some(
                     send_control_request(port, "pcc.align", args.clone())
                         .map_err(|e| e.to_string()),
+                )
+            }
+        }
+        "pcc_volume" => {
+            let live = args.get("live").and_then(|v| v.as_bool()) == Some(true);
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let (Some(in_path), false) = (path, live) {
+                let res = (|| -> Result<Value, String> {
+                    let cloud = PointCloud::from_las_path(in_path).map_err(|e| e.to_string())?;
+                    let poly = if let Some(pf) = args.get("polygon_file").and_then(|v| v.as_str()) {
+                        pcc_core::parse_polygon_file(std::path::Path::new(pf))
+                            .map_err(|e| e.to_string())?
+                    } else if let Some(arr) = args.get("polygon_xy").and_then(|v| v.as_array()) {
+                        arr.iter()
+                            .filter_map(|p| {
+                                let pair = p.as_array()?;
+                                Some([pair.first()?.as_f64()?, pair.get(1)?.as_f64()?])
+                            })
+                            .collect()
+                    } else {
+                        return Err(
+                            "Headless pcc_volume requires polygon_xy or polygon_file".into()
+                        );
+                    };
+                    let params = pcc_core::VolumeParams {
+                        cell_size: args
+                            .get("cell_size")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.5),
+                        ..Default::default()
+                    };
+                    let vr = if let Some(z) = args.get("datum_z").and_then(|v| v.as_f64()) {
+                        pcc_core::compute_earthwork_volume(
+                            &cloud,
+                            &poly,
+                            &params,
+                            pcc_core::VolumeBaseMode::FixedDatum(z),
+                        )
+                    } else if let Some(rs) = args.get("reference").and_then(|v| v.as_str()) {
+                        let rp = PathBuf::from(rs);
+                        if rp
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                        {
+                            let surf =
+                                pcc_core::parse_landxml_surface(&rp).map_err(|e| e.to_string())?;
+                            pcc_core::compute_earthwork_volume(
+                                &cloud,
+                                &poly,
+                                &params,
+                                pcc_core::VolumeBaseMode::ReferenceSurface(&surf),
+                            )
+                        } else {
+                            let rc = PointCloud::from_las_path(&rp).map_err(|e| e.to_string())?;
+                            pcc_core::compute_earthwork_volume(
+                                &cloud,
+                                &poly,
+                                &params,
+                                pcc_core::VolumeBaseMode::ReferenceCloud(&rc),
+                            )
+                        }
+                    } else {
+                        pcc_core::compute_earthwork_volume(
+                            &cloud,
+                            &poly,
+                            &params,
+                            pcc_core::VolumeBaseMode::BestFitPlane,
+                        )
+                    }
+                    .map_err(|e| e.to_string())?;
+                    let mut val = serde_json::to_value(&vr).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.remove("cells");
+                    }
+                    Ok(val)
+                })();
+                Some(res)
+            } else {
+                Some(
+                    send_control_request(port, "pcc.volume", args.clone())
+                        .map_err(|e| e.to_string()),
+                )
+            }
+        }
+        "pcc_diff" => {
+            let live = args.get("live").and_then(|v| v.as_bool()) == Some(true);
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let (Some(in_path), false) = (path, live) {
+                let Some(ref_s) = args.get("reference").and_then(|v| v.as_str()) else {
+                    return Some(Err("Headless pcc_diff requires 'reference' path".into()));
+                };
+                let res = (|| -> Result<Value, String> {
+                    let cloud = PointCloud::from_las_path(in_path).map_err(|e| e.to_string())?;
+                    let mode = match args
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("c2c_dz")
+                    {
+                        "c2c_3d" | "3d" => pcc_core::DiffMode::CloudToCloud3d,
+                        "c2s_dz" | "surface" => pcc_core::DiffMode::CloudToSurfaceDz,
+                        _ => pcc_core::DiffMode::CloudToCloudDz,
+                    };
+                    let params = pcc_core::DiffParams {
+                        mode,
+                        tolerance: args
+                            .get("tolerance")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.05),
+                        cell_size: args
+                            .get("cell_size")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.5),
+                        max_distance: args
+                            .get("max_distance")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(5.0),
+                        ..Default::default()
+                    };
+                    let rp = PathBuf::from(ref_s);
+                    let dr = if rp
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                    {
+                        let surf =
+                            pcc_core::parse_landxml_surface(&rp).map_err(|e| e.to_string())?;
+                        pcc_core::compute_cloud_to_surface_diff(&cloud, &surf, &params)
+                    } else {
+                        let rc = PointCloud::from_las_path(&rp).map_err(|e| e.to_string())?;
+                        pcc_core::compute_cloud_diff(&cloud, &rc, &params)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "summary": dr.summary,
+                        "qa_flag_count": dr.qa_flags.len(),
+                    }))
+                })();
+                Some(res)
+            } else {
+                Some(
+                    send_control_request(port, "pcc.diff", args.clone()).map_err(|e| e.to_string()),
                 )
             }
         }

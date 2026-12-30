@@ -11,6 +11,8 @@ pub mod control;
 pub mod copc;
 pub mod copc_stream;
 pub mod copilot;
+pub mod diff;
+mod diff_io;
 pub mod dxf;
 pub mod e57_io;
 pub mod edit;
@@ -20,6 +22,7 @@ pub mod gcp;
 mod gcp_export;
 pub mod ground_classify;
 pub mod inventory;
+pub mod landxml_read;
 pub mod license;
 pub mod measure;
 pub mod multi_cloud;
@@ -40,6 +43,8 @@ pub mod surface_io;
 pub mod topo_head;
 pub mod tzf;
 pub mod units;
+pub mod volume;
+mod volume_io;
 pub mod x9;
 
 pub use align::{
@@ -86,6 +91,11 @@ pub use copilot::{
     CopilotBackend, CopilotConfig, CopilotContext, CopilotPlan, PccAction, PROFILE_DEPTH_MAX,
     PROFILE_DEPTH_MIN,
 };
+pub use diff::{
+    compute_cloud_diff, compute_cloud_to_surface_diff, diverging_delta_rgba, DiffHistogram,
+    DiffMode, DiffParams, DiffResult, DiffSummary, DIFF_DISCLAIMER, DIFF_HISTOGRAM_BINS,
+};
+pub use diff_io::{write_diff_report_csv, write_diff_report_json};
 pub use dxf::{
     feature_id_for_point, feature_id_for_polyline, validate_layer_name, DxfDocument, DxfPoint3d,
     DxfPolyline3d, FeatureOrigin, FeatureReviewStatus, LayerPunchcardSummary,
@@ -130,6 +140,7 @@ pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,
     ProcessedInventory, ProcessedRunRecord,
 };
+pub use landxml_read::{parse_landxml_surface, parse_landxml_surface_str, SurfaceGridSampler};
 pub use license::{
     active_verifying_key_hex, discover_and_verify_license, discover_license_path,
     try_load_verified_license, verify_license_file, verify_license_str, LicenseAttribution,
@@ -220,6 +231,14 @@ pub use units::{
     ERR_INVALID_SOURCE_UNITS, ERR_NON_FINITE_SCALE, ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT,
     INTL_FT_TO_M, MAX_CRS_LABEL_LEN, SET_UNITS_PARAM_CRS_LABEL, SET_UNITS_PARAM_EXPORT,
     SET_UNITS_PARAM_KEYS, SET_UNITS_PARAM_SOURCE, US_FT_TO_M,
+};
+pub use volume::{
+    compute_earthwork_volume, VolumeBaseMode, VolumeCell, VolumeParams, VolumeResult,
+    MAX_VOLUME_CELLS, VOLUME_DISCLAIMER,
+};
+pub use volume_io::{
+    parse_polygon_file, write_volume_boundary_dxf, write_volume_report_csv,
+    write_volume_report_json,
 };
 pub use x9::{
     download_x9_scan_tzf, fetch_x9_mission, fetch_x9_next_station_plan, fetch_x9_projects,

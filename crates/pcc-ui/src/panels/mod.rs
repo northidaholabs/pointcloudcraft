@@ -1,5 +1,6 @@
 pub(crate) mod align_panel;
 mod chrome;
+pub(crate) mod diff_panel;
 pub(crate) mod draft_controls;
 mod dxf_geometry;
 pub(crate) mod extract;
@@ -23,3 +24,4 @@ pub(crate) mod survey_state;
 mod tiles_popover;
 pub(crate) mod units_popover;
 mod viewport_panel;
+pub(crate) mod volume_panel;

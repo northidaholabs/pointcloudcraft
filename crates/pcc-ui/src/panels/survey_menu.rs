@@ -6,7 +6,10 @@ use eframe::egui;
 
 impl PccApp {
     pub(crate) fn draw_survey_tools_menu(&mut self, ui: &mut egui::Ui) {
-        let active = self.survey.ground.show_window || self.survey.align.show_window;
+        let active = self.survey.ground.show_window
+            || self.survey.align.show_window
+            || self.survey.volume.show_window
+            || self.survey.diff.show_window;
         ui.menu_button(
             egui::RichText::new("Survey").small().color(if active {
                 theme::ACCENT_CYAN
@@ -32,6 +35,26 @@ impl PccApp {
                     .clicked()
                 {
                     self.survey.align.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Earthwork Volumes…")
+                    .on_hover_text(
+                        "Cut / Fill / Net stockpile & pad volumes (m³/yd³/ft³) with live heat-map overlay",
+                    )
+                    .clicked()
+                {
+                    self.survey.volume.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Surface / Epoch Diff (ΔZ / C2C)…")
+                    .on_hover_text(
+                        "Compare epochs or as-built vs LandXML/DTM with diverging colormap, histogram & QA flags",
+                    )
+                    .clicked()
+                {
+                    self.survey.diff.show_window = true;
                     ui.close_menu();
                 }
                 ui.separator();

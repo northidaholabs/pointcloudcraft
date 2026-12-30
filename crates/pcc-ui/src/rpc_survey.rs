@@ -1,7 +1,7 @@
 //! Live JSON-RPC handlers for PointCloudCraft v1.2 Survey Engineering Layer features.
 
 use crate::PccApp;
-use pcc_core::{CsfParams, IcpParams};
+use pcc_core::{CsfParams, DiffMode, DiffParams, IcpParams};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -107,6 +107,86 @@ impl PccApp {
                     "Invalid params: provide one of apply_gcp_bias:true, dz, correspondences, or reference",
                 )
             }
+            "pcc.volume" => {
+                let poly_override =
+                    params
+                        .get("polygon_xy")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| {
+                                    let pair = p.as_array()?;
+                                    Some([pair.first()?.as_f64()?, pair.get(1)?.as_f64()?])
+                                })
+                                .collect::<Vec<[f64; 2]>>()
+                        });
+                if let Some(cs) = params.get("cell_size").and_then(|v| v.as_f64()) {
+                    self.survey.volume.params.cell_size = cs;
+                }
+                let fixed_z = params.get("datum_z").and_then(|v| v.as_f64());
+                let ref_p = params
+                    .get("reference")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from);
+                match self.run_volume_action(poly_override, fixed_z, ref_p) {
+                    Ok(res) => {
+                        let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.remove("cells");
+                        }
+                        ok(val)
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
+            "pcc.diff" => {
+                let mut dparams = DiffParams::default();
+                if let Some(m) = params.get("mode").and_then(|v| v.as_str()) {
+                    dparams.mode = match m.to_ascii_lowercase().as_str() {
+                        "c2c_3d" | "3d" => DiffMode::CloudToCloud3d,
+                        "c2s_dz" | "surface" => DiffMode::CloudToSurfaceDz,
+                        _ => DiffMode::CloudToCloudDz,
+                    };
+                }
+                if let Some(v) = params.get("tolerance").and_then(|v| v.as_f64()) {
+                    dparams.tolerance = v;
+                }
+                if let Some(v) = params.get("cell_size").and_then(|v| v.as_f64()) {
+                    dparams.cell_size = v;
+                }
+                if let Some(v) = params.get("max_distance").and_then(|v| v.as_f64()) {
+                    dparams.max_distance = v;
+                }
+                let apply_colors = params
+                    .get("colorize")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let push_qa = params
+                    .get("push_qa")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ref_p = params
+                    .get("reference")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from);
+                if params.get("use_loaded_dtm").and_then(|v| v.as_bool()) == Some(true) {
+                    self.survey.diff.use_loaded_dtm = true;
+                }
+                match self.run_diff_action(ref_p, Some(dparams), apply_colors) {
+                    Ok(res) => {
+                        let qa_count = res.qa_flags.len();
+                        if push_qa && qa_count > 0 {
+                            self.qa_queue.flags.extend(res.qa_flags.clone());
+                            self.refresh_lines();
+                        }
+                        ok(json!({
+                            "summary": res.summary,
+                            "qa_flag_count": qa_count,
+                        }))
+                    }
+                    Err(e) => err(-32000, &e),
+                }
+            }
             _ => err(-32601, "Method not found"),
         }
     }
@@ -191,5 +271,49 @@ mod tests {
         assert_eq!(r2["result"]["provenance"]["method"], "vertical_datum_shift");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_volume_and_diff_rgba_restore_preserve_original_colors() {
+        let mut app = test_app(false);
+        let o = app.cloud.origin_world;
+        let orig_first_rgba = app.cloud.points[0].rgba;
+
+        let vresp = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.volume",
+                &json!({
+                    "polygon_xy": [
+                        [o.x - 10.0, o.y - 5.0],
+                        [o.x + 10.0, o.y - 5.0],
+                        [o.x + 10.0, o.y + 5.0],
+                        [o.x - 10.0, o.y + 5.0]
+                    ],
+                    "datum_z": o.z,
+                    "cell_size": 1.0
+                }),
+            )
+            .unwrap();
+        assert!(vresp["error"].is_null(), "volume error: {vresp}");
+        assert!(vresp["result"]["plan_area_2d"].as_f64().unwrap() > 199.0);
+
+        // Build DTM then run colorized diff against it and verify export snapshot preserves original RGB.
+        app.build_surface_with_params(&pcc_core::SurfaceParams::default(), false, false)
+            .unwrap();
+        let dresp = app
+            .handle_control_rpc(
+                json!(11),
+                "pcc.diff",
+                &json!({ "use_loaded_dtm": true, "tolerance": 0.05, "colorize": true }),
+            )
+            .unwrap();
+        assert!(dresp["error"].is_null(), "diff error: {dresp}");
+        assert!(app.survey.diff.color_overlay_active);
+        let export_snap = app.cloud_with_original_rgba();
+        assert_eq!(export_snap.points[0].rgba, orig_first_rgba);
+        app.restore_diff_rgba_if_active();
+        assert!(!app.survey.diff.color_overlay_active);
+        assert_eq!(app.cloud.points[0].rgba, orig_first_rgba);
     }
 }

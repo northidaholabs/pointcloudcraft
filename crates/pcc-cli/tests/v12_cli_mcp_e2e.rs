@@ -216,3 +216,118 @@ fn mcp_v12_pr1_tools_list_and_headless_calls() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_and_mcp_volume_and_diff_end_to_end() {
+    let dir = temp_dir("pr2_vol_diff");
+    let raw_laz = dir.join("raw.laz");
+    let shifted_laz = dir.join("shifted.laz");
+    write_synthetic_unclassified_laz(&raw_laz);
+
+    // Build shifted epoch (+0.15 m Z)
+    let out_shift = Command::new(pcc_bin())
+        .args([
+            "align",
+            &raw_laz.to_string_lossy(),
+            "--out",
+            &shifted_laz.to_string_lossy(),
+            "--dz",
+            "0.15",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_shift.status.success());
+
+    let poly_json = dir.join("poly.json");
+    std::fs::write(
+        &poly_json,
+        "[[500001,5200001],[500008,5200001],[500008,5200006],[500001,5200006]]",
+    )
+    .unwrap();
+    let v_csv = dir.join("vol.csv");
+    let v_json = dir.join("vol.json");
+    let v_dxf = dir.join("vol.dxf");
+    let vout = Command::new(pcc_bin())
+        .args([
+            "volume",
+            &raw_laz.to_string_lossy(),
+            "--polygon",
+            &poly_json.to_string_lossy(),
+            "--datum-z",
+            "600.0",
+            "--cell-size",
+            "0.5",
+            "--out-csv",
+            &v_csv.to_string_lossy(),
+            "--out-json",
+            &v_json.to_string_lossy(),
+            "--out-dxf",
+            &v_dxf.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vout.status.success(),
+        "pcc volume failed: {}",
+        String::from_utf8_lossy(&vout.stderr)
+    );
+    let vj: Value = serde_json::from_slice(&vout.stdout).unwrap();
+    assert!(vj["fill_m3"].as_f64().unwrap() > 10.0);
+    assert!(v_csv.is_file() && v_json.is_file() && v_dxf.is_file());
+
+    let d_csv = dir.join("diff.csv");
+    let d_json = dir.join("diff.json");
+    let dout = Command::new(pcc_bin())
+        .args([
+            "diff",
+            &shifted_laz.to_string_lossy(),
+            "--reference",
+            &raw_laz.to_string_lossy(),
+            "--tolerance",
+            "0.05",
+            "--out-csv",
+            &d_csv.to_string_lossy(),
+            "--out-json",
+            &d_json.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dout.status.success(),
+        "pcc diff failed: {}",
+        String::from_utf8_lossy(&dout.stderr)
+    );
+    let dj: Value = serde_json::from_slice(&dout.stdout).unwrap();
+    assert!((dj["summary"]["p50"].as_f64().unwrap() - 0.15).abs() < 0.02);
+    assert!(d_csv.is_file() && d_json.is_file());
+
+    let resps = call_mcp(&[
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "name":"pcc_volume",
+                "arguments":{
+                    "path": raw_laz.to_string_lossy(),
+                    "polygon_file": poly_json.to_string_lossy(),
+                    "datum_z": 600.0,
+                    "cell_size": 0.5
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"pcc_diff",
+                "arguments":{
+                    "path": shifted_laz.to_string_lossy(),
+                    "reference": raw_laz.to_string_lossy(),
+                    "tolerance": 0.05
+                }
+            }
+        }),
+    ]);
+    assert_ne!(resps[0]["result"]["isError"], true, "{}", resps[0]);
+    assert_ne!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

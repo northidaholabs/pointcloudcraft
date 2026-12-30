@@ -135,7 +135,8 @@ impl PccApp {
         );
         let with_fence =
             build_scene_lines_with_fence(base, &self.fence.polygon_xy, z, self.cloud.origin_world);
-        self.pending_lines_upload = Some(self.with_surface_contours(with_fence));
+        let with_contours = self.with_surface_contours(with_fence);
+        self.pending_lines_upload = Some(self.with_survey_overlays(with_contours));
     }
 
     pub(crate) fn all_review_features(&self) -> Vec<ReviewFeatureItem> {

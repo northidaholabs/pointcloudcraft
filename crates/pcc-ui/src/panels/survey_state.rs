@@ -4,35 +4,56 @@
 //! under the 600-line non-test ratchet across all v1.2 stacked PRs.
 
 use crate::panels::align_panel::AlignPanelState;
+use crate::panels::diff_panel::DiffPanelState;
 use crate::panels::ground_panel::GroundPanelState;
+use crate::panels::volume_panel::{append_volume_heatmap_lines, VolumePanelState};
 use crate::PccApp;
 use eframe::egui;
+use pcc_render::LineVertexGpu;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct SurveyEngineeringState {
     pub(crate) ground: GroundPanelState,
     pub(crate) align: AlignPanelState,
+    pub(crate) volume: VolumePanelState,
+    pub(crate) diff: DiffPanelState,
 }
 
 impl SurveyEngineeringState {
     pub(crate) fn has_bg_work(&self) -> bool {
-        self.align.has_bg_work()
+        self.align.has_bg_work() || self.volume.has_bg_work() || self.diff.has_bg_work()
     }
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
         self.ground.status.clear();
         self.align.reset_for_new_cloud();
+        self.volume.reset_for_new_cloud();
+        self.diff.reset_for_new_cloud();
     }
 }
 
 impl PccApp {
     pub(crate) fn poll_survey_engineering(&mut self) {
         self.poll_align_bg();
+        self.poll_volume_bg();
+        self.poll_diff_bg();
     }
 
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {
         self.draw_ground_classify_window(ctx);
         self.draw_align_window(ctx);
+        self.draw_volume_window(ctx);
+        self.draw_diff_window(ctx);
+    }
+
+    pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {
+        append_volume_heatmap_lines(
+            base,
+            &self.cloud,
+            self.survey.volume.result.as_ref(),
+            self.survey.volume.show_heatmap,
+        )
     }
 
     pub(crate) fn invalidate_after_cloud_geometry_change(&mut self) {

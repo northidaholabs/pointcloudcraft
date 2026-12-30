@@ -223,3 +223,19 @@ features:
     required_terms:
       - "Helmert|ICP"
       - "ΔZ|datum"
+
+  - id: "earthwork_volumetrics"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Cut|Fill|Stockpile"
+      - "volume|m³|yd³"
+
+  - id: "epoch_surface_change_detection"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "C2C|change detection|deviation"
+      - "histogram|RMSE"

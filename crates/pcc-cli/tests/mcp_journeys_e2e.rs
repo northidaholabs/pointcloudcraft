@@ -146,7 +146,7 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
 
     assert_eq!(resps[1]["id"], 2);
     let tools = resps[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 33, "expected exactly 33 MCP tools");
+    assert_eq!(tools.len(), 35, "expected exactly 35 MCP tools");
 
     let expected: BTreeSet<&str> = [
         "pcc_inspect_cloud",
@@ -182,6 +182,8 @@ fn mcp_initialize_and_tools_list_register_all_23_tools_with_valid_schemas() {
         "pcc_set_units",
         "pcc_classify_ground",
         "pcc_align",
+        "pcc_volume",
+        "pcc_diff",
     ]
     .into_iter()
     .collect();
