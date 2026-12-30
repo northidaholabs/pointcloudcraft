@@ -498,26 +498,38 @@ pub fn detect_scene_topo_assets_from_source(
     };
 
     let patch_len = TOPO_PATCH_CHANNELS * TOPO_PATCH_SIZE * TOPO_PATCH_SIZE;
-    let batch_size = 128usize;
+    let batch_size = 32usize;
     let mut raw_dets = Vec::new();
     for start in (0..valid_cands.len()).step_by(batch_size) {
         let end = (start + batch_size).min(valid_cands.len());
         let bs = end - start;
-        let slice = patches[start * patch_len..end * patch_len].to_vec();
+        let mut tta_batch = Vec::with_capacity(bs * 8 * patch_len);
+        for j in 0..bs {
+            let base = &patches[(start + j) * patch_len..(start + j + 1) * patch_len];
+            for op in 0..8usize {
+                tta_batch.extend_from_slice(&apply_d4_patch(base, op));
+            }
+        }
         let tensor = Tensor::from_array((
-            [bs, TOPO_PATCH_CHANNELS, TOPO_PATCH_SIZE, TOPO_PATCH_SIZE],
-            slice,
+            [
+                bs * 8,
+                TOPO_PATCH_CHANNELS,
+                TOPO_PATCH_SIZE,
+                TOPO_PATCH_SIZE,
+            ],
+            tta_batch,
         ))
         .map_err(|e| PccError::EngineUnavailable(format!("ORT topo tensor error: {e}")))?;
         let outputs = sess
             .run(ort::inputs!["patch" => tensor])
             .map_err(|e| PccError::EngineUnavailable(format!("ORT topo inference error: {e}")))?;
-        let (_shape, logits) = outputs["logits"]
+        let (_shape, logits_8x) = outputs["logits"]
             .try_extract_tensor::<f32>()
             .map_err(|e| PccError::EngineUnavailable(format!("ORT topo output error: {e}")))?;
         let n_cls = TOPO_CLASSES.len();
+        let avg_logits = average_d4_logits(logits_8x, bs, n_cls);
         for j in 0..bs {
-            let row = &logits[j * n_cls..(j + 1) * n_cls];
+            let row = &avg_logits[j * n_cls..(j + 1) * n_cls];
             let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut exps = [0.0f32; 6];
             let mut sum_e = 0.0f32;
@@ -551,6 +563,57 @@ pub fn detect_scene_topo_assets_from_source(
         }
     }
     Ok(nms_topo_detections(&raw_dets, TOPO_NMS_RADIUS_M))
+}
+
+/// Apply dihedral group D4 transform `op` (`0..8`) to a CHW `TOPO_PATCH_SIZE` patch.
+///
+/// Matches `corridor/topo_head.py::apply_d4_transform`: CCW 90-degree rotation
+/// `rot_k = op % 4`, followed by horizontal flip along `x` when `op >= 4`.
+pub fn apply_d4_patch(patch: &[f32], op: usize) -> Vec<f32> {
+    let s = TOPO_PATCH_SIZE;
+    let plane = s * s;
+    assert_eq!(patch.len(), TOPO_PATCH_CHANNELS * plane);
+    let rot_k = op % 4;
+    let do_flip = (op % 8) >= 4;
+    if rot_k == 0 && !do_flip {
+        return patch.to_vec();
+    }
+    let mut out = vec![0.0f32; patch.len()];
+    for c in 0..TOPO_PATCH_CHANNELS {
+        let src = &patch[c * plane..(c + 1) * plane];
+        let dst = &mut out[c * plane..(c + 1) * plane];
+        for y in 0..s {
+            for x in 0..s {
+                let rx = if do_flip { s - 1 - x } else { x };
+                let (sy, sx) = match rot_k {
+                    0 => (y, rx),
+                    1 => (rx, s - 1 - y),
+                    2 => (s - 1 - y, s - 1 - rx),
+                    _ => (s - 1 - rx, y),
+                };
+                dst[y * s + x] = src[sy * s + sx];
+            }
+        }
+    }
+    out
+}
+
+/// Average raw logits across 8 D4 orientations packed as `[cand0_op0..op7, cand1_op0..op7, ...]`.
+pub fn average_d4_logits(logits_8x: &[f32], n_cands: usize, n_cls: usize) -> Vec<f32> {
+    assert_eq!(logits_8x.len(), n_cands * 8 * n_cls);
+    let mut out = vec![0.0f32; n_cands * n_cls];
+    for j in 0..n_cands {
+        for op in 0..8usize {
+            let base = (j * 8 + op) * n_cls;
+            for c in 0..n_cls {
+                out[j * n_cls + c] += logits_8x[base + c];
+            }
+        }
+        for c in 0..n_cls {
+            out[j * n_cls + c] *= 0.125;
+        }
+    }
+    out
 }
 
 #[cfg(not(feature = "native-ai"))]
@@ -638,6 +701,65 @@ mod tests {
         );
         assert!(patch.iter().all(|x| x.is_finite()));
         assert!(patch.iter().any(|&x| x > 0.0));
+    }
+
+    #[test]
+    fn d4_patch_transforms_match_group_identities_and_rot90_ccw() {
+        let s = TOPO_PATCH_SIZE;
+        let plane = s * s;
+        let mut patch = vec![0.0f32; TOPO_PATCH_CHANNELS * plane];
+        for c in 0..TOPO_PATCH_CHANNELS {
+            for y in 0..s {
+                for x in 0..s {
+                    patch[c * plane + y * s + x] = (c * 10_000 + y * 100 + x) as f32;
+                }
+            }
+        }
+        let p0 = apply_d4_patch(&patch, 0);
+        let p1 = apply_d4_patch(&patch, 1);
+        let p2 = apply_d4_patch(&patch, 2);
+        let p3 = apply_d4_patch(&patch, 3);
+        let p4 = apply_d4_patch(&patch, 4);
+        assert_eq!(p0, patch);
+        // Channel independence + exact CCW 90-degree corner positions.
+        for c in 0..TOPO_PATCH_CHANNELS {
+            let off = c * plane;
+            assert_eq!(p1[off], patch[off + s - 1]); // (0, S-1) -> (0, 0)
+            assert_eq!(p1[off + s - 1], patch[off + (s - 1) * s + s - 1]); // (S-1, S-1) -> (0, S-1)
+            assert_eq!(p2[off], patch[off + (s - 1) * s + s - 1]);
+            assert_eq!(p3[off], patch[off + (s - 1) * s]); // (S-1, 0) -> (0, 0)
+            assert_eq!(p4[off], patch[off + s - 1]); // horizontal flip swaps (0, 0) <-> (0, S-1)
+        }
+        // Group identities: rot90^4 == id, flip^2 == id, and 8 distinct views.
+        let r4 = apply_d4_patch(&apply_d4_patch(&apply_d4_patch(&p1, 1), 1), 1);
+        assert_eq!(r4, patch);
+        for op in 4..8 {
+            let v = apply_d4_patch(&patch, op);
+            let f2 = apply_d4_patch(&v, 4);
+            let rot = apply_d4_patch(&patch, op % 4);
+            assert_eq!(f2, rot);
+        }
+    }
+
+    #[test]
+    fn average_d4_logits_averages_eight_orientations() {
+        let mut logits_8x = Vec::with_capacity(2 * 8 * 6);
+        for op in 0..8 {
+            let v = op as f32;
+            logits_8x.extend_from_slice(&[v, 1.0, 2.0, 0.0, -1.0, 4.0]);
+        }
+        for op in 0..8 {
+            let v = (op * 2) as f32;
+            logits_8x.extend_from_slice(&[0.0, v, 0.0, 8.0, 0.0, 0.0]);
+        }
+        let avg = average_d4_logits(&logits_8x, 2, 6);
+        assert_eq!(avg.len(), 12);
+        assert!((avg[0] - 3.5).abs() < 1e-6);
+        assert!((avg[1] - 1.0).abs() < 1e-6);
+        assert!((avg[5] - 4.0).abs() < 1e-6);
+        assert!((avg[6] - 0.0).abs() < 1e-6);
+        assert!((avg[7] - 7.0).abs() < 1e-6);
+        assert!((avg[9] - 8.0).abs() < 1e-6);
     }
 
     #[test]
