@@ -186,6 +186,8 @@ impl PccApp {
     }
 
     fn apply_post_append_refresh(&mut self, replacing_base: bool) {
+        self.invalidate_spatial_index();
+        self.schedule_spatial_index_build();
         if replacing_base {
             // Demo or empty non-demo base was replaced by the first real tile; reset scoped state.
             self.tiles.bump_generation();

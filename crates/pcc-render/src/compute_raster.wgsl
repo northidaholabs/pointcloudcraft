@@ -36,6 +36,8 @@ var<storage, read_write> fb_depth: array<atomic<u32>>;
 var<storage, read_write> fb_color: array<u32>;
 @group(1) @binding(0)
 var<storage, read> points_raw: array<u32>;
+@group(1) @binding(1)
+var<uniform> chunk_info: ChunkMeta;
 
 fn asprs_color(cls: u32) -> vec3<f32> {
     switch cls {
@@ -98,7 +100,8 @@ fn cs_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn cs_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    let point_count = arrayLength(&points_raw) / 5u;
+    let buf_pts = arrayLength(&points_raw) / 5u;
+    let point_count = select(buf_pts, min(chunk_info.point_count, buf_pts), chunk_info.point_count > 0u);
     if (idx >= point_count) {
         return;
     }
@@ -143,7 +146,8 @@ fn cs_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn cs_color(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    let point_count = arrayLength(&points_raw) / 5u;
+    let buf_pts = arrayLength(&points_raw) / 5u;
+    let point_count = select(buf_pts, min(chunk_info.point_count, buf_pts), chunk_info.point_count > 0u);
     if (idx >= point_count) {
         return;
     }

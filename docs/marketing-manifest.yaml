@@ -187,3 +187,12 @@ features:
     required_terms:
       - "LandXML"
       - "TIN|DTM|contour"
+
+  # --- Unreleased (v1.1 rendering stack) ---
+  - id: "spatial_sse_lod_and_u64_compute"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "SSE|Screen-Space Error|LOD"
+      - "64-bit|compute"

@@ -96,6 +96,10 @@ pub struct RenderParams {
     pub hide_sor_outliers: bool,
     pub ortho_edl_scale: f32,
     pub slice: SliceBox,
+    /// Enable per-chunk Screen-Space Error (SSE) LOD for progressively shuffled spatial chunks.
+    pub sse_lod_enabled: bool,
+    /// Target screen-space pixel spacing threshold for SSE LOD (default `1.2`).
+    pub sse_pixel_threshold: f32,
 }
 
 #[repr(C)]
@@ -127,6 +131,8 @@ pub(crate) struct RenderCacheKey {
     slice_enabled: bool,
     slice_min_bits: [u32; 3],
     slice_max_bits: [u32; 3],
+    sse_lod_enabled: bool,
+    sse_thresh_bits: u32,
 }
 
 impl RenderCacheKey {
@@ -188,6 +194,8 @@ impl RenderCacheKey {
                 params.slice.max[1].to_bits(),
                 params.slice.max[2].to_bits(),
             ],
+            sse_lod_enabled: params.sse_lod_enabled,
+            sse_thresh_bits: params.sse_pixel_threshold.to_bits(),
         }
     }
 }
@@ -222,13 +230,17 @@ pub(crate) struct ChunkMetaGpu {
 
 pub(crate) struct PointVboChunk {
     pub(crate) buffer: wgpu::Buffer,
+    pub(crate) meta_buffer: wgpu::Buffer,
     pub(crate) storage_bg: wgpu::BindGroup,
+    pub(crate) storage_u64_bg: Option<wgpu::BindGroup>,
     pub(crate) count: u32,
     pub(crate) byte_len: u64,
     pub(crate) aabb_min: [f32; 3],
     pub(crate) aabb_max: [f32; 3],
     pub(crate) class_bits: u32,
     pub(crate) has_non_sor: bool,
+    pub(crate) spacing_est: f32,
+    pub(crate) is_shuffled: bool,
 }
 
 /// Returns `true` if `chunk` can possibly contribute visible pixels under `params`.
@@ -309,6 +321,8 @@ mod tests {
             hide_sor_outliers: false,
             ortho_edl_scale: 0.0,
             slice: SliceBox::default(),
+            sse_lod_enabled: false,
+            sse_pixel_threshold: 1.2,
         };
         let mut p1 = p0;
         p1.intensity_min = 0.2;

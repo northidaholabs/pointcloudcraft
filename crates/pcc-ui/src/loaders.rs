@@ -172,6 +172,8 @@ impl PccApp {
                     elapsed_ms
                 );
                 self.cloud = c;
+                self.invalidate_spatial_index();
+                self.schedule_spatial_index_build();
                 self.refresh_lines();
                 if !self.cloud.is_demo && self.cloud.source_path.is_some() {
                     self.check_prior_artifacts_for_open_cloud();
@@ -338,6 +340,8 @@ impl PccApp {
                         self.cloud.has_classifications = has_classifications;
                         self.cloud.points = Arc::clone(&pts);
                         self.pending_gpu_lod_rebuild = Some(pts);
+                        self.invalidate_spatial_index();
+                        self.schedule_spatial_index_build();
                         self.status_msg = format!(
                             "Loaded {} ({} pts in {} ms)",
                             self.cloud.name,
@@ -455,6 +459,7 @@ impl PccApp {
 
     pub(crate) fn has_background_work(&self) -> bool {
         self.loading.is_some()
+            || self.spatial.has_bg_work()
             || self.tiles.has_bg_work()
             || self.export_rx.is_some()
             || self.pick_file_rx.is_some()

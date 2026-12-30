@@ -221,6 +221,14 @@ impl PccApp {
                         ui.checkbox(&mut self.drag_res_scale, "HiDPI Drag Scale")
                             .on_hover_text("Render at 1.0x logical resolution while dragging on HiDPI displays, refining to full DPI when idle");
                         if ui
+                            .checkbox(&mut self.spatial.sse_lod_enabled, "Adaptive SSE LOD")
+                            .on_hover_text("Per-chunk screen-space error LOD on spatial chunks (auto-active >2M pts)")
+                            .changed()
+                            && self.spatial.sse_lod_enabled
+                        {
+                            self.schedule_spatial_index_build();
+                        }
+                        if ui
                             .checkbox(&mut self.show_grid, "Ground Grid")
                             .on_hover_text("Show or hide the 3D ground reference grid")
                             .changed()

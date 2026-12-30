@@ -260,6 +260,8 @@ impl PccApp {
         };
         if changed_count > 0 {
             self.sync_cloud_classification_buffers();
+            self.invalidate_spatial_index();
+            self.schedule_spatial_index_build();
         } else {
             self.restore_gpu_arcs(had_arcs);
         }
@@ -417,6 +419,8 @@ impl PccApp {
                 max_snapshots,
             );
             self.redo_stack.clear();
+            self.invalidate_spatial_index();
+            self.schedule_spatial_index_build();
             if action.is_hide_action() {
                 self.class_mask &= !hide_bit;
             }

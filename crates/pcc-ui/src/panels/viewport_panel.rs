@@ -7,8 +7,8 @@ use crate::workspace::{qa_flag_is_visible, ReviewTab};
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    feature_id_for_point, pick_nearest_dxf_to_ray_ex, pick_nearest_point_to_ray_ex, DxfPoint3d,
-    FeatureReviewStatus, PointMeasurement, QaStatus,
+    feature_id_for_point, pick_nearest_dxf_to_ray_ex, DxfPoint3d, FeatureReviewStatus,
+    PointMeasurement, QaStatus,
 };
 use pcc_render::RenderParams;
 use std::time::Instant;
@@ -172,17 +172,9 @@ impl PccApp {
                             } else {
                                 None
                             };
-                            let cloud_hit = pick_nearest_point_to_ray_ex(
-                                &self.cloud.points,
-                                orig,
-                                dir,
-                                0.015,
-                                self.class_mask,
-                                slice_bounds,
-                                ortho_cloud_r,
-                                self.practitioner_fx.hide_sor_outliers,
-                            )
-                            .map(|(_, pt)| {
+                            let cloud_hit = self
+                                .pick_cloud_point(orig, dir, 0.015, slice_bounds, ortho_cloud_r)
+                                .map(|(_, pt)| {
                                 let t = (glam::Vec3::from_array(pt.pos)
                                     - glam::Vec3::from_array(orig))
                                 .dot(glam::Vec3::from_array(dir).normalize_or_zero());
@@ -232,16 +224,9 @@ impl PccApp {
                                 self.status_msg =
                                     "No visible point or DXF geometry under cursor".into();
                             }
-                        } else if let Some((_, pt)) = pick_nearest_point_to_ray_ex(
-                            &self.cloud.points,
-                            orig,
-                            dir,
-                            0.015,
-                            self.class_mask,
-                            slice_bounds,
-                            ortho_cloud_r,
-                            self.practitioner_fx.hide_sor_outliers,
-                        ) {
+                        } else if let Some((_, pt)) =
+                            self.pick_cloud_point(orig, dir, 0.015, slice_bounds, ortho_cloud_r)
+                        {
                             if self.section.pick_active {
                                 match self.section.pick_first_xyz {
                                     None => {
@@ -322,11 +307,14 @@ impl PccApp {
                     hide_sor_outliers: self.practitioner_fx.hide_sor_outliers,
                     ortho_edl_scale: self.camera.ortho_edl_scale(),
                     slice: self.slice,
+                    sse_lod_enabled: self.spatial.sse_lod_enabled,
+                    sse_pixel_threshold: 1.2,
                 };
 
                 let callback = ViewportCallback {
                     params,
                     pending_upload: self.pending_gpu_upload.take(),
+                    pending_spatial_upload: self.spatial.pending_gpu_upload.take(),
                     clear_gpu_points: std::mem::take(&mut self.pending_gpu_clear),
                     pending_chunks: std::mem::take(&mut self.pending_gpu_chunks),
                     pending_lod_rebuild: self.pending_gpu_lod_rebuild.take(),

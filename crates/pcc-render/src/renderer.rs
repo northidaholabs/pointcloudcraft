@@ -1,12 +1,13 @@
 use crate::compute::{ComputeRasterizer, ComputeRenderCtx};
-use crate::frustum::{plan_vbo_chunks, ViewFrustum};
+use crate::compute_u64::{ComputeRasterizerU64, ComputeU64RenderCtx};
+use crate::frustum::ViewFrustum;
 use crate::lines::LineVertexGpu;
+use crate::lod::compute_sse_draw_count;
 use crate::metrics::RenderMetrics;
 use crate::targets::OffscreenTargets;
 use crate::types::{
-    build_lod_points, chunk_is_visible, pack_render_flags, safe_intensity_bounds, BlitUniformsGpu,
-    PointVboChunk, RenderCacheKey, RenderParams, UniformsGpu, EARLY_Z_FAST_POINT_SIZE_PX,
-    INTERACTIVE_LOD_BUDGET,
+    chunk_is_visible, pack_render_flags, safe_intensity_bounds, BlitUniformsGpu, PointVboChunk,
+    RenderCacheKey, RenderParams, UniformsGpu, EARLY_Z_FAST_POINT_SIZE_PX, INTERACTIVE_LOD_BUDGET,
 };
 use pcc_core::CloudPointGpu;
 use wgpu::util::DeviceExt;
@@ -19,33 +20,35 @@ const BG_CLEAR_COLOR: wgpu::Color = wgpu::Color {
 };
 
 pub struct PointCloudRenderer {
-    point_pipeline: wgpu::RenderPipeline,
-    point_pipeline_fast: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
-    blit_pipeline: wgpu::RenderPipeline,
-    compute: ComputeRasterizer,
-    uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
-    blit_uniform_buffer: wgpu::Buffer,
-    blit_bind_group_layout: wgpu::BindGroupLayout,
-    blit_sampler: wgpu::Sampler,
-    vertex_buffers: Vec<PointVboChunk>,
-    lod_vertex_buffer: Option<PointVboChunk>,
-    lod_budget: usize,
-    line_buffer: Option<wgpu::Buffer>,
-    line_vertex_count: u32,
-    points_revision: u64,
-    lines_revision: u64,
-    last_render_key: Option<RenderCacheKey>,
-    last_composited_lines_rev: Option<u64>,
-    last_composited_points_key: Option<RenderCacheKey>,
-    point_pass_count: u64,
-    line_pass_count: u64,
-    compute_pass_count: u64,
-    culled_chunks_last_frame: usize,
-    drawn_chunks_last_frame: usize,
-    drawn_points_last_frame: u64,
-    targets: OffscreenTargets,
+    pub(crate) point_pipeline: wgpu::RenderPipeline,
+    pub(crate) point_pipeline_fast: wgpu::RenderPipeline,
+    pub(crate) line_pipeline: wgpu::RenderPipeline,
+    pub(crate) blit_pipeline: wgpu::RenderPipeline,
+    pub(crate) compute: ComputeRasterizer,
+    pub(crate) compute_u64: Option<ComputeRasterizerU64>,
+    pub(crate) used_u64_last_frame: bool,
+    pub(crate) uniform_buffer: wgpu::Buffer,
+    pub(crate) uniform_bind_group: wgpu::BindGroup,
+    pub(crate) blit_uniform_buffer: wgpu::Buffer,
+    pub(crate) blit_bind_group_layout: wgpu::BindGroupLayout,
+    pub(crate) blit_sampler: wgpu::Sampler,
+    pub(crate) vertex_buffers: Vec<PointVboChunk>,
+    pub(crate) lod_vertex_buffer: Option<PointVboChunk>,
+    pub(crate) lod_budget: usize,
+    pub(crate) line_buffer: Option<wgpu::Buffer>,
+    pub(crate) line_vertex_count: u32,
+    pub(crate) points_revision: u64,
+    pub(crate) lines_revision: u64,
+    pub(crate) last_render_key: Option<RenderCacheKey>,
+    pub(crate) last_composited_lines_rev: Option<u64>,
+    pub(crate) last_composited_points_key: Option<RenderCacheKey>,
+    pub(crate) point_pass_count: u64,
+    pub(crate) line_pass_count: u64,
+    pub(crate) compute_pass_count: u64,
+    pub(crate) culled_chunks_last_frame: usize,
+    pub(crate) drawn_chunks_last_frame: usize,
+    pub(crate) drawn_points_last_frame: u64,
+    pub(crate) targets: OffscreenTargets,
 }
 
 impl PointCloudRenderer {
@@ -296,6 +299,8 @@ impl PointCloudRenderer {
         });
 
         let compute = ComputeRasterizer::new(device, &uniform_buffer, color_format);
+        let compute_u64 = ComputeRasterizerU64::is_supported(device)
+            .then(|| ComputeRasterizerU64::new(device, color_format));
 
         Self {
             point_pipeline,
@@ -303,6 +308,8 @@ impl PointCloudRenderer {
             line_pipeline,
             blit_pipeline,
             compute,
+            compute_u64,
+            used_u64_last_frame: false,
             uniform_buffer,
             uniform_bind_group,
             blit_uniform_buffer,
@@ -348,9 +355,23 @@ impl PointCloudRenderer {
         self.culled_chunks_last_frame
     }
 
-    /// True once the lazy compute rasterizer framebuffers have been allocated in VRAM.
+    /// True once any lazy compute rasterizer framebuffer has been allocated in VRAM.
     pub fn compute_buffers_allocated(&self) -> bool {
         self.compute.buffers_allocated()
+            || self
+                .compute_u64
+                .as_ref()
+                .is_some_and(ComputeRasterizerU64::buffers_allocated)
+    }
+
+    /// True if the renderer has the single-pass 64-bit atomic compute pipeline available.
+    pub fn has_u64_compute(&self) -> bool {
+        self.compute_u64.is_some()
+    }
+
+    /// True if the most recent compute raster pass used the 64-bit single-pass pipeline.
+    pub fn used_u64_compute_last_frame(&self) -> bool {
+        self.used_u64_last_frame
     }
 
     /// Snapshot of renderer pass counters and tracked VRAM bytes.
@@ -360,6 +381,9 @@ impl PointCloudRenderer {
             vram_bytes += lod.byte_len;
         }
         vram_bytes += self.compute.framebuffer_bytes();
+        if let Some(cs64) = &self.compute_u64 {
+            vram_bytes += cs64.framebuffer_bytes();
+        }
         RenderMetrics {
             point_pass_count: self.point_pass_count,
             line_pass_count: self.line_pass_count,
@@ -383,100 +407,6 @@ impl PointCloudRenderer {
         self.lod_vertex_buffer = None;
         self.points_revision = self.points_revision.wrapping_add(1);
         self.last_render_key = None;
-    }
-
-    fn build_chunk(
-        &self,
-        device: &wgpu::Device,
-        label: &str,
-        slice: &[CloudPointGpu],
-    ) -> PointVboChunk {
-        let mut aabb_min = [f32::INFINITY; 3];
-        let mut aabb_max = [f32::NEG_INFINITY; 3];
-        let mut class_bits = 0u32;
-        let mut has_non_sor = false;
-        for p in slice {
-            aabb_min[0] = aabb_min[0].min(p.pos[0]);
-            aabb_min[1] = aabb_min[1].min(p.pos[1]);
-            aabb_min[2] = aabb_min[2].min(p.pos[2]);
-            aabb_max[0] = aabb_max[0].max(p.pos[0]);
-            aabb_max[1] = aabb_max[1].max(p.pos[1]);
-            aabb_max[2] = aabb_max[2].max(p.pos[2]);
-            class_bits |= 1u32 << (p.classification().min(31) as u32);
-            if !p.is_sor_outlier() {
-                has_non_sor = true;
-            }
-        }
-        let bytes = bytemuck::cast_slice(slice);
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytes,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-        });
-        let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("{label}_bg")),
-            layout: &self.compute.chunk_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        PointVboChunk {
-            buffer,
-            storage_bg,
-            count: slice.len() as u32,
-            byte_len: bytes.len() as u64,
-            aabb_min,
-            aabb_max,
-            class_bits,
-            has_non_sor,
-        }
-    }
-
-    /// Incrementally append one decoded point chunk directly to VRAM.
-    pub fn append_point_chunk(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
-        if points.is_empty() {
-            return;
-        }
-        let max_bytes = device
-            .limits()
-            .max_buffer_size
-            .min(device.limits().max_storage_buffer_binding_size as u64);
-        let Ok(chunks) = plan_vbo_chunks(points.len(), max_bytes) else {
-            return;
-        };
-        for range in chunks {
-            let idx = self.vertex_buffers.len();
-            let chunk = self.build_chunk(device, &format!("pcc_point_vbo_{idx}"), &points[range]);
-            self.vertex_buffers.push(chunk);
-        }
-        self.points_revision = self.points_revision.wrapping_add(1);
-        self.last_render_key = None;
-    }
-
-    /// Build or refresh the interactive Fast-Orbit LOD VBO from the complete point slice.
-    pub fn rebuild_lod_vbo(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
-        self.lod_vertex_buffer = None;
-        let max_bytes = device
-            .limits()
-            .max_buffer_size
-            .min(device.limits().max_storage_buffer_binding_size as u64);
-        let stride = std::mem::size_of::<CloudPointGpu>() as u64;
-        let max_lod_pts = ((max_bytes / stride) as usize).min(self.lod_budget);
-        if let Some(lod_pts) = build_lod_points(points, max_lod_pts) {
-            let chunk = self.build_chunk(device, "pcc_point_lod_vbo", &lod_pts);
-            self.lod_vertex_buffer = Some(chunk);
-        }
-    }
-
-    /// Direct-to-VRAM chunked upload of packed `CloudPointGpu` vertices.
-    pub fn upload_points(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
-        self.clear_points();
-        if points.is_empty() {
-            return;
-        }
-        self.append_point_chunk(device, points);
-        self.rebuild_lod_vbo(device, points);
     }
 
     /// Upload 3D overlay line segments WITHOUT invalidating the cached point-cloud render!
@@ -596,11 +526,28 @@ impl PointCloudRenderer {
             self.drawn_points_last_frame = 0;
 
             let frustum = ViewFrustum::from_view_proj(params.view_proj);
-            let mut visible_chunks: Vec<&PointVboChunk> = Vec::new();
+            let mut visible_chunks: Vec<(&PointVboChunk, u32)> = Vec::new();
+            let pick_draw_count = |chunk: &PointVboChunk| -> u32 {
+                if params.sse_lod_enabled && chunk.is_shuffled {
+                    compute_sse_draw_count(
+                        chunk.aabb_min,
+                        chunk.aabb_max,
+                        chunk.count,
+                        chunk.spacing_est,
+                        chunk.is_shuffled,
+                        params.view_proj,
+                        self.targets.size,
+                        params.sse_pixel_threshold,
+                        params.interactive_lod,
+                    )
+                } else {
+                    chunk.count
+                }
+            };
             if use_lod {
                 if let Some(lod) = &self.lod_vertex_buffer {
                     if chunk_is_visible(lod, &frustum, params) {
-                        visible_chunks.push(lod);
+                        visible_chunks.push((lod, lod.count));
                     } else {
                         self.culled_chunks_last_frame += 1;
                     }
@@ -608,33 +555,52 @@ impl PointCloudRenderer {
             } else {
                 for chunk in &self.vertex_buffers {
                     if chunk_is_visible(chunk, &frustum, params) {
-                        visible_chunks.push(chunk);
+                        let dc = pick_draw_count(chunk);
+                        visible_chunks.push((chunk, dc));
                     } else {
                         self.culled_chunks_last_frame += 1;
                     }
                 }
             }
             self.drawn_chunks_last_frame = visible_chunks.len();
-            self.drawn_points_last_frame = visible_chunks.iter().map(|c| c.count as u64).sum();
+            self.drawn_points_last_frame = visible_chunks.iter().map(|&(_, n)| n as u64).sum();
 
             let run_compute = params.use_compute_raster
                 && (!self.vertex_buffers.is_empty() || self.lod_vertex_buffer.is_some());
 
+            self.used_u64_last_frame = false;
             if run_compute {
                 self.compute_pass_count += 1;
-                self.compute.render(
-                    device,
-                    queue,
-                    encoder,
-                    ComputeRenderCtx {
-                        uniform_buffer: &self.uniform_buffer,
-                        fb_size: self.targets.size,
-                        draw_point_size,
-                        visible_chunks: &visible_chunks,
-                        points_view,
-                        depth_view,
-                    },
-                );
+                if let Some(cs64) = &mut self.compute_u64 {
+                    self.used_u64_last_frame = true;
+                    cs64.render(
+                        device,
+                        queue,
+                        encoder,
+                        ComputeU64RenderCtx {
+                            uniform_buffer: &self.uniform_buffer,
+                            fb_size: self.targets.size,
+                            draw_point_size,
+                            visible_chunks: &visible_chunks,
+                            points_view,
+                            depth_view,
+                        },
+                    );
+                } else {
+                    self.compute.render(
+                        device,
+                        queue,
+                        encoder,
+                        ComputeRenderCtx {
+                            uniform_buffer: &self.uniform_buffer,
+                            fb_size: self.targets.size,
+                            draw_point_size,
+                            visible_chunks: &visible_chunks,
+                            points_view,
+                            depth_view,
+                        },
+                    );
+                }
             } else {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("pcc_points_pass"),
@@ -665,9 +631,12 @@ impl PointCloudRenderer {
                     };
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    for chunk in &visible_chunks {
+                    for &(chunk, draw_count) in &visible_chunks {
+                        if draw_count == 0 {
+                            continue;
+                        }
                         pass.set_vertex_buffer(0, chunk.buffer.slice(..));
-                        pass.draw(0..3, 0..chunk.count);
+                        pass.draw(0..3, 0..draw_count);
                     }
                 }
             }

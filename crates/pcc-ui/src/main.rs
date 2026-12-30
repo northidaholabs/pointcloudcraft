@@ -19,6 +19,7 @@ mod rpc_handlers;
 mod rpc_surface;
 mod rpc_tiles;
 mod rpc_ui;
+mod spatial_bridge;
 mod theme;
 mod viewport;
 mod workspace;
@@ -94,6 +95,7 @@ struct PccApp {
     compute_raster: bool,
     fast_orbit_lod: bool,
     drag_res_scale: bool,
+    spatial: spatial_bridge::SpatialIndexState,
     slice: SliceBox,
     show_slicer: bool,
     show_profile: bool,
@@ -276,6 +278,7 @@ impl PccApp {
             compute_raster: false,
             fast_orbit_lod: false,
             drag_res_scale: true,
+            spatial: spatial_bridge::SpatialIndexState::default(),
             slice,
             show_slicer: false,
             show_profile: true,
@@ -396,6 +399,7 @@ impl eframe::App for PccApp {
         self.poll_workspace_and_dxf_dialogs();
         self.poll_gcp_dialogs();
         self.poll_background_load();
+        self.poll_spatial_index();
         self.poll_background_export();
         self.poll_background_profile();
         self.poll_background_copilot();
@@ -573,14 +577,7 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PointCloudCraft (PCC) — North Idaho Labs")
-            .with_inner_size([1400.0, 880.0])
-            .with_drag_and_drop(true),
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
+    let options = spatial_bridge::build_native_options();
 
     eframe::run_native(
         "PointCloudCraft",
@@ -644,6 +641,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         compute_raster: false,
         fast_orbit_lod: false,
         drag_res_scale: true,
+        spatial: spatial_bridge::SpatialIndexState::default(),
         slice: SliceBox::default(),
         show_slicer: false,
         show_profile: true,
