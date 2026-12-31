@@ -46,11 +46,18 @@ impl SurveyEngineeringState {
         self.corridor.reset_for_new_cloud();
         self.clearance.reset_for_new_cloud();
     }
+
+    pub(crate) fn refresh_pair_pick_after_cloud_change(&mut self) {
+        if self.align.pair.show_window {
+            self.align.pair.reference_local = None;
+        }
+    }
 }
 
 impl PccApp {
     pub(crate) fn poll_survey_engineering(&mut self) {
         self.poll_align_bg();
+        self.poll_pair_pick_bg();
         self.poll_volume_bg();
         self.poll_diff_bg();
         self.poll_corridor_bg();
@@ -61,6 +68,7 @@ impl PccApp {
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {
         self.draw_ground_classify_window(ctx);
         self.draw_align_window(ctx);
+        self.draw_pair_pick_window(ctx);
         self.draw_volume_window(ctx);
         self.draw_diff_window(ctx);
         self.draw_corridor_window(ctx);
@@ -102,5 +110,9 @@ impl PccApp {
         self.schedule_spatial_index_build();
         self.recompute_gcp_residuals();
         self.refresh_lines();
+        if self.survey.align.pair.show_window {
+            self.rebuild_pair_pick_reference_local();
+            self.refresh_pair_pick_gpu();
+        }
     }
 }

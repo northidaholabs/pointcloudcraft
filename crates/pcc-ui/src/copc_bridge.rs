@@ -156,6 +156,7 @@ impl PccApp {
         self.gcp.reset_for_new_cloud();
         self.surface.reset_for_new_cloud();
         self.survey.reset_for_new_cloud();
+        self.survey.refresh_pair_pick_after_cloud_change();
         self.overlay_dxf = None;
         self.overlay_hidden_layers.clear();
         self.pending_prior_artifacts = None;

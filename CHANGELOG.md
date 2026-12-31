@@ -4,7 +4,10 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
-Follow-on tools in review: XYZ/ASCII import and point-pair picking.
+Follow-on tools in review: XYZ/ASCII import.
+
+### Added
+- **On-screen point-pair picking for registration (`Survey -> Align by Point Pairs...`)**: choose an aligned cloud and a reference cloud, click matching points in the 3D view with snap to the nearest real point, edit or delete numbered pairs, watch live per-pair residuals and RMS, fix or allow scale, optionally lock Z rotation, apply the Helmert transform with undo, optionally refine with the existing point-to-plane ICP, save or load the same correspondences CSV the CLI uses, and export the 4x4 matrix.
 
 ### Fixed
 - **LandXML import of ISO-8859-1 and UTF-16 files**: surface and alignment readers now decode LandXML that is not UTF-8, including files declared as ISO-8859-1.

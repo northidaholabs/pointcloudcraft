@@ -142,7 +142,8 @@ impl PccApp {
                         || self.inline_edit.pick_move_target.is_some()
                         || self.section.pick_active
                         || self.fence.active
-                        || self.crop.segment_active)
+                        || self.crop.segment_active
+                        || (self.survey.align.pair.picking && self.survey.align.pair.show_window))
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
@@ -166,6 +167,13 @@ impl PccApp {
                             .then(|| (self.camera.ortho_half_height() * 0.015).clamp(0.05, 3.0));
                         if self.handle_pick_move_click(orig, dir) {
                             // Consumed by inline QA / point asset Pick-on-Cloud move.
+                        } else if self.handle_pair_pick_click(
+                            orig,
+                            dir,
+                            slice_bounds,
+                            ortho_cloud_r,
+                        ) {
+                            // Consumed by on-screen point-pair picking.
                         } else if self.measure_mode {
                             let dxf_hit = if self.measure_dxf_snap {
                                 let (polylines, points) = self.visible_dxf_geometry();
@@ -359,6 +367,7 @@ impl PccApp {
                         }
                     }
                     self.draw_3d_gcp_pins(ui, rect);
+                    self.draw_pair_pick_markers(ui, rect);
                     self.draw_clearance_pins(&ui.painter_at(rect), rect, view_proj);
                 }
 

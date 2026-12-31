@@ -40,6 +40,10 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "gcp",
     "classify ground",
     "align",
+    "Align by Point Pairs",
+    "pair pick",
+    "point pairs",
+    "point pairs picking",
     "volume",
     "diff",
     "corridor",
@@ -445,6 +449,13 @@ impl PccApp {
             self.survey.ground.show_window = true;
         } else if c == "align" || c == "icp" || c == "helmert" {
             self.survey.align.show_window = true;
+        } else if c == "align by point pairs"
+            || c == "pair pick"
+            || c == "point pairs"
+            || c == "point pairs picking"
+        {
+            self.survey.align.pair.show_window = true;
+            self.survey.align.pair.picking = true;
         } else if c == "volume" || c == "cutfill" || c == "stockpile" {
             self.survey.volume.show_window = true;
         } else if c == "diff" || c == "deviation" {
@@ -721,5 +732,29 @@ mod tests {
         app.execute_command("draft");
         assert!(!app.draft_mode);
         assert!(!app.draft_closed);
+    }
+
+    #[test]
+    fn palette_align_by_point_pairs_label_and_aliases_open_picker() {
+        for cmd in [
+            "Align by Point Pairs",
+            "pair pick",
+            "point pairs",
+            "point pairs picking",
+        ] {
+            assert!(
+                PALETTE_COMMANDS
+                    .iter()
+                    .any(|listed| listed.eq_ignore_ascii_case(cmd)),
+                "missing {cmd}"
+            );
+        }
+        let mut app = test_app(false);
+        app.execute_command("Align by Point Pairs");
+        assert!(app.survey.align.pair.show_window);
+        assert!(app.survey.align.pair.picking);
+        app.survey.align.pair.show_window = false;
+        app.execute_command("point pairs picking");
+        assert!(app.survey.align.pair.show_window);
     }
 }

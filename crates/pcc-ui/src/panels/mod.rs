@@ -17,6 +17,8 @@ pub(crate) mod inline_edit_rpc;
 pub(crate) mod inline_edit_state;
 mod lens;
 pub(crate) mod mcp_connect;
+pub(crate) mod pair_pick_panel;
+mod pair_pick_ui;
 mod profile_dxf_panel;
 mod profile_pane;
 pub(crate) mod quick_controls;

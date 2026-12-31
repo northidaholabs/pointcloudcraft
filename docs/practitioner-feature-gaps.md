@@ -21,4 +21,8 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 
 ## Open Ranked Gaps
 
-None currently open — log newly observed surveyor gaps here with workflow, impact, and status.
+| Feature | Surveyor Workflow | Impact | Status |
+|---|---|---|---|
+| On-screen point-pair picking for Helmert registration | Click matching points on a reference cloud and an aligned cloud instead of typing CSV pairs | Faster coarse alignment before ICP on overlapping scans | Merged (PR #94) |
+
+None currently open. Log newly observed surveyor gaps here with workflow, impact, and status.
