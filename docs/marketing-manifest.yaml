@@ -207,9 +207,9 @@ features:
       - "COPC|out-of-core"
       - "quantized|LRU"
 
-  # --- Unreleased (v1.2 survey engineering stack) ---
+  # --- Shipped in v1.2.0 ---
   - id: "csf_bare_earth_ground_classifier"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -217,7 +217,7 @@ features:
       - "bare-earth|Ground"
 
   - id: "datum_helmert_icp_registration"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -225,7 +225,7 @@ features:
       - "ΔZ|datum"
 
   - id: "earthwork_volumetrics"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -233,7 +233,7 @@ features:
       - "volume|m³|yd³"
 
   - id: "epoch_surface_change_detection"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -241,7 +241,7 @@ features:
       - "histogram|RMSE"
 
   - id: "corridor_alignment_and_curb_stepping"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -249,7 +249,7 @@ features:
       - "curb|template"
 
   - id: "clearance_analysis"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -257,7 +257,7 @@ features:
       - "violation|16\\.5|5\\.0"
 
   - id: "geotiff_raster_export"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -265,7 +265,7 @@ features:
       - "DSM|DTM|CHM|hillshade"
 
   - id: "cloud_subsampling"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
