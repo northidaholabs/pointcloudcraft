@@ -333,12 +333,21 @@ impl PccApp {
 
                 let callback = ViewportCallback {
                     params,
-                    pending_upload: self.pending_gpu_upload.take(),
-                    pending_spatial_upload: self.spatial.pending_gpu_upload.take(),
+                    pending_upload: if self.crop.active_visible {
+                        self.pending_gpu_upload.take()
+                    } else {
+                        None
+                    },
+                    pending_spatial_upload: if self.crop.active_visible {
+                        self.spatial.pending_gpu_upload.take()
+                    } else {
+                        None
+                    },
                     clear_copc: std::mem::take(&mut self.copc.pending_clear),
                     pending_copc_evicts: std::mem::take(&mut self.copc.pending_evicts),
                     pending_copc_upserts: std::mem::take(&mut self.copc.pending_upserts),
-                    clear_gpu_points: std::mem::take(&mut self.pending_gpu_clear),
+                    clear_gpu_points: std::mem::take(&mut self.pending_gpu_clear)
+                        || !self.crop.active_visible,
                     pending_chunks: std::mem::take(&mut self.pending_gpu_chunks),
                     pending_lod_rebuild: self.pending_gpu_lod_rebuild.take(),
                     pending_lines: self.pending_lines_upload.take(),

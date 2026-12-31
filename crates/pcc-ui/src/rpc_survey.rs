@@ -369,6 +369,7 @@ impl PccApp {
                     Err(e) => err(-32000, &e),
                 }
             }
+            other if other.starts_with("pcc.scene_") => self.handle_scene_rpc(id, other, params),
             _ => err(-32601, "Method not found"),
         }
     }

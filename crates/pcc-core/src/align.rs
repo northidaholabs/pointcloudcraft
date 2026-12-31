@@ -81,6 +81,14 @@ pub struct RegistrationProvenance {
     pub reference_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affine_matrix4x4: Option<[[f64; 4]; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_registration: Option<Box<RegistrationProvenance>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_case_f32_error_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tiles: Option<Vec<crate::ReceiptTileInput>>,
     pub applied_at_utc: String,
 }
 
@@ -349,6 +357,10 @@ pub fn apply_vertical_bias_to_cloud(
         control_count,
         reference_file: None,
         reference_sha256: None,
+        affine_matrix4x4: None,
+        prior_registration: None,
+        worst_case_f32_error_m: None,
+        input_tiles: None,
         applied_at_utc: now_utc_iso(),
     };
     cloud.registration = Some(prov.clone());
@@ -666,6 +678,10 @@ pub fn align_cloud_helmert(
         control_count: correspondences.len(),
         reference_file,
         reference_sha256,
+        affine_matrix4x4: None,
+        prior_registration: None,
+        worst_case_f32_error_m: None,
+        input_tiles: None,
         applied_at_utc: now_utc_iso(),
     };
     cloud.registration = Some(prov.clone());

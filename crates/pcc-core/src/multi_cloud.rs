@@ -242,7 +242,10 @@ fn extract_crs_epsg(crs: &crate::CrsInfo) -> Option<u32> {
         .or_else(|| crs.wkt.as_deref().and_then(extract_epsg_from_wkt))
 }
 
-fn validate_crs_compatible(base: &crate::CrsInfo, incoming: &crate::CrsInfo) -> Result<()> {
+pub(crate) fn validate_crs_compatible(
+    base: &crate::CrsInfo,
+    incoming: &crate::CrsInfo,
+) -> Result<()> {
     let base_u = normalized_units(&base.units);
     let inc_u = normalized_units(&incoming.units);
     if !(is_unknown_units(&base_u) && is_unknown_units(&inc_u)) && base_u != inc_u {
