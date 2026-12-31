@@ -5,7 +5,7 @@ use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
     analyze_clearance, clearance_to_qa_flags, write_clearance_csv, write_clearance_dxf,
-    ClearanceMode, ClearanceParams, ClearanceReport, PointCloud, CLEARANCE_DISCLAIMER,
+    ClearanceMode, ClearanceParams, ClearanceReport, PointCloud,
 };
 use pcc_render::LineVertexGpu;
 use std::path::PathBuf;
@@ -339,12 +339,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                ui.label(
-                    egui::RichText::new(CLEARANCE_DISCLAIMER)
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         self.survey.clearance.show_window = open;

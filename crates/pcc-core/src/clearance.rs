@@ -5,9 +5,6 @@ use crate::{PccError, PointCloud, QaFlag, QaStatus, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const CLEARANCE_DISCLAIMER: &str =
-    "Clearance results are for licensed PLS or PE field review of critical structures.";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClearanceMode {
@@ -83,7 +80,6 @@ pub struct ClearanceReport {
     pub violation_count: usize,
     pub total_bins_checked: usize,
     pub findings: Vec<ClearanceFinding>,
-    pub disclaimer: String,
 }
 
 fn class_allowed(cls: u8, mask: u32, list: &[u8]) -> bool {
@@ -291,7 +287,6 @@ pub fn analyze_clearance(
         violation_count,
         total_bins_checked: bins_checked,
         findings,
-        disclaimer: CLEARANCE_DISCLAIMER.into(),
     })
 }
 

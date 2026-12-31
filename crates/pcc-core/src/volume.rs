@@ -11,7 +11,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const VOLUME_DISCLAIMER: &str = "Volume results are for licensed PLS or PE earthwork review.";
 pub const MAX_VOLUME_CELLS: usize = 4_000_000;
 const M3_PER_YD3: f64 = 0.764_554_857_984;
 const M3_PER_FT3: f64 = 0.028_316_846_592;
@@ -85,7 +84,6 @@ pub struct VolumeResult {
     pub polygon_xy: Vec<[f64; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub cells: Vec<VolumeCell>,
-    pub disclaimer: String,
 }
 
 /// Fit `z = a*x + b*y + c` using ordinary least squares (3×3 normal equations, `f64`).
@@ -442,7 +440,6 @@ pub fn compute_earthwork_volume(
         base_description: base_desc,
         polygon_xy: polygon_xy.to_vec(),
         cells,
-        disclaimer: VOLUME_DISCLAIMER.into(),
     })
 }
 

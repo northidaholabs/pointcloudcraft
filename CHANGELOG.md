@@ -6,7 +6,7 @@ All notable changes to PointCloudCraft are documented in this file.
 
 Reserved for follow-on v1.2 tools still in review: subsampling, XYZ/ASCII import, crop to a new cloud with a 3D box, and on-screen point-pair picking.
 
-## [1.2.0] - 2026-12-31
+## [1.2.0] - Unreleased
 
 ### Added
 - **Bare-earth ground classification (`pcc classify-ground` / `pcc_classify_ground` / `Survey -> Bare-Earth Ground (CSF)`)**: classifies unclassified scans into ASPRS Class 2 (Ground) and non-ground in place, keeps point order, and records undoable class deltas so Ground+Road, Road Z-Slab, and TIN DTM work on raw scans.
@@ -16,7 +16,7 @@ Reserved for follow-on v1.2 tools still in review: subsampling, XYZ/ASCII import
 - **Corridor alignment, stationing, and curb template stepping (`pcc alignment` / `pcc template-step` / `pcc_alignment` / `pcc_template_step` / `Survey -> Corridor Alignment & Curb Stepping`)**: imports DXF or LandXML 1.2 alignments, reports live station and offset, steps a curb template along the alignment, and exports station/offset CSV plus multi-station cross-section DXF.
 - **Overhead clearance analysis (`pcc clearance` / `pcc_clearance` / `Survey -> Clearance Analysis`)**: measures vertical clearance and horizontal obstructions against a corridor alignment or XY grid, flags violations, and exports CSV, 3D DXF vectors, and `receipt.json`.
 - **GeoTIFF raster export (`pcc raster` / `pcc_export_raster` / `Export -> GeoTIFF Raster`)**: writes georeferenced DSM, DTM, canopy height, hillshade, ortho RGB, and ortho intensity GeoTIFFs with a `.tfw` worldfile and SHA-256 `receipt.json`.
-- **Unified `.nilm` bundles for Stage-2 `topo_head.nilm` and `airborne-v1.nilm`**: verifies optional `topo_head` and `airborne` entries and loads encrypted bundles in memory so Stage-2 inference can run without plaintext ONNX on disk.
+- Licensed AI model bundles (`.nilm`) now include the optional topography and airborne models. PointCloudCraft checks each bundle and loads it in memory, so decrypted model files never touch your disk.
 
 ### Fixed
 - **GCP vertical alignment class filter (`pcc align --gcp --ground-only` / `pcc_align`)**: check-shot sampling can now restrict to ASPRS Ground (2) and Road (11), matching `pcc gcp-check --ground-only`, so roof and canopy returns no longer pull the datum shift.

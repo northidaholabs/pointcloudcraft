@@ -8,7 +8,6 @@ use crate::{BareEarthSurface, PccError, PointCloud, QaFlag, QaStatus, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const DIFF_DISCLAIMER: &str = "Change detection results are for licensed PLS or PE QA review.";
 pub const DIFF_HISTOGRAM_BINS: usize = 21;
 
 /// Comparison mode for epoch or design-vs-as-built change detection.
@@ -83,7 +82,6 @@ pub struct DiffSummary {
     pub above_tolerance_count: usize,
     pub below_tolerance_count: usize,
     pub histogram: DiffHistogram,
-    pub disclaimer: String,
 }
 
 /// Full deviation analysis result including 1:1 per-point signed deltas (`NaN` if unmatched).
@@ -277,7 +275,6 @@ fn finalize_diff_result(
                 bin_edges: edges,
                 counts,
             },
-            disclaimer: DIFF_DISCLAIMER.into(),
         },
         per_point_delta,
         qa_flags,

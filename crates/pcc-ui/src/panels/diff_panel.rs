@@ -9,7 +9,6 @@ use eframe::egui;
 use pcc_core::{
     compute_cloud_diff, compute_cloud_to_surface_diff, diverging_delta_rgba, parse_landxml_surface,
     write_diff_report_csv, write_diff_report_json, DiffMode, DiffParams, DiffResult, PointCloud,
-    DIFF_DISCLAIMER,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -371,12 +370,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                ui.label(
-                    egui::RichText::new(DIFF_DISCLAIMER)
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         self.survey.diff.show_window = open;

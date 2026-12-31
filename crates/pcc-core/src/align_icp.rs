@@ -3,7 +3,6 @@
 use crate::align::{
     apply_rigid_transform_to_cloud, jacobi_eigen_3x3, mat3_mul, mat3_mul_vec, now_utc_iso,
     rodrigues, solve_linear_6x6, AlignmentReport, RegistrationProvenance, RigidTransform3d,
-    ALIGN_DISCLAIMER,
 };
 use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
@@ -357,6 +356,5 @@ pub fn align_icp_point_to_plane(
         converged,
         inlier_count: inliers,
         per_point_residuals: Vec::new(),
-        disclaimer: ALIGN_DISCLAIMER.into(),
     })
 }
