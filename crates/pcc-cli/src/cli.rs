@@ -1,6 +1,6 @@
 use crate::{
-    bug_report, clearance_raster_cmd, commands, corridor_cmd, crop_cmd, gcp_cmd, ground_align_cmd,
-    subsample_cmd, volume_diff_cmd,
+    bim_cmd, bug_report, clearance_raster_cmd, commands, corridor_cmd, crop_cmd, gcp_cmd,
+    ground_align_cmd, subsample_cmd, volume_diff_cmd,
 };
 use clap::{Parser, Subcommand};
 use pcc_core::{
@@ -124,6 +124,8 @@ enum Commands {
     Subsample(subsample_cmd::SubsampleArgs),
     /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
     Export(commands::ExportArgs),
+    /// Export bare-earth TIN surface, corridor alignment, and/or DXF/QA features as IFC 4.3 STEP (.ifc)
+    ExportIfc(bim_cmd::ExportIfcArgs),
     /// Crop a cloud by axis-aligned bounds or an oriented box and write a new LAS/LAZ
     Crop(crop_cmd::CropArgs),
     /// Segment a cloud by a polygon file and write a new LAS/LAZ
@@ -201,6 +203,7 @@ pub(crate) fn run(
         Commands::Surface(args) => commands::run_surface_cmd(args)?,
         Commands::Subsample(args) => subsample_cmd::run_subsample_cmd(args)?,
         Commands::Export(args) => commands::run_export_cmd(args)?,
+        Commands::ExportIfc(args) => bim_cmd::run_export_ifc_cmd(args)?,
         Commands::Crop(args) => crop_cmd::run_crop_cmd(args)?,
         Commands::Segment(args) => crop_cmd::run_segment_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,

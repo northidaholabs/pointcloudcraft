@@ -95,6 +95,10 @@ impl PccApp {
             self.survey.raster.show_window = true;
             ui.close_menu();
         }
+        if ui.button("IFC 4.3 (.ifc)…").clicked() {
+            self.export_ifc_dialog();
+            ui.close_menu();
+        }
     }
 
     pub(crate) fn build_export_dxf_document(

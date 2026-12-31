@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+mod bim_cmd;
+mod bim_mcp;
 mod bug_report;
 mod clearance_raster_cmd;
 mod cli;
@@ -464,6 +466,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
             });
             if let Some(arr) = resp["result"]["tools"].as_array_mut() {
                 arr.extend(v12_mcp::v12_mcp_tool_defs());
+                arr.extend(bim_mcp::v14_mcp_tool_defs());
                 arr.push(subsample_mcp::subsample_mcp_tool_def());
                 arr.extend(crop_mcp::crop_mcp_tool_defs());
             }
@@ -703,6 +706,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 }
                 other => {
                     match v12_mcp::try_handle_v12_mcp_tool(other, &args_val, port)
+                        .or_else(|| bim_mcp::try_handle_v14_mcp_tool(other, &args_val, port))
                         .or_else(|| {
                             subsample_mcp::try_handle_subsample_mcp_tool(other, &args_val, port)
                         })
@@ -820,9 +824,10 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 42);
+        assert_eq!(tools.len(), 43);
         assert!(tools.iter().any(|t| t["name"] == "pcc_crop_box"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_segment"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_export_ifc"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

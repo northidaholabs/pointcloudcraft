@@ -29,6 +29,9 @@ pub mod gcp;
 mod gcp_export;
 pub mod geotiff;
 pub mod ground_classify;
+mod ifc_entities;
+pub mod ifc_export;
+pub mod ifc_step;
 pub mod inventory;
 pub mod landxml_read;
 pub mod license;
@@ -175,6 +178,13 @@ pub use geotiff::{
 pub use ground_classify::{
     classify_ground_csf_in_place, classify_ground_csf_no_deltas, validate_csf_params, CsfParams,
     GroundClassifyResult, ASPRS_GROUND_CLASS, MAX_CSF_GRID_NODES,
+};
+pub use ifc_export::{
+    export_ifc43, validate_ifc_output_path, IfcExportOptions, IfcExportSummary, IfcFacilityKind,
+};
+pub use ifc_step::{
+    encode_ifc_guid, escape_step_string, format_step_real, format_step_vec2, format_step_vec3,
+    ifc_guid_from_seed, StepId, StepWriter, IFC4X3_SCHEMA,
 };
 pub use inventory::{
     default_inventory_path, discover_sibling_artifacts, input_sha256_mismatches,
