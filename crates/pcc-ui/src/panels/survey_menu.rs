@@ -12,7 +12,8 @@ impl PccApp {
             || self.survey.diff.show_window
             || self.survey.corridor.show_window
             || self.survey.clearance.show_window
-            || self.survey.raster.show_window;
+            || self.survey.raster.show_window
+            || self.survey.subsample.show_window;
         ui.menu_button(
             egui::RichText::new("Survey").small().color(if active {
                 theme::ACCENT_CYAN
@@ -78,6 +79,16 @@ impl PccApp {
                     .clicked()
                 {
                     self.survey.clearance.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Subsample Cloud…")
+                    .on_hover_text(
+                        "Write a new thinned cloud with random, spatial, or voxel subsampling. The source stays unchanged.",
+                    )
+                    .clicked()
+                {
+                    self.survey.subsample.show_window = true;
                     ui.close_menu();
                 }
                 if ui

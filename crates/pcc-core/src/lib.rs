@@ -44,6 +44,8 @@ pub mod section;
 pub mod sensor_profile;
 pub mod sor;
 pub mod spatial_index;
+pub mod subsample;
+mod subsample_io;
 pub mod surface;
 pub mod surface_io;
 pub mod template_step;
@@ -228,6 +230,11 @@ pub use spatial_index::{
     quantize_chunk_points, CloudPointGpu16, SpatialChunkMeta, SpatialIndex,
     DEFAULT_SPATIAL_CHUNK_PTS, MAX_QUANTIZED_CHUNK_SPAN,
 };
+pub use subsample::{
+    point_cloud_from_subsample_points, subsample_point_cloud, SubsampleMethod, SubsamplePoint,
+    SubsampleSink, SubsampleStats, DEFAULT_SUBSAMPLE_SEED, MAX_SUBSAMPLE_COUNT,
+};
+pub use subsample_io::{subsample_las_path, subsample_loaded_cloud_to_path, SubsampleFileResult};
 pub use surface::{
     atomic_write_bytes, build_bare_earth_surface, validate_surface_output_path, write_contours_dxf,
     write_landxml_1_2, BareEarthSurface, SurfaceParams, SurfaceSummary, CONTOUR_LAYER_MAJOR,

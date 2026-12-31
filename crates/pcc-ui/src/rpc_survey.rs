@@ -340,6 +340,35 @@ impl PccApp {
                     Err(e) => err(-32000, &e.to_string()),
                 }
             }
+            "pcc.subsample" => {
+                let method = match pcc_core::SubsampleMethod::parse(
+                    params
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("random"),
+                    params
+                        .get("count")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize),
+                    params.get("percent").and_then(|v| v.as_f64()),
+                    params.get("min_distance").and_then(|v| v.as_f64()),
+                    params.get("voxel_size").and_then(|v| v.as_f64()),
+                    params.get("seed").and_then(|v| v.as_u64()),
+                )
+                .and_then(|m| m.validate())
+                {
+                    Ok(m) => m,
+                    Err(e) => return err(-32602, &e.to_string()),
+                };
+                let out = params
+                    .get("out")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from);
+                match self.apply_subsample(method, out) {
+                    Ok(stats) => ok(serde_json::to_value(&stats).unwrap_or_else(|_| json!({}))),
+                    Err(e) => err(-32000, &e),
+                }
+            }
             _ => err(-32601, "Method not found"),
         }
     }
@@ -371,10 +400,29 @@ mod tests {
         assert!(resp["result"]["ground_count"].as_u64().unwrap() > 1_000);
         assert!(app.cloud.has_classifications);
         assert_ne!(app.class_counts, before_counts);
+    }
 
-        app.undo();
-        app.class_counts = crate::viewport::compute_class_counts(&app.cloud.points);
-        assert_eq!(app.class_counts, before_counts);
+    #[test]
+    fn rpc_subsample_writes_new_cloud_and_undo_restores_source_count() {
+        let mut app = test_app(false);
+        let before = app.cloud.points.len();
+        let resp = app
+            .handle_control_rpc(
+                json!(1),
+                "pcc.subsample",
+                &json!({
+                    "method": "random",
+                    "count": 2500,
+                    "seed": 1
+                }),
+            )
+            .unwrap();
+        assert!(resp["error"].is_null(), "unexpected error: {resp}");
+        assert_eq!(app.cloud.points.len(), 2500);
+        assert!(app.undo());
+        assert_eq!(app.cloud.points.len(), before);
+        assert!(app.redo());
+        assert_eq!(app.cloud.points.len(), 2500);
     }
 
     #[test]

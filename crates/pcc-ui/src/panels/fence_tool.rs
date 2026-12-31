@@ -201,6 +201,7 @@ impl PccApp {
             feature_reviews: self.feature_reviews.clone(),
             active_feature_id: self.active_feature_id.clone(),
             fence_undo,
+            cloud_restore: None,
         }
     }
 

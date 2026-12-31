@@ -7,6 +7,8 @@ mod commands;
 mod corridor_cmd;
 mod gcp_cmd;
 mod ground_align_cmd;
+mod subsample_cmd;
+mod subsample_mcp;
 mod v12_mcp;
 mod volume_diff_cmd;
 
@@ -460,6 +462,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
             });
             if let Some(arr) = resp["result"]["tools"].as_array_mut() {
                 arr.extend(v12_mcp::v12_mcp_tool_defs());
+                arr.push(subsample_mcp::subsample_mcp_tool_def());
             }
             resp
         }
@@ -695,14 +698,18 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         )
                     }
                 }
-                other => match v12_mcp::try_handle_v12_mcp_tool(other, &args_val, port) {
-                    Some(res) => mcp_tool_result(id, res),
-                    None => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32601, "message": format!("Unknown tool: {}", name) }
-                    }),
-                },
+                other => {
+                    match v12_mcp::try_handle_v12_mcp_tool(other, &args_val, port).or_else(|| {
+                        subsample_mcp::try_handle_subsample_mcp_tool(other, &args_val, port)
+                    }) {
+                        Some(res) => mcp_tool_result(id, res),
+                        None => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("Unknown tool: {}", name) }
+                        }),
+                    }
+                }
             }
         }
         _ => json!({
@@ -794,7 +801,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_template_step"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
-        assert_eq!(tools.len(), 39);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
+        assert_eq!(tools.len(), 40);
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

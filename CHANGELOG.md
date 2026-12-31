@@ -6,6 +6,9 @@ All notable changes to PointCloudCraft are documented in this file.
 
 Reserved for follow-on v1.2 tools still in review: subsampling, XYZ/ASCII import, crop to a new cloud with a 3D box, and on-screen point-pair picking.
 
+### Added
+- **Point cloud subsampling (`pcc subsample` / `pcc_subsample` / `Survey -> Subsample Cloud…`)**: writes a new LAS/LAZ cloud and leaves the source unchanged. Methods are random by target count or percent, spatial by minimum point spacing in cloud units, and voxel grid. Classification, intensity, RGB, and GPS time are kept. LAS/LAZ/COPC inputs stream without loading the full source. The desktop action is undoable.
+
 ## [1.2.0] - Unreleased
 
 ### Added

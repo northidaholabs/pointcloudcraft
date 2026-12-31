@@ -21,6 +21,7 @@ pub(crate) mod quick_controls;
 pub(crate) mod raster_panel;
 mod review;
 mod scanner;
+pub(crate) mod subsample_panel;
 pub(crate) mod surface_panel;
 pub(crate) mod survey_menu;
 pub(crate) mod survey_state;

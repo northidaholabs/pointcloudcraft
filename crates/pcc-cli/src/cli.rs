@@ -1,6 +1,6 @@
 use crate::{
     bug_report, clearance_raster_cmd, commands, corridor_cmd, gcp_cmd, ground_align_cmd,
-    volume_diff_cmd,
+    subsample_cmd, volume_diff_cmd,
 };
 use clap::{Parser, Subcommand};
 use pcc_core::{
@@ -120,6 +120,8 @@ enum Commands {
     Raster(clearance_raster_cmd::RasterArgs),
     /// Build bare-earth TIN surface, marching-squares contours, and export LandXML 1.2 / 3D DXF
     Surface(commands::SurfaceArgs),
+    /// Write a new subsampled cloud (random, spatial, or voxel) and leave the source unchanged
+    Subsample(subsample_cmd::SubsampleArgs),
     /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
     Export(commands::ExportArgs),
     /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
@@ -193,6 +195,7 @@ pub(crate) fn run(
         Commands::Clearance(args) => clearance_raster_cmd::run_clearance_cmd(args)?,
         Commands::Raster(args) => clearance_raster_cmd::run_raster_cmd(args)?,
         Commands::Surface(args) => commands::run_surface_cmd(args)?,
+        Commands::Subsample(args) => subsample_cmd::run_subsample_cmd(args)?,
         Commands::Export(args) => commands::run_export_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
         Commands::Mcp => run_mcp_stdio()?,

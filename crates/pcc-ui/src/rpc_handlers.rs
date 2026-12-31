@@ -1808,6 +1808,7 @@ mod tests {
             qa_flags: app.qa_queue.flags.clone(),
             active_feature_id: None,
             fence_undo: None,
+            cloud_restore: None,
         });
         let bad_load = app
             .handle_control_rpc(
