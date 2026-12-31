@@ -7,10 +7,10 @@ use crate::workspace::UndoSnapshot;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    default_undo_budget_bytes, enforce_tier2_undo_budget, merge_clouds, next_cloud_id,
-    parse_matrix4x4_file, parse_matrix4x4_str, point_buffer_bytes, transform_cloud,
-    validate_cloud_name, write_transform_matrix4x4, MergeOptions, MergeResult, PointCloud,
-    SceneCloudSummary, TransformOptions, TransformResult, MAX_SCENE_CLOUDS,
+    default_undo_budget_bytes, enforce_tier2_undo_budget, merge_clouds, parse_matrix4x4_file,
+    parse_matrix4x4_str, point_buffer_bytes, transform_cloud, write_transform_matrix4x4,
+    MergeOptions, MergeResult, PointCloud, SceneCloud, SceneCloudSummary, SceneTree,
+    TransformOptions, TransformResult, MAX_SCENE_CLOUDS,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -64,6 +64,9 @@ fn collect_snapshot_buffers(snap: &UndoSnapshot) -> Vec<(usize, usize)> {
                 point_buffer_bytes(ent.cloud.points.len()),
             ));
         }
+        if let Some(sel) = &edit.selection {
+            out.push((sel.as_ptr() as usize, sel.len()));
+        }
     }
     if let Some(rest) = &snap.cloud_restore {
         out.push((
@@ -101,41 +104,52 @@ impl PccApp {
         }
     }
 
-    pub(crate) fn scene_list_summaries(&self) -> Vec<SceneCloudSummary> {
-        let mut out = Vec::with_capacity(self.crop.scene.len() + 1);
-        out.push(SceneCloudSummary {
+    fn snapshot_scene_tree(&self) -> SceneTree {
+        let mut clouds = Vec::with_capacity(self.crop.scene.len() + 1);
+        clouds.push(SceneCloud {
             id: self.cloud.id,
-            name: self.cloud.name.clone(),
-            point_count: self.cloud.points.len(),
             visible: self.crop.active_visible,
-            active: true,
-            origin_world: self.cloud.origin_world.to_array(),
-            crs_label: self.cloud.crs.label.clone(),
-            crs_units: self.cloud.crs.units.clone(),
-            source_path: self
-                .cloud
-                .source_path
-                .as_ref()
-                .map(|p| p.display().to_string()),
+            cloud: self.cloud.clone(),
         });
         for ent in &self.crop.scene {
-            out.push(SceneCloudSummary {
+            clouds.push(SceneCloud {
                 id: ent.id,
-                name: ent.cloud.name.clone(),
-                point_count: ent.cloud.points.len(),
                 visible: ent.visible,
-                active: false,
-                origin_world: ent.cloud.origin_world.to_array(),
-                crs_label: ent.cloud.crs.label.clone(),
-                crs_units: ent.cloud.crs.units.clone(),
-                source_path: ent
-                    .cloud
-                    .source_path
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
+                cloud: ent.cloud.clone(),
             });
         }
-        out
+        SceneTree::from_parts(clouds, self.cloud.id)
+    }
+
+    fn apply_scene_tree(&mut self, tree: SceneTree, activate_changed: bool) {
+        let (clouds, active_id) = tree.into_parts();
+        let prev_active_id = self.cloud.id;
+        let mut next_active: Option<SceneCloud> = None;
+        let mut stashed = Vec::with_capacity(clouds.len().saturating_sub(1));
+        for sc in clouds {
+            if sc.id == active_id && next_active.is_none() {
+                next_active = Some(sc);
+            } else {
+                stashed.push(SceneCloudEntity {
+                    id: sc.id,
+                    visible: sc.visible,
+                    cloud: sc.cloud,
+                });
+            }
+        }
+        self.crop.scene = stashed;
+        if let Some(act) = next_active {
+            self.crop.active_visible = act.visible;
+            if activate_changed && act.id != prev_active_id {
+                self.activate_cloud_entity(act.cloud);
+            } else {
+                self.cloud = act.cloud;
+            }
+        }
+    }
+
+    pub(crate) fn scene_list_summaries(&self) -> Vec<SceneCloudSummary> {
+        self.snapshot_scene_tree().list_summaries()
     }
 
     pub(crate) fn scene_cloud_by_id(&self, id: u64) -> Option<&PointCloud> {
@@ -151,34 +165,33 @@ impl PccApp {
     }
 
     pub(crate) fn scene_select_cloud(&mut self, id: u64) -> Result<(), String> {
-        self.activate_scene_cloud(id)
+        let mut tree = self.snapshot_scene_tree();
+        tree.select(id).map_err(|e| e.to_string())?;
+        self.apply_scene_tree(tree, true);
+        self.status_msg = format!(
+            "Active cloud: {} ({} pts)",
+            self.cloud.name,
+            self.cloud.points.len()
+        );
+        Ok(())
     }
 
     pub(crate) fn scene_rename_cloud(&mut self, id: u64, name: String) -> Result<String, String> {
-        let clean = validate_cloud_name(&name).map_err(|e| e.to_string())?;
-        if self.cloud.id == id {
-            self.cloud.name = clean.clone();
-            self.status_msg = format!("Renamed active cloud to {clean}");
-            return Ok(clean);
-        }
-        let Some(ent) = self.crop.scene.iter_mut().find(|e| e.id == id) else {
-            return Err(format!("Scene cloud {id} not found"));
-        };
-        ent.cloud.name = clean.clone();
+        let mut tree = self.snapshot_scene_tree();
+        let clean = tree.rename(id, name).map_err(|e| e.to_string())?;
+        self.apply_scene_tree(tree, false);
         self.status_msg = format!("Renamed cloud {id} to {clean}");
         Ok(clean)
     }
 
     pub(crate) fn scene_set_visibility(&mut self, id: u64, visible: bool) -> Result<(), String> {
-        if self.cloud.id == id {
-            self.crop.active_visible = visible;
+        let mut tree = self.snapshot_scene_tree();
+        tree.set_visibility(id, visible)
+            .map_err(|e| e.to_string())?;
+        self.apply_scene_tree(tree, false);
+        if id == self.cloud.id {
             self.refresh_lines();
-            return Ok(());
         }
-        let Some(ent) = self.crop.scene.iter_mut().find(|e| e.id == id) else {
-            return Err(format!("Scene cloud {id} not found"));
-        };
-        ent.visible = visible;
         Ok(())
     }
 
@@ -187,51 +200,20 @@ impl PccApp {
         id: u64,
         new_name: Option<String>,
     ) -> Result<u64, String> {
-        if self.scene_cloud_count() >= MAX_SCENE_CLOUDS {
-            return Err(format!(
-                "Scene cloud limit reached ({MAX_SCENE_CLOUDS}); delete a cloud first"
-            ));
-        }
-        let (src_cloud, src_vis) = if self.cloud.id == id {
-            (self.cloud.clone(), self.crop.active_visible)
-        } else if let Some(ent) = self.crop.scene.iter().find(|e| e.id == id) {
-            (ent.cloud.clone(), ent.visible)
-        } else {
-            return Err(format!("Scene cloud {id} not found"));
-        };
         let before = self.snapshot_cloud_edit();
-        let mut cloned = src_cloud;
-        cloned.id = next_cloud_id();
-        cloned.name = match new_name {
-            Some(n) => validate_cloud_name(&n).map_err(|e| e.to_string())?,
-            None => format!("{} (copy)", cloned.name),
-        };
-        let new_id = cloned.id;
-        self.crop.scene.push(SceneCloudEntity {
-            id: new_id,
-            visible: src_vis,
-            cloud: cloned,
-        });
+        let mut tree = self.snapshot_scene_tree();
+        let new_id = tree.clone_cloud(id, new_name).map_err(|e| e.to_string())?;
+        self.apply_scene_tree(tree, false);
         self.push_cloud_undo(before);
         self.status_msg = format!("Cloned scene cloud -> id {new_id}");
         Ok(new_id)
     }
 
     pub(crate) fn scene_delete_cloud(&mut self, id: u64) -> Result<(), String> {
-        if self.crop.scene.is_empty() {
-            return Err("Cannot delete the last remaining scene cloud".into());
-        }
         let before = self.snapshot_cloud_edit();
-        if self.cloud.id == id {
-            let next = self.crop.scene.remove(0);
-            self.crop.active_visible = next.visible;
-            self.activate_cloud_entity(next.cloud);
-        } else {
-            let Some(idx) = self.crop.scene.iter().position(|e| e.id == id) else {
-                return Err(format!("Scene cloud {id} not found"));
-            };
-            self.crop.scene.remove(idx);
-        }
+        let mut tree = self.snapshot_scene_tree();
+        tree.delete(id).map_err(|e| e.to_string())?;
+        self.apply_scene_tree(tree, true);
         self.crop.scene_ui.merge_selected.remove(&id);
         self.push_cloud_undo(before);
         self.status_msg = format!("Deleted scene cloud {id}");
@@ -245,6 +227,11 @@ impl PccApp {
     ) -> Result<(u64, MergeResult), String> {
         if self.loading.is_some() {
             return Err("Cannot merge while a point cloud is loading".into());
+        }
+        if self.scene_cloud_count() >= MAX_SCENE_CLOUDS {
+            return Err(format!(
+                "Scene cloud limit reached ({MAX_SCENE_CLOUDS}); delete a cloud before merging"
+            ));
         }
         if ids.len() < 2 {
             return Err("Select at least 2 scene clouds to merge".into());
@@ -265,18 +252,9 @@ impl PccApp {
         drop(refs);
         let new_id = merged.id;
         let before = self.snapshot_cloud_edit();
-        if self.crop.scene.len() >= MAX_SCENE_CLOUDS {
-            return Err(format!(
-                "Scene cloud limit reached ({MAX_SCENE_CLOUDS}); delete a cloud before merging"
-            ));
-        }
-        self.crop.scene.push(SceneCloudEntity {
-            id: self.cloud.id,
-            visible: self.crop.active_visible,
-            cloud: self.cloud.clone(),
-        });
-        self.crop.active_visible = true;
-        self.activate_cloud_entity(merged);
+        let mut tree = self.snapshot_scene_tree();
+        tree.add(merged, true).map_err(|e| e.to_string())?;
+        self.apply_scene_tree(tree, true);
         self.push_cloud_undo(before);
         self.status_msg = format!(
             "Merged {} clouds -> {} ({} pts)",
@@ -621,5 +599,46 @@ mod tests {
             assert_eq!(app.cloud.points[idx].rgba, before_pts[idx].rgba);
             assert_eq!(app.cloud.points[idx].packed_ic, before_pts[idx].packed_ic);
         }
+    }
+
+    #[test]
+    fn scene_merge_at_max_32_clouds_errors() {
+        let mut app = test_app(false);
+        let base_id = app.cloud.id;
+        let mut second_id = base_id;
+        for i in 1..MAX_SCENE_CLOUDS {
+            let id = app
+                .scene_clone_cloud(base_id, Some(format!("c_{i}")))
+                .unwrap();
+            second_id = id;
+        }
+        assert_eq!(app.scene_cloud_count(), MAX_SCENE_CLOUDS);
+        let err = app
+            .scene_merge_clouds(&[base_id, second_id], MergeOptions::default())
+            .expect_err("merging at MAX_SCENE_CLOUDS must fail instead of producing 33");
+        assert!(err.contains("limit"), "unexpected error: {err}");
+        assert_eq!(app.scene_cloud_count(), MAX_SCENE_CLOUDS);
+    }
+
+    #[test]
+    fn undo_selection_mask_counted_and_budget_capped_on_repeated_edits() {
+        let mut app = test_app(false);
+        let base_id = app.cloud.id;
+        app.crop.selection = Some(vec![true; 4096]);
+        let snap = app.snapshot_cloud_edit();
+        let mut with_edit = app.capture_undo_snapshot(None);
+        with_edit.cloud_edit_undo = Some(snap);
+        let bufs = collect_snapshot_buffers(&with_edit);
+        assert!(bufs.iter().any(|&(_, len)| len == 4096));
+
+        for _ in 0..(crate::workspace::MAX_UNDO_HISTORY + 12) {
+            let cid = app.scene_clone_cloud(base_id, None).unwrap();
+            app.scene_delete_cloud(cid).unwrap();
+        }
+        assert!(app.undo_stack.len() <= crate::workspace::MAX_UNDO_HISTORY);
+        assert!(app.undo());
+        assert!(
+            app.undo_stack.len() + app.redo_stack.len() <= crate::workspace::MAX_UNDO_HISTORY + 1
+        );
     }
 }

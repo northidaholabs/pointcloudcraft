@@ -439,6 +439,10 @@ pub fn stream_merge_las_files(
         exported_point_count: Some(total_written as usize),
         export_scope: Some("stream_merge".into()),
         input_tiles: tile_inputs.clone(),
+        merge_scale: Some(out_scale),
+        merge_offset: Some(out_offset),
+        exact_grid_preserved: Some(exact_grid_preserved),
+        warnings: warnings.clone(),
         ..ExportReceiptMeta::default()
     };
     write_export_receipt_with_meta(&dummy_cloud, out_path, &qa, &receipt_path, &meta)?;
@@ -459,7 +463,7 @@ pub fn stream_merge_las_files(
 /// Export an in-memory transformed cloud atomically to `.las`/`.laz` + `receipt.json`.
 pub fn write_transformed_las_laz(
     cloud: &PointCloud,
-    _result: &TransformResult,
+    result: &TransformResult,
     out_path: &Path,
 ) -> Result<(PathBuf, String)> {
     let fmt = infer_las_format(out_path)?;
@@ -471,6 +475,8 @@ pub fn write_transformed_las_laz(
         format: Some(fmt),
         exported_point_count: Some(count),
         export_scope: Some("affine_transform".into()),
+        worst_case_f32_error_m: Some(result.worst_case_f32_error_m),
+        warnings: result.warnings.clone(),
         ..ExportReceiptMeta::default()
     };
     write_export_receipt_with_meta(cloud, out_path, &qa, &receipt_path, &meta)?;
@@ -695,7 +701,73 @@ mod tests {
             &[[5_000_001.0, 2.0, 3.0]],
             Some("PROJCS[\"UTM11\",AUTHORITY[\"EPSG\",\"26911\"]]"),
         );
-        assert!(stream_merge_las_files(&[a, c], &out, StreamMergeOptions::default()).is_err());
+        assert!(stream_merge_las_files(
+            &[a.clone(), c.clone()],
+            &out,
+            StreamMergeOptions::default()
+        )
+        .is_err());
+
+        // With explicit overrides, receipts must persist warnings and grid metadata.
+        let rep = stream_merge_las_files(
+            &[a, c],
+            &out,
+            StreamMergeOptions {
+                allow_mixed_crs: false,
+                allow_coarse_scale: true,
+            },
+        )
+        .unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep.receipt_path).unwrap()).unwrap();
+        assert_eq!(rec["exact_grid_preserved"], false);
+        assert!(rec["merge_scale"].is_array());
+        assert!(rec["merge_offset"].is_array());
+        assert!(rec["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").starts_with("coarse_las_scale")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transform_receipt_records_coarse_origin_bound_and_warning() {
+        let dir = std::env::temp_dir().join(format!("pcc_xform_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.las");
+        let out = dir.join("out.las");
+        write_test_las(
+            &src,
+            [0.001, 0.001, 0.001],
+            [0.0, 0.0, 0.0],
+            &[[-1_000.0, 0.0, 0.0], [1_000.0, 0.0, 0.0]],
+            None,
+        );
+        let cloud = PointCloud::from_las_path(&src).unwrap();
+        let scale10 = [
+            [10.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (xformed, res) = crate::transform_cloud(
+            &cloud,
+            &scale10,
+            crate::TransformOptions {
+                allow_coarse_origin: true,
+            },
+        )
+        .unwrap();
+        let (rec_path, _) = write_transformed_las_laz(&xformed, &res, &out).unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+        assert!(rec["worst_case_f32_error_m"].as_f64().unwrap() > 0.0);
+        assert!(rec["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .starts_with("transform_extent_exceeds_1mm_precision")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

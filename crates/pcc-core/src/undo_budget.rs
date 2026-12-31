@@ -125,6 +125,20 @@ pub fn enforce_tier2_undo_budget<T>(
     let mut dropped_newest = false;
     let mut warning = None;
 
+    // Check if the newest undo entry alone exceeds budget BEFORE evicting any valid history.
+    if let Some(newest) = undo.last() {
+        let newest_bytes = unique_retained_bytes(live_ptrs, extract_buffers(newest));
+        if newest_bytes > budget_bytes {
+            undo.pop();
+            dropped_newest = true;
+            warning = Some(format!(
+                "Undo skipped: snapshot requires {:.1} MiB, exceeding undo budget {:.1} MiB (set PCC_UNDO_BUDGET_MB to raise).",
+                newest_bytes as f64 / (1024.0 * 1024.0),
+                budget_bytes as f64 / (1024.0 * 1024.0),
+            ));
+        }
+    }
+
     let mut retained = measure_stacks(live_ptrs, undo, redo, &extract_buffers);
     while retained > budget_bytes {
         if undo.len() > 1 {
@@ -135,19 +149,10 @@ pub fn enforce_tier2_undo_budget<T>(
             redo.remove(0);
             evicted_redo += 1;
             retained = measure_stacks(live_ptrs, undo, redo, &extract_buffers);
-        } else if let Some(only) = undo.last() {
-            let entry_bytes = unique_retained_bytes(live_ptrs, extract_buffers(only));
-            if entry_bytes > budget_bytes {
-                undo.pop();
-                dropped_newest = true;
-                warning = Some(format!(
-                    "Undo skipped: snapshot requires {:.1} MiB, exceeding undo budget {:.1} MiB (set PCC_UNDO_BUDGET_MB to raise).",
-                    entry_bytes as f64 / (1024.0 * 1024.0),
-                    budget_bytes as f64 / (1024.0 * 1024.0),
-                ));
-                retained = 0;
-            }
-            break;
+        } else if undo.len() == 1 {
+            undo.pop();
+            evicted_undo += 1;
+            retained = measure_stacks(live_ptrs, undo, redo, &extract_buffers);
         } else {
             break;
         }
@@ -209,6 +214,16 @@ mod tests {
         assert!(rep2.warning.is_some());
         assert!(big_undo.is_empty());
         assert_eq!(rep2.retained_bytes_after, 0);
+
+        // [small, small, huge] must drop only huge and keep both small entries intact.
+        let mut mixed = vec![(1usize, 300usize), (2, 300), (3, 2048)];
+        let mut mixed_redo = Vec::new();
+        let rep3 =
+            enforce_tier2_undo_budget(1024, &live, &mut mixed, &mut mixed_redo, |e| vec![*e]);
+        assert!(rep3.dropped_newest);
+        assert_eq!(rep3.evicted_undo, 0);
+        assert_eq!(mixed, vec![(1, 300), (2, 300)]);
+        assert_eq!(rep3.retained_bytes_after, 600);
     }
 
     #[test]

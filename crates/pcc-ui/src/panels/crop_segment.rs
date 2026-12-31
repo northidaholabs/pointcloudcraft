@@ -221,6 +221,9 @@ impl PccApp {
         let mut snap = self.capture_undo_snapshot(None);
         snap.cloud_edit_undo = Some(before);
         self.undo_stack.push(snap);
+        if self.undo_stack.len() > crate::workspace::MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
         self.redo_stack.clear();
         self.enforce_app_undo_budget();
     }
@@ -239,25 +242,6 @@ impl PccApp {
         self.invalidate_spatial_index();
         self.schedule_spatial_index_build();
         self.refresh_lines();
-    }
-
-    pub(crate) fn activate_scene_cloud(&mut self, id: u64) -> Result<(), String> {
-        if id == self.cloud.id {
-            return Ok(());
-        }
-        let Some(idx) = self.crop.scene.iter().position(|e| e.id == id) else {
-            return Err("Scene cloud not found".into());
-        };
-        let ent = self.crop.scene.remove(idx);
-        self.stash_active_cloud();
-        self.crop.active_visible = ent.visible;
-        self.activate_cloud_entity(ent.cloud);
-        self.status_msg = format!(
-            "Active cloud: {} ({} pts)",
-            self.cloud.name,
-            self.cloud.points.len()
-        );
-        Ok(())
     }
 
     fn add_extracted_cloud(&mut self, extracted: PointCloud, activate: bool) {
@@ -738,7 +722,7 @@ mod tests {
         assert_eq!(app.cloud.points.len(), n);
         assert_eq!(app.scene_cloud_count(), 2);
         let source_id = app.crop.scene[0].id;
-        app.activate_scene_cloud(source_id).unwrap();
+        app.scene_select_cloud(source_id).unwrap();
         assert_eq!(app.cloud.points.len(), source_n);
 
         let cut_n = app
@@ -748,7 +732,7 @@ mod tests {
         assert!(app.undo());
         if app.cloud.points.len() != source_n {
             let source_id = app.crop.scene[0].id;
-            app.activate_scene_cloud(source_id).unwrap();
+            app.scene_select_cloud(source_id).unwrap();
         }
         assert_eq!(app.cloud.points.len(), source_n);
 

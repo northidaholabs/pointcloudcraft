@@ -280,6 +280,16 @@ pub struct ExportReceiptMeta {
     pub gcp_summary: Option<crate::GcpSummary>,
     /// Optional registration/datum-shift provenance override (defaults to `cloud.registration`).
     pub registration: Option<crate::RegistrationProvenance>,
+    /// Reconciled LAS scale when emitted by streaming merge.
+    pub merge_scale: Option<[f64; 3]>,
+    /// Reconciled LAS offset when emitted by streaming merge.
+    pub merge_offset: Option<[f64; 3]>,
+    /// True when streaming merge preserved identical input scale/offset without re-quantization.
+    pub exact_grid_preserved: Option<bool>,
+    /// Worst-case IEEE-754 `f32` quantization error bound (meters) for transforms/merges.
+    pub worst_case_f32_error_m: Option<f64>,
+    /// Structured warnings (e.g., `mixed_crs_override`, `coarse_las_scale`, coarse origin).
+    pub warnings: Vec<String>,
 }
 
 /// Return the canonical `export_scope` label for a LAS/LAZ point cloud export.
@@ -347,6 +357,11 @@ pub fn write_export_receipt_with_meta(
     if meta.registration.is_some() {
         receipt.registration = meta.registration.clone();
     }
+    receipt.merge_scale = meta.merge_scale;
+    receipt.merge_offset = meta.merge_offset;
+    receipt.exact_grid_preserved = meta.exact_grid_preserved;
+    receipt.worst_case_f32_error_m = meta.worst_case_f32_error_m;
+    receipt.warnings = meta.warnings.clone();
     receipt.write_json_atomic(receipt_path)?;
     Ok(receipt)
 }

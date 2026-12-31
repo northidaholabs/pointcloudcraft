@@ -67,6 +67,14 @@ impl SceneTree {
         }
     }
 
+    pub fn from_parts(clouds: Vec<SceneCloud>, active_id: u64) -> Self {
+        Self { clouds, active_id }
+    }
+
+    pub fn into_parts(self) -> (Vec<SceneCloud>, u64) {
+        (self.clouds, self.active_id)
+    }
+
     pub fn len(&self) -> usize {
         self.clouds.len()
     }
