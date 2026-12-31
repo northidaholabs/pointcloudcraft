@@ -96,7 +96,7 @@ impl PccApp {
             .resizable(true)
             .default_width(640.0)
             .show(ctx, |ui| {
-                ui.label("Assign each column before loading. Extra columns stay unused because PCC stores XYZ, RGB, intensity, and classification.");
+                ui.label("Assign each column before loading. PointCloudCraft keeps only XYZ, RGB, intensity and classification, so other columns are skipped.");
                 ui.horizontal(|ui| {
                     ui.label("Delimiter");
                     egui::ComboBox::from_id_salt("ascii_delim")

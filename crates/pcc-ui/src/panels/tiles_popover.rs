@@ -10,7 +10,7 @@ impl PccApp {
         if ui
             .add_enabled(!busy, theme::pill_button("+ Tiles", false))
             .on_hover_text(
-                "Append one or more .las/.laz/.ply/.tzf/.e57/.xyz/.txt/.csv/.asc/.pts tiles into shared f64 origin",
+                "Append one or more .las/.laz/.ply/.tzf/.xyz/.txt/.csv/.asc/.pts tiles into shared f64 origin",
             )
             .clicked()
         {

@@ -383,7 +383,7 @@ impl PccApp {
                     painter.text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Drop a point cloud (.las, .laz, .ply, .e57, .xyz, .csv, .pts) to load",
+                        "Drop a point cloud file here to load it",
                         egui::FontId::proportional(20.0),
                         theme::TEXT_PRIMARY,
                     );
