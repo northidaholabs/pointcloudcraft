@@ -2,8 +2,7 @@
 //! (`dz`, bias, `std_dz`, `RMSE_Z`, `NSSDA 95%`), and atomic CSV/JSON report export.
 //!
 //! All check-shot comparisons are performed in full `f64` world coordinates relative to
-//! `PointCloud::origin_world`. Outputs are drafting/triage aids for licensed PLS review —
-//! never a sealed survey or certified audit.
+//! `PointCloud::origin_world`.
 
 pub use crate::gcp_export::{write_gcp_report_csv, write_gcp_report_json};
 use crate::{PccError, PointCloud, Result};
@@ -16,9 +15,6 @@ pub const MAX_GCP_SEARCH_RADIUS: f64 = 25.0;
 pub const DEFAULT_GCP_SEARCH_RADIUS: f64 = 0.5;
 pub const DEFAULT_GCP_TOLERANCE: f64 = 0.05;
 pub const NSSDA_Z_95_FACTOR: f64 = 1.96;
-
-pub const GCP_DISCLAIMER: &str =
-    "Check-shot residual report is a QA triage aid for licensed PLS review — not a sealed survey.";
 
 pub const GCP_ERR_EMPTY_PATH: &str = "GCP path cannot be empty";
 pub const GCP_ERR_CONTROL_CHARS: &str = "GCP path contains invalid control characters";
@@ -154,7 +150,6 @@ pub struct GcpReport {
     pub tolerance: f64,
     pub summary: GcpSummary,
     pub residuals: Vec<GcpResidual>,
-    pub disclaimer: String,
 }
 
 impl GcpReport {
@@ -577,7 +572,6 @@ pub fn evaluate_gcps_with_tolerance(
                 ..GcpSummary::empty(0, safe_tol)
             },
             residuals: Vec::new(),
-            disclaimer: GCP_DISCLAIMER.into(),
         };
     }
 
@@ -729,7 +723,6 @@ pub fn evaluate_gcps_with_tolerance(
         tolerance: safe_tol,
         summary,
         residuals,
-        disclaimer: GCP_DISCLAIMER.into(),
     }
 }
 
@@ -925,6 +918,7 @@ mod tests {
         assert_eq!(json_val["summary"]["matched"], 0);
         assert_eq!(json_val["summary"]["class_mask"], u32::MAX);
         assert!((json_val["summary"]["search_radius"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!(json_val.get("disclaimer").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

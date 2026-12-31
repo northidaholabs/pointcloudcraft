@@ -4,7 +4,7 @@ use crate::panels::gcp_panel::GCP_LOADING_BLOCK_MSG;
 use crate::PccApp;
 use pcc_core::{
     validate_gcp_params, GcpCoordOrder, DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE,
-    GCP_DISCLAIMER, GCP_ERR_EMPTY_PATH, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
+    GCP_ERR_EMPTY_PATH, GCP_ERR_INVALID_RADIUS, GCP_ERR_INVALID_TOLERANCE,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -82,7 +82,6 @@ impl PccApp {
                     "tolerance": tolerance,
                     "summary": report.summary,
                     "residuals": report.residuals,
-                    "disclaimer": GCP_DISCLAIMER,
                 }))
             }
             Err(msg) => err(-32602, &msg),
@@ -168,6 +167,7 @@ mod tests {
             .unwrap();
         assert!(resp["error"].is_null(), "unexpected error: {}", resp);
         assert_eq!(resp["result"]["loaded"], true);
+        assert!(resp["result"].get("disclaimer").is_none());
         assert_eq!(resp["result"]["summary"]["count"], 1);
         assert_eq!(resp["result"]["summary"]["class_mask"], u32::MAX);
         assert!((resp["result"]["summary"]["search_radius"].as_f64().unwrap() - 2.0).abs() < 1e-9);

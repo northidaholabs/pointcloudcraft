@@ -779,7 +779,7 @@ where
         gpkg_path: classified.gpkg_path,
         csv_path: classified.csv_path,
         message: format!(
-            "{} completed (job {}) on {} — drafting aid ready for licensed QA review",
+            "{} completed (job {}) on {}",
             workflow.display_name(),
             job_id,
             if is_local {

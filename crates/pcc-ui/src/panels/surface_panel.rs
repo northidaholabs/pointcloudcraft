@@ -3,7 +3,7 @@ use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
     build_bare_earth_surface, validate_surface_output_path, write_contours_dxf, write_landxml_1_2,
-    BareEarthSurface, SurfaceParams, SURFACE_DISCLAIMER,
+    BareEarthSurface, SurfaceParams,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -338,13 +338,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(SURFACE_DISCLAIMER)
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         self.surface.show_window = open && self.surface.show_window;

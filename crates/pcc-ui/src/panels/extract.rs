@@ -136,13 +136,6 @@ impl PccApp {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "Drafting aid for licensed QA review — not a sealed survey.",
-                        )
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(theme::pill_button("Connect AI Agent (MCP)", false))

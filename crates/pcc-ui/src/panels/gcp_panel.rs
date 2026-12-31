@@ -8,8 +8,7 @@ use eframe::egui;
 use pcc_core::{
     evaluate_gcps_with_tolerance, parse_gcp_csv, sha256_file, validate_gcp_params,
     write_gcp_report_csv, write_gcp_report_json, GcpCoordOrder, GcpPoint, GcpReport,
-    DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE, GCP_DISCLAIMER, MAX_GCP_SEARCH_RADIUS,
-    MIN_GCP_SEARCH_RADIUS,
+    DEFAULT_GCP_SEARCH_RADIUS, DEFAULT_GCP_TOLERANCE, MAX_GCP_SEARCH_RADIUS, MIN_GCP_SEARCH_RADIUS,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -758,12 +757,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                ui.label(
-                    egui::RichText::new(GCP_DISCLAIMER)
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         if close_requested {

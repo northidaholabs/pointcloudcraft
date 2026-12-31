@@ -1,6 +1,4 @@
-use crate::surface::{
-    BareEarthSurface, SURFACE_DISCLAIMER, SURFACE_ERR_EMPTY_SURFACE, SURFACE_ERR_INVALID_OUT_PATH,
-};
+use crate::surface::{BareEarthSurface, SURFACE_ERR_EMPTY_SURFACE, SURFACE_ERR_INVALID_OUT_PATH};
 use crate::{CrsInfo, PccError, Result};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -263,8 +261,7 @@ pub fn write_landxml_1_2(surface: &BareEarthSurface, crs: &CrsInfo, out_path: &P
         xml.push_str("/>\n");
     }
     xml.push_str(&format!(
-        "  <Application name=\"PointCloudCraft\" manufacturer=\"North Idaho Labs\" desc=\"{}\" version=\"{}\"/>\n",
-        xml_escape(SURFACE_DISCLAIMER),
+        "  <Application name=\"PointCloudCraft\" manufacturer=\"North Idaho Labs\" version=\"{}\"/>\n",
         xml_escape(env!("CARGO_PKG_VERSION"))
     ));
     xml.push_str("  <Surfaces>\n");

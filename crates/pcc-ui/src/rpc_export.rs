@@ -47,8 +47,7 @@ fn build_rpc_export_response(
                 "path": path_str,
                 "receipt_path": receipt_path.display().to_string(),
                 "output_sha256": receipt.output_sha256,
-                "count": count,
-                "disclaimer": "Drafting aid for licensed PLS review — not a sealed survey."
+                "count": count
             }
         }),
         Err(e) => rpc_err_json(id, -32000, e),
@@ -418,6 +417,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(laz_resp["result"]["exported"], true);
+        assert!(laz_resp["result"].get("disclaimer").is_none());
         assert!(laz_resp["result"]["count"].as_u64().unwrap() > 0);
         let laz_rec = PathBuf::from(laz_resp["result"]["receipt_path"].as_str().unwrap());
         assert_eq!(laz_rec, receipt_path_for_export(&laz_out));
