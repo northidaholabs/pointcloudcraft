@@ -8,6 +8,7 @@ use crate::landxml_read::extract_xml_attr;
 use crate::{DxfDocument, PccError, Result, SectionAlignment};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Curved corridor alignment polyline with cumulative arc-length stations in `f64` world space.
@@ -309,11 +310,69 @@ fn find_child_body<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(xml[gt + 1..end].trim())
 }
 
+fn find_child_open_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open_pat = format!("<{tag}");
+    let start_rel = xml.find(&open_pat)?;
+    let gt = xml[start_rel..].find('>')? + start_rel;
+    Some(xml[start_rel + 1..gt].trim())
+}
+
+fn parse_cgpoint_map(xml: &str) -> HashMap<String, [f64; 3]> {
+    let mut map = HashMap::new();
+    let mut pos = 0usize;
+    while let Some(rel_lt) = xml[pos..]
+        .find("<CgPoint ")
+        .or_else(|| xml[pos..].find("<CgPoint>"))
+    {
+        let lt = pos + rel_lt;
+        let Some(rel_gt) = xml[lt..].find('>') else {
+            break;
+        };
+        let gt = lt + rel_gt;
+        let tag = xml[lt + 1..gt].trim();
+        pos = gt + 1;
+        if tag.ends_with('/') {
+            continue;
+        }
+        let Some(rel_end) = xml[pos..].find("</CgPoint>") else {
+            break;
+        };
+        let body = xml[pos..pos + rel_end].trim();
+        pos += rel_end + 10;
+        let Some(pt) = parse_ne_pair(body) else {
+            continue;
+        };
+        if let Some(name) = extract_xml_attr(tag, "name") {
+            map.insert(name.trim().to_string(), pt);
+        }
+        if let Some(oid) = extract_xml_attr(tag, "oID") {
+            map.entry(oid.trim().to_string()).or_insert(pt);
+        }
+    }
+    map
+}
+
+fn resolve_geom_point(
+    elem: &str,
+    tag: &str,
+    cgpoints: &HashMap<String, [f64; 3]>,
+) -> Option<[f64; 3]> {
+    if let Some(body) = find_child_body(elem, tag) {
+        if let Some(pt) = parse_ne_pair(body) {
+            return Some(pt);
+        }
+    }
+    let open = find_child_open_tag(elem, tag)?;
+    let pref = extract_xml_attr(open, "pntRef")?;
+    cgpoints.get(pref.trim()).copied()
+}
+
 fn discretize_curve(
     start: [f64; 3],
     end: [f64; 3],
     center: [f64; 3],
     clockwise: bool,
+    declared_len: Option<f64>,
 ) -> Vec<[f64; 3]> {
     let r = (start[0] - center[0]).hypot(start[1] - center[1]);
     if r < 1e-4 {
@@ -321,16 +380,27 @@ fn discretize_curve(
     }
     let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
     let a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
-    let mut sweep = a1 - a0;
-    if clockwise {
-        while sweep >= 0.0 {
-            sweep -= std::f64::consts::TAU;
-        }
-    } else {
-        while sweep <= 0.0 {
-            sweep += std::f64::consts::TAU;
-        }
+    let mut ccw = a1 - a0;
+    while ccw <= 0.0 {
+        ccw += std::f64::consts::TAU;
     }
+    let mut cw = a1 - a0;
+    while cw >= 0.0 {
+        cw -= std::f64::consts::TAU;
+    }
+    let sweep = if let Some(len) = declared_len.filter(|v| v.is_finite() && *v > 0.0) {
+        let ccw_err = (ccw * r - len).abs();
+        let cw_err = (cw.abs() * r - len).abs();
+        if cw_err < ccw_err {
+            cw
+        } else {
+            ccw
+        }
+    } else if clockwise {
+        cw
+    } else {
+        ccw
+    };
     let arc_len = sweep.abs() * r;
     let steps = (arc_len / 1.0).ceil().clamp(6.0, 256.0) as usize;
     let mut out = Vec::with_capacity(steps);
@@ -435,6 +505,7 @@ pub fn parse_landxml_alignment_str(xml: &str) -> Result<CorridorAlignment> {
         .map(|o| align_gt + o)
         .unwrap_or(xml.len());
     let body = &xml[align_gt + 1..align_end];
+    let cgpoints = parse_cgpoint_map(xml);
 
     let mut verts: Vec<[f64; 3]> = Vec::new();
     let mut pos = 0usize;
@@ -460,10 +531,10 @@ pub fn parse_landxml_alignment_str(xml: &str) -> Result<CorridorAlignment> {
         let elem = &body[pos..pos + rel_end];
         pos += rel_end + close.len();
 
-        let Some(start) = find_child_body(elem, "Start").and_then(parse_ne_pair) else {
+        let Some(start) = resolve_geom_point(elem, "Start", &cgpoints) else {
             continue;
         };
-        let Some(end) = find_child_body(elem, "End").and_then(parse_ne_pair) else {
+        let Some(end) = resolve_geom_point(elem, "End", &cgpoints) else {
             continue;
         };
         if verts.is_empty() {
@@ -473,8 +544,10 @@ pub fn parse_landxml_alignment_str(xml: &str) -> Result<CorridorAlignment> {
             "Line" => verts.push(end),
             "Curve" => {
                 let cw = extract_xml_attr(tag, "rot").is_some_and(|r| r.eq_ignore_ascii_case("cw"));
-                if let Some(center) = find_child_body(elem, "Center").and_then(parse_ne_pair) {
-                    verts.extend(discretize_curve(start, end, center, cw));
+                let declared_len =
+                    extract_xml_attr(tag, "length").and_then(|s| s.parse::<f64>().ok());
+                if let Some(center) = resolve_geom_point(elem, "Center", &cgpoints) {
+                    verts.extend(discretize_curve(start, end, center, cw, declared_len));
                 } else {
                     verts.push(end);
                 }
@@ -559,5 +632,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(al.name, "café");
         assert!((al.total_length - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_landxml_alignment_resolves_pntref_start_and_end() {
+        let xml = r#"<LandXML>
+            <CgPoints>
+                <CgPoint name="10">0 0 0</CgPoint>
+                <CgPoint name="11">0 25 0</CgPoint>
+            </CgPoints>
+            <Alignments>
+                <Alignment name="REF" staStart="100">
+                    <CoordGeom>
+                        <Line>
+                            <Start pntRef="10"/>
+                            <End pntRef="11"/>
+                        </Line>
+                    </CoordGeom>
+                </Alignment>
+            </Alignments>
+        </LandXML>"#;
+        let al = parse_landxml_alignment_str(xml).unwrap();
+        assert_eq!(al.name, "REF");
+        assert!((al.total_length - 25.0).abs() < 1e-9);
+        assert!((al.start_station - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_landxml_curve_prefers_declared_length_over_wrong_rot() {
+        // Quarter circle radius 20 from east to north. Short CCW arc is ~31.416.
+        // rot="cw" would otherwise take the long way around.
+        let xml = r#"<LandXML><Alignments>
+            <Alignment name="ARC" staStart="0">
+                <CoordGeom>
+                    <Curve rot="cw" length="31.4159265359">
+                        <Start>0 20</Start>
+                        <Center>0 0</Center>
+                        <End>20 0</End>
+                    </Curve>
+                </CoordGeom>
+            </Alignment>
+        </Alignments></LandXML>"#;
+        let al = parse_landxml_alignment_str(xml).unwrap();
+        let expected = std::f64::consts::FRAC_PI_2 * 20.0;
+        assert!(
+            (al.total_length - expected).abs() < 0.05,
+            "len={}",
+            al.total_length
+        );
     }
 }
