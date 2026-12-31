@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 pub(crate) fn subsample_mcp_tool_def() -> Value {
     json!({
         "name": "pcc_subsample",
-        "description": "Write a new subsampled point cloud and leave the source unchanged. Methods: random (count), random_percent, spatial (minimum spacing in cloud units), and voxel (one kept return per voxel). Pass path+out for headless LAS/LAZ/COPC streaming, or omit path / pass live:true to subsample the live PointCloudCraft window with Undo.",
+        "description": "Write a new subsampled point cloud and leave the source unchanged. Methods: random (count), random_percent, spatial (minimum spacing in cloud units), and voxel (keeps one point per voxel). Pass path+out for headless LAS/LAZ/COPC streaming, or omit path / pass live:true to subsample the live PointCloudCraft window with Undo.",
         "inputSchema": {
             "type": "object",
             "properties": {

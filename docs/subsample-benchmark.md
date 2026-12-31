@@ -32,7 +32,7 @@ The selector keeps only the output set:
 
 - Random: sequential sampling, O(kept) memory
 - Spatial: kept points plus a spacing hash, O(kept) memory
-- Voxel: one kept return per occupied voxel, O(voxels) memory
+- Voxel: one kept point per occupied voxel, O(voxels) memory
 
 PLY, E57, and TZF still load through the existing full-cloud readers because
 those formats do not currently expose a LAS-style point iterator in PCC.

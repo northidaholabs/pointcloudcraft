@@ -156,7 +156,7 @@ impl PccApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Write a new thinned cloud and leave the source unchanged. Random keeps a target count or percent. Spatial keeps points at least the given spacing apart. Voxel keeps one return per voxel.",
+                        "Write a new thinned cloud and leave the source unchanged. Random keeps a target count or percent. Spatial keeps points at least the given spacing apart. Voxel keeps one point per voxel.",
                     )
                     .small()
                     .color(theme::TEXT_SECONDARY),
