@@ -158,7 +158,7 @@ impl PccApp {
             if ui
                 .button(format!("Open Cloud… ({m}+O)"))
                 .on_hover_text(
-                    "Open a .laz, .las, .tzf, .ply, .e57, .xyz, .txt, .csv, .asc, or .pts point cloud",
+                    "Open a .las, .laz, .ply, .tzf, .e57, .xyz, .txt, .csv, .asc, or .pts point cloud",
                 )
                 .clicked()
             {

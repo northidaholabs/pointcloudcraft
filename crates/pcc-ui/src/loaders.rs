@@ -437,10 +437,10 @@ impl PccApp {
                 std::thread::spawn(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter(
-                            "Point Cloud (.laz, .las, .tzf, .ply, .e57, .xyz, .txt, .csv, .asc, .pts)",
+                            "Point Cloud (.las, .laz, .ply, .tzf, .e57, .xyz, .txt, .csv, .asc, .pts)",
                             &[
-                                "laz", "las", "tzf", "ply", "e57", "xyz", "txt", "csv", "asc",
-                                "pts", "LAZ", "LAS", "TZF", "PLY", "E57", "XYZ", "TXT", "CSV",
+                                "las", "laz", "ply", "tzf", "e57", "xyz", "txt", "csv", "asc",
+                                "pts", "LAS", "LAZ", "PLY", "TZF", "E57", "XYZ", "TXT", "CSV",
                                 "ASC", "PTS",
                             ],
                         )
