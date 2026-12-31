@@ -6,7 +6,7 @@
 use crate::align::{
     apply_rigid_transform_to_cloud, mat3_mul_vec, now_utc_iso, parse_correspondences_csv_with_min,
     solve_helmert_3d, AlignmentReport, ControlCorrespondence, ControlPointResidual,
-    RegistrationProvenance, RigidTransform3d, ALIGN_DISCLAIMER,
+    RegistrationProvenance, RigidTransform3d,
 };
 use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,6 @@ pub fn align_cloud_helmert_with_options(
         converged: true,
         inlier_count: correspondences.len(),
         per_point_residuals: preview.residuals,
-        disclaimer: ALIGN_DISCLAIMER.into(),
     })
 }
 
