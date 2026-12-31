@@ -258,6 +258,8 @@ pub struct MergeOptions {
     pub name: String,
     pub allow_coarse_origin: bool,
     pub allow_mixed_crs: bool,
+    #[serde(default)]
+    pub allow_lossy_scalar_widen: bool,
 }
 
 impl Default for MergeOptions {
@@ -266,6 +268,7 @@ impl Default for MergeOptions {
             name: "merged".into(),
             allow_coarse_origin: false,
             allow_mixed_crs: false,
+            allow_lossy_scalar_widen: false,
         }
     }
 }
@@ -384,55 +387,6 @@ pub fn parse_matrix4x4_file(path: &Path) -> Result<[[f64; 4]; 4]> {
     }
     let raw = std::fs::read_to_string(path)?;
     parse_matrix4x4_str(&raw)
-}
-
-/// Parse and affine-validate a JSON object containing `"matrix"` (4×4 nested array,
-/// 16-element flat array, or whitespace/comma string) or `"matrix_file"` (file path).
-pub fn parse_matrix4x4_json(params: &serde_json::Value) -> Result<[[f64; 4]; 4]> {
-    if let Some(arr) = params.get("matrix").and_then(|v| v.as_array()) {
-        if arr.len() == 4 && arr[0].is_array() {
-            let mut m = [[0.0f64; 4]; 4];
-            for (r, row_v) in arr.iter().enumerate() {
-                let row = row_v.as_array().ok_or_else(|| {
-                    PccError::InvalidData("matrix rows must be arrays of 4 numbers".into())
-                })?;
-                if row.len() != 4 {
-                    return Err(PccError::InvalidData(
-                        "matrix rows must have exactly 4 entries".into(),
-                    ));
-                }
-                for (c, val) in row.iter().enumerate() {
-                    m[r][c] = val.as_f64().ok_or_else(|| {
-                        PccError::InvalidData("matrix entries must be numbers".into())
-                    })?;
-                }
-            }
-            let _ = validate_affine_matrix4x4(&m)?;
-            return Ok(m);
-        }
-        if arr.len() == 16 {
-            let mut m = [[0.0f64; 4]; 4];
-            for (i, val) in arr.iter().enumerate() {
-                m[i / 4][i % 4] = val.as_f64().ok_or_else(|| {
-                    PccError::InvalidData("matrix entries must be numbers".into())
-                })?;
-            }
-            let _ = validate_affine_matrix4x4(&m)?;
-            return Ok(m);
-        }
-        return Err(PccError::InvalidData(
-            "matrix must be a 4x4 nested array or 16-element flat array".into(),
-        ));
-    }
-    if let Some(raw) = params.get("matrix").and_then(|v| v.as_str()) {
-        return parse_matrix4x4_str(raw);
-    }
-    if let Some(path) = params.get("matrix_file").and_then(|v| v.as_str()) {
-        return parse_matrix4x4_file(Path::new(path));
-    }
-    Err(PccError::InvalidData(
-        "Missing 'matrix' or 'matrix_file' parameter".into(),
-    ))
 }
 
 #[inline]
@@ -738,6 +692,13 @@ pub fn merge_clouds(
         ],
     };
 
+    let (scalar_fields, sf_warnings) = crate::merge_scalar_fields(
+        clouds,
+        crate::ScalarMergeOptions {
+            allow_lossy_scalar_widen: opts.allow_lossy_scalar_widen,
+        },
+    )?;
+    warnings.extend(sf_warnings);
     let out = PointCloud {
         id: next_cloud_id(),
         source_path: None,
@@ -767,6 +728,9 @@ pub fn merge_clouds(
             input_tiles: Some(source_inputs.clone()),
             applied_at_utc: now_utc_iso(),
         }),
+        scalar_fields,
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
     };
     let result = MergeResult {
         name,
@@ -778,23 +742,6 @@ pub fn merge_clouds(
         warnings,
     };
     Ok((out, result))
-}
-
-pub(crate) fn apply_registration_receipt_defaults(
-    receipt: &mut crate::Receipt,
-    cloud: &PointCloud,
-) {
-    let Some(reg) = cloud.registration.as_ref() else {
-        return;
-    };
-    if receipt.worst_case_f32_error_m.is_none() {
-        receipt.worst_case_f32_error_m = reg.worst_case_f32_error_m;
-    }
-    if receipt.input_tiles.is_empty() {
-        if let Some(tiles) = reg.input_tiles.as_ref().filter(|t| !t.is_empty()) {
-            receipt.input_tiles = tiles.clone();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -848,6 +795,9 @@ mod tests {
             has_classifications: true,
             points: Arc::new(gpu),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         }
     }
 
@@ -930,6 +880,7 @@ mod tests {
                 name: "wide".into(),
                 allow_coarse_origin: true,
                 allow_mixed_crs: false,
+                allow_lossy_scalar_widen: false,
             },
         )
         .expect("opt-in should merge");

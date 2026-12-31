@@ -112,6 +112,10 @@ impl PccApp {
                         .get("allow_mixed_crs")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    allow_lossy_scalar_widen: params
+                        .get("allow_lossy_scalar_widen")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 };
                 match self.scene_merge_clouds(&ids, opts) {
                     Ok((new_id, res)) => ok(json!({ "id": new_id, "merge": res })),

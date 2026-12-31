@@ -162,6 +162,7 @@ pub struct SubsampleSink {
     remaining_keep: u64,
     rng: u64,
     kept: Vec<SubsamplePoint>,
+    kept_indices: Vec<usize>,
     voxels: HashMap<(i64, i64, i64), usize>,
     spatial_cells: HashMap<(i64, i64, i64), Vec<usize>>,
 }
@@ -190,30 +191,36 @@ impl SubsampleSink {
             remaining_keep,
             rng: seed,
             kept: Vec::new(),
+            kept_indices: Vec::new(),
             voxels: HashMap::new(),
             spatial_cells: HashMap::new(),
         })
     }
 
     pub fn consider(&mut self, pt: SubsamplePoint) {
+        let idx = self.input_count as usize;
+        self.consider_indexed(idx, pt);
+    }
+
+    pub fn consider_indexed(&mut self, src_idx: usize, pt: SubsamplePoint) {
         if !pt.x.is_finite() || !pt.y.is_finite() || !pt.z.is_finite() {
             return;
         }
         self.input_count = self.input_count.saturating_add(1);
         match self.method {
             SubsampleMethod::RandomCount { .. } | SubsampleMethod::RandomPercent { .. } => {
-                self.consider_random(pt);
+                self.consider_random(src_idx, pt);
             }
             SubsampleMethod::Spatial { min_distance } => {
-                self.consider_spatial(pt, min_distance);
+                self.consider_spatial(src_idx, pt, min_distance);
             }
             SubsampleMethod::Voxel { voxel_size } => {
-                self.consider_voxel(pt, voxel_size);
+                self.consider_voxel(src_idx, pt, voxel_size);
             }
         }
     }
 
-    fn consider_random(&mut self, pt: SubsamplePoint) {
+    fn consider_random(&mut self, src_idx: usize, pt: SubsamplePoint) {
         if self.remaining_keep == 0 {
             self.remaining_input = self.remaining_input.saturating_sub(1);
             return;
@@ -227,12 +234,13 @@ impl SubsampleSink {
         };
         if take {
             self.kept.push(pt);
+            self.kept_indices.push(src_idx);
             self.remaining_keep -= 1;
         }
         self.remaining_input = self.remaining_input.saturating_sub(1);
     }
 
-    fn consider_spatial(&mut self, pt: SubsamplePoint, min_distance: f64) {
+    fn consider_spatial(&mut self, src_idx: usize, pt: SubsamplePoint, min_distance: f64) {
         let cell = cell_key(pt.x, pt.y, pt.z, min_distance);
         let min_d2 = min_distance * min_distance;
         for dx in -1..=1 {
@@ -255,10 +263,11 @@ impl SubsampleSink {
         }
         let idx = self.kept.len();
         self.kept.push(pt);
+        self.kept_indices.push(src_idx);
         self.spatial_cells.entry(cell).or_default().push(idx);
     }
 
-    fn consider_voxel(&mut self, pt: SubsamplePoint, voxel_size: f64) {
+    fn consider_voxel(&mut self, src_idx: usize, pt: SubsamplePoint, voxel_size: f64) {
         let key = cell_key(pt.x, pt.y, pt.z, voxel_size);
         let dist2 = voxel_center_dist2(pt.x, pt.y, pt.z, key, voxel_size);
         if let Some(&idx) = self.voxels.get(&key) {
@@ -266,12 +275,23 @@ impl SubsampleSink {
             let current_d2 = voxel_center_dist2(current.x, current.y, current.z, key, voxel_size);
             if dist2 < current_d2 {
                 self.kept[idx] = pt;
+                self.kept_indices[idx] = src_idx;
             }
             return;
         }
         let idx = self.kept.len();
         self.kept.push(pt);
+        self.kept_indices.push(src_idx);
         self.voxels.insert(key, idx);
+    }
+
+    pub fn finish_with_indices(self) -> (Vec<SubsamplePoint>, Vec<usize>, SubsampleStats) {
+        let stats = SubsampleStats {
+            method: self.method.as_str().to_string(),
+            input_count: self.input_count,
+            output_count: self.kept.len() as u64,
+        };
+        (self.kept, self.kept_indices, stats)
     }
 
     pub fn finish(self) -> (Vec<SubsamplePoint>, SubsampleStats) {
@@ -323,31 +343,43 @@ pub fn subsample_point_cloud(
     }
     let mut sink = SubsampleSink::new(method, cloud.points.len() as u64)?;
     let origin = cloud.origin_world;
-    for pt in cloud.points.iter() {
-        sink.consider(SubsamplePoint {
-            x: origin.x + pt.pos[0] as f64,
-            y: origin.y + pt.pos[1] as f64,
-            z: origin.z + pt.pos[2] as f64,
-            intensity: pt.raw_intensity(),
-            classification: pt.classification(),
-            rgba: pt.rgba,
-            gps_time: None,
-            has_rgb: cloud.has_rgb,
-        });
+    for (i, pt) in cloud.points.iter().enumerate() {
+        sink.consider_indexed(
+            i,
+            SubsamplePoint {
+                x: origin.x + pt.pos[0] as f64,
+                y: origin.y + pt.pos[1] as f64,
+                z: origin.z + pt.pos[2] as f64,
+                intensity: pt.raw_intensity(),
+                classification: pt.classification(),
+                rgba: pt.rgba,
+                gps_time: None,
+                has_rgb: cloud.has_rgb,
+            },
+        );
     }
-    let (kept, stats) = sink.finish();
+    let (kept, kept_indices, stats) = sink.finish_with_indices();
     if kept.is_empty() {
         return Err(PccError::InvalidData(
             "Subsampling kept 0 points; relax the count, percent, spacing, or voxel size".into(),
         ));
     }
-    let out = point_cloud_from_subsample_points(
+    let mut out = point_cloud_from_subsample_points(
         format!("{} subsampled", cloud.name),
         cloud.source_path.clone(),
         cloud.crs.clone(),
         cloud.has_rgb,
         &kept,
     )?;
+    for (k, sf) in &cloud.scalar_fields {
+        out.scalar_fields
+            .insert(k.clone(), sf.slice_by_indices(&kept_indices)?);
+    }
+    out.active_scalar_field = cloud.active_scalar_field.clone();
+    out.opaque_extra_bytes = cloud
+        .opaque_extra_bytes
+        .as_ref()
+        .map(|op| op.slice_by_indices(&kept_indices));
     Ok((out, stats))
 }
 
@@ -425,6 +457,9 @@ pub fn point_cloud_from_subsample_points(
         has_classifications,
         points: Arc::new(points),
         registration: None,
+        scalar_fields: Default::default(),
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
     })
 }
 

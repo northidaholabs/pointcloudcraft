@@ -153,6 +153,12 @@ pub struct PointCloud {
     pub points: Arc<Vec<CloudPointGpu>>,
     /// Active datum shift / Helmert / ICP registration provenance inherited by exports.
     pub registration: Option<crate::RegistrationProvenance>,
+    /// Lossless 10-variant typed scalar fields attached 1:1 with `points`.
+    pub scalar_fields: std::collections::BTreeMap<String, crate::ScalarField>,
+    /// Currently selected scalar field for non-mutating display coloring.
+    pub active_scalar_field: Option<String>,
+    /// Undocumented LAS Extra Bytes (`data_type == 0`) preserved verbatim across LAS -> LAS.
+    pub opaque_extra_bytes: Option<crate::OpaqueExtraBytes>,
 }
 
 /// Incremental events emitted by `PointCloud::stream_from_las_path` so desktop UIs
@@ -324,10 +330,17 @@ impl PointCloud {
                 let initial_cap = expected.min(max_plausible).min(MAX_INITIAL_CAPACITY) as usize;
 
                 let crs = extract_crs_from_header(&header);
+                let extra_descs = crate::parse_las_extra_bytes_vlr(&header);
+                let has_extra = !extra_descs.is_empty();
 
                 const CHUNK_SIZE: usize = 65_536;
                 let mut points: Vec<CloudPointGpu> = Vec::with_capacity(initial_cap);
                 let mut has_color_flags: Vec<bool> = Vec::with_capacity(initial_cap);
+                let mut raw_extra_rows: Vec<Vec<u8>> = if has_extra {
+                    Vec::with_capacity(initial_cap)
+                } else {
+                    Vec::new()
+                };
                 let mut raw_chunk: Vec<las::Point> = Vec::with_capacity(CHUNK_SIZE);
                 let mut is_16bit_color = false;
                 let mut max_intensity: u16 = 0;
@@ -418,6 +431,11 @@ impl PointCloud {
                         points.push(pt);
                         has_color_flags.push(had_color);
                     }
+                    if has_extra {
+                        for p in &raw_chunk {
+                            raw_extra_rows.push(p.extra_bytes.clone());
+                        }
+                    }
                 }
 
                 let Some(origin_world) = origin_world else {
@@ -482,6 +500,12 @@ impl PointCloud {
                     .unwrap_or("pointcloud.laz")
                     .to_string();
 
+                let (scalar_fields, opaque_extra_bytes) = if has_extra {
+                    crate::extract_las_scalar_fields(&extra_descs, &raw_extra_rows, true)?
+                } else {
+                    (Default::default(), None)
+                };
+
                 Ok(Self {
                     id: next_cloud_id(),
                     source_path: Some(path.to_path_buf()),
@@ -495,6 +519,9 @@ impl PointCloud {
                     has_classifications,
                     points: Arc::new(points),
                     registration: None,
+                    scalar_fields,
+                    active_scalar_field: None,
+                    opaque_extra_bytes,
                 })
             })();
 
@@ -1000,6 +1027,69 @@ impl PointCloud {
         let mut raw_rgb: Vec<Option<[u8; 3]>> = Vec::new();
         let mut raw_rgb_f: Vec<Option<[f64; 3]>> = Vec::new();
         let mut rgb_is_float = false;
+        let reserved_ply = ["x", "y", "z", "red", "green", "blue", "r", "g", "b"];
+        let extra_ply_props: Vec<(usize, String, String)> = props
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, n))| !reserved_ply.contains(&n.as_str()))
+            .map(|(i, (ty, n))| (i, ty.clone(), n.clone()))
+            .collect();
+        let mut ply_extra_u8: Vec<Vec<u8>> = Vec::new();
+        let mut ply_extra_i8: Vec<Vec<i8>> = Vec::new();
+        let mut ply_extra_u16: Vec<Vec<u16>> = Vec::new();
+        let mut ply_extra_i16: Vec<Vec<i16>> = Vec::new();
+        let mut ply_extra_u32: Vec<Vec<u32>> = Vec::new();
+        let mut ply_extra_i32: Vec<Vec<i32>> = Vec::new();
+        let mut ply_extra_u64: Vec<Vec<u64>> = Vec::new();
+        let mut ply_extra_i64: Vec<Vec<i64>> = Vec::new();
+        let mut ply_extra_f32: Vec<Vec<f32>> = Vec::new();
+        let mut ply_extra_f64: Vec<Vec<f64>> = Vec::new();
+        let mut ply_extra_meta: Vec<(String, String, usize)> = Vec::new();
+        for (_, ty, name) in &extra_ply_props {
+            let slot = match ty.as_str() {
+                "uchar" | "uint8" => {
+                    ply_extra_u8.push(Vec::new());
+                    ply_extra_u8.len() - 1
+                }
+                "char" | "int8" => {
+                    ply_extra_i8.push(Vec::new());
+                    ply_extra_i8.len() - 1
+                }
+                "ushort" | "uint16" => {
+                    ply_extra_u16.push(Vec::new());
+                    ply_extra_u16.len() - 1
+                }
+                "short" | "int16" => {
+                    ply_extra_i16.push(Vec::new());
+                    ply_extra_i16.len() - 1
+                }
+                "uint" | "uint32" => {
+                    ply_extra_u32.push(Vec::new());
+                    ply_extra_u32.len() - 1
+                }
+                "int" | "int32" => {
+                    ply_extra_i32.push(Vec::new());
+                    ply_extra_i32.len() - 1
+                }
+                "uint64" => {
+                    ply_extra_u64.push(Vec::new());
+                    ply_extra_u64.len() - 1
+                }
+                "int64" => {
+                    ply_extra_i64.push(Vec::new());
+                    ply_extra_i64.len() - 1
+                }
+                "float" | "float32" => {
+                    ply_extra_f32.push(Vec::new());
+                    ply_extra_f32.len() - 1
+                }
+                _ => {
+                    ply_extra_f64.push(Vec::new());
+                    ply_extra_f64.len() - 1
+                }
+            };
+            ply_extra_meta.push((name.clone(), ty.clone(), slot));
+        }
         let mut min_w = [f64::INFINITY; 3];
         let mut max_w = [f64::NEG_INFINITY; 3];
 
@@ -1097,6 +1187,24 @@ impl PointCloud {
                     };
                     raw_rgb.push(rgb);
                 }
+                for (ei, &(ci, ref ty, _)) in extra_ply_props.iter().enumerate() {
+                    let s = cols.get(ci).copied().unwrap_or("");
+                    let slot = ply_extra_meta[ei].2;
+                    match ty.as_str() {
+                        "uchar" | "uint8" => ply_extra_u8[slot].push(s.parse().unwrap_or(0)),
+                        "char" | "int8" => ply_extra_i8[slot].push(s.parse().unwrap_or(0)),
+                        "ushort" | "uint16" => ply_extra_u16[slot].push(s.parse().unwrap_or(0)),
+                        "short" | "int16" => ply_extra_i16[slot].push(s.parse().unwrap_or(0)),
+                        "uint" | "uint32" => ply_extra_u32[slot].push(s.parse().unwrap_or(0)),
+                        "int" | "int32" => ply_extra_i32[slot].push(s.parse().unwrap_or(0)),
+                        "uint64" => ply_extra_u64[slot].push(s.parse().unwrap_or(0)),
+                        "int64" => ply_extra_i64[slot].push(s.parse().unwrap_or(0)),
+                        "float" | "float32" => {
+                            ply_extra_f32[slot].push(s.parse().unwrap_or(f32::NAN))
+                        }
+                        _ => ply_extra_f64[slot].push(s.parse().unwrap_or(f64::NAN)),
+                    }
+                }
             }
         } else {
             let prop_size = |ty: &str| -> Result<usize> {
@@ -1104,7 +1212,7 @@ impl PointCloud {
                     "char" | "uchar" | "int8" | "uint8" => Ok(1),
                     "short" | "ushort" | "int16" | "uint16" => Ok(2),
                     "int" | "uint" | "int32" | "uint32" | "float" | "float32" => Ok(4),
-                    "double" | "float64" => Ok(8),
+                    "double" | "float64" | "int64" | "uint64" => Ok(8),
                     _ => Err(PccError::InvalidData(format!(
                         "Unsupported PLY property type: {}",
                         ty
@@ -1150,6 +1258,8 @@ impl PointCloud {
                     "double" | "float64" => {
                         f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
                     }
+                    "int64" => i64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f64,
+                    "uint64" => u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f64,
                     _ => 0.0,
                 }
             };
@@ -1231,6 +1341,30 @@ impl PointCloud {
                         _ => None,
                     };
                     raw_rgb.push(rgb);
+                }
+                for (ei, &(pi, ref ty, _)) in extra_ply_props.iter().enumerate() {
+                    let off = offsets[pi].2;
+                    let slot = ply_extra_meta[ei].2;
+                    match ty.as_str() {
+                        "uchar" | "uint8" => ply_extra_u8[slot].push(row[off]),
+                        "char" | "int8" => ply_extra_i8[slot].push(row[off] as i8),
+                        "ushort" | "uint16" => ply_extra_u16[slot]
+                            .push(u16::from_le_bytes(row[off..off + 2].try_into().unwrap())),
+                        "short" | "int16" => ply_extra_i16[slot]
+                            .push(i16::from_le_bytes(row[off..off + 2].try_into().unwrap())),
+                        "uint" | "uint32" => ply_extra_u32[slot]
+                            .push(u32::from_le_bytes(row[off..off + 4].try_into().unwrap())),
+                        "int" | "int32" => ply_extra_i32[slot]
+                            .push(i32::from_le_bytes(row[off..off + 4].try_into().unwrap())),
+                        "uint64" => ply_extra_u64[slot]
+                            .push(u64::from_le_bytes(row[off..off + 8].try_into().unwrap())),
+                        "int64" => ply_extra_i64[slot]
+                            .push(i64::from_le_bytes(row[off..off + 8].try_into().unwrap())),
+                        "float" | "float32" => ply_extra_f32[slot]
+                            .push(f32::from_le_bytes(row[off..off + 4].try_into().unwrap())),
+                        _ => ply_extra_f64[slot]
+                            .push(f64::from_le_bytes(row[off..off + 8].try_into().unwrap())),
+                    }
                 }
             }
         }
@@ -1315,6 +1449,44 @@ impl PointCloud {
             .unwrap_or("cloud.ply")
             .to_string();
 
+        let mut scalar_fields = std::collections::BTreeMap::new();
+        for (name, ty, slot) in ply_extra_meta {
+            let sv = match ty.as_str() {
+                "uchar" | "uint8" => {
+                    crate::ScalarValues::U8(Arc::new(std::mem::take(&mut ply_extra_u8[slot])))
+                }
+                "char" | "int8" => {
+                    crate::ScalarValues::I8(Arc::new(std::mem::take(&mut ply_extra_i8[slot])))
+                }
+                "ushort" | "uint16" => {
+                    crate::ScalarValues::U16(Arc::new(std::mem::take(&mut ply_extra_u16[slot])))
+                }
+                "short" | "int16" => {
+                    crate::ScalarValues::I16(Arc::new(std::mem::take(&mut ply_extra_i16[slot])))
+                }
+                "uint" | "uint32" => {
+                    crate::ScalarValues::U32(Arc::new(std::mem::take(&mut ply_extra_u32[slot])))
+                }
+                "int" | "int32" => {
+                    crate::ScalarValues::I32(Arc::new(std::mem::take(&mut ply_extra_i32[slot])))
+                }
+                "uint64" => {
+                    crate::ScalarValues::U64(Arc::new(std::mem::take(&mut ply_extra_u64[slot])))
+                }
+                "int64" => {
+                    crate::ScalarValues::I64(Arc::new(std::mem::take(&mut ply_extra_i64[slot])))
+                }
+                "float" | "float32" => {
+                    crate::ScalarValues::F32(Arc::new(std::mem::take(&mut ply_extra_f32[slot])))
+                }
+                _ => crate::ScalarValues::F64(Arc::new(std::mem::take(&mut ply_extra_f64[slot]))),
+            };
+            if let Ok(sf) = crate::ScalarField::new(name.clone(), sv, None, None, None, None) {
+                scalar_fields.insert(name, sf);
+            }
+        }
+        crate::attach_paired_valid_masks(&mut scalar_fields);
+
         Ok(Self {
             id: next_cloud_id(),
             source_path: Some(path.to_path_buf()),
@@ -1328,6 +1500,9 @@ impl PointCloud {
             has_classifications: false,
             points: Arc::new(points),
             registration: None,
+            scalar_fields,
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         })
     }
 
@@ -1475,6 +1650,9 @@ impl PointCloud {
             has_classifications: true,
             points: Arc::new(points),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         }
     }
 

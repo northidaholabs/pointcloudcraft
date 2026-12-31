@@ -1,0 +1,490 @@
+//! Integration & round-trip tests for v1.3 PR 2a lossless 10-variant `ScalarField` engine.
+
+use glam::DVec3;
+use pcc_core::{
+    apply_scalar_op, attach_diff_scalar_field, bake_scalar_rgb, compute_cloud_diff,
+    export_cloud_ascii_with_scalars, export_cloud_las_laz_with_scalars,
+    export_cloud_ply_with_scalars, is_valid_at, load_ascii_scalar_fields, merge_clouds,
+    parse_las_extra_bytes_vlr, split_cloud, subsample_point_cloud, subset_cloud, CloudBounds,
+    CloudPointGpu, CrsInfo, DiffMode, DiffParams, MergeOptions, PointCloud, ScalarColormap,
+    ScalarExportOptions, ScalarField, ScalarOp, ScalarValues, SubsampleMethod, SCALAR_NODATA_U32,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pcc_sf_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn eb_record(
+    len_if_opaque: u16,
+    data_type: u8,
+    options: u8,
+    name: &str,
+    scale: Option<f64>,
+    offset: Option<f64>,
+) -> Vec<u8> {
+    let mut rec = vec![0u8; 192];
+    rec[0..2].copy_from_slice(&len_if_opaque.to_le_bytes());
+    rec[2] = data_type;
+    let mut o = options;
+    if scale.is_some() {
+        o |= 0x08;
+    }
+    if offset.is_some() {
+        o |= 0x10;
+    }
+    rec[3] = o;
+    let nb = name.as_bytes();
+    rec[4..4 + nb.len().min(32)].copy_from_slice(&nb[..nb.len().min(32)]);
+    if let Some(sc) = scale {
+        rec[112..120].copy_from_slice(&sc.to_le_bytes());
+    }
+    if let Some(of) = offset {
+        rec[136..144].copy_from_slice(&of.to_le_bytes());
+    }
+    rec
+}
+
+fn simple_cloud(name: &str, xs: &[f32]) -> PointCloud {
+    let pts: Vec<CloudPointGpu> = xs
+        .iter()
+        .map(|&x| CloudPointGpu::new([x, 0.0, 0.0], 0.5, [100, 120, 140, 255], 1))
+        .collect();
+    let max_x = xs.iter().copied().fold(0.0f32, f32::max);
+    let min_x = xs.iter().copied().fold(0.0f32, f32::min);
+    PointCloud {
+        id: pcc_core::next_cloud_id(),
+        source_path: None,
+        input_sha256: None,
+        name: name.into(),
+        is_demo: false,
+        origin_world: DVec3::new(1000.0, 2000.0, 50.0),
+        bounds: CloudBounds {
+            min_world: [1000.0 + min_x as f64, 2000.0, 50.0],
+            max_world: [1000.0 + max_x as f64, 2000.0, 50.0],
+            min_local: [min_x, 0.0, 0.0],
+            max_local: [max_x, 0.0, 0.0],
+        },
+        crs: CrsInfo {
+            label: "EPSG:26911".into(),
+            units: "m".into(),
+            wkt: None,
+        },
+        has_rgb: true,
+        has_classifications: false,
+        points: Arc::new(pts),
+        registration: None,
+        scalar_fields: BTreeMap::new(),
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
+    }
+}
+
+#[test]
+fn las_uint8_and_opaque_data_type_0_roundtrip_byte_identical() {
+    let dir = tmp_dir("u8_opaque");
+    let src = dir.join("src.las");
+    let dst = dir.join("dst.las");
+
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 4; // 3 opaque + 1 uint8
+    builder.point_format = pf;
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: 1000.0,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: 2000.0,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: 50.0,
+        },
+    };
+    let mut vlr_data = Vec::new();
+    vlr_data.extend_from_slice(&eb_record(3, 0, 0, "vendor_blob", None, None));
+    vlr_data.extend_from_slice(&eb_record(0, 1, 0, "flag_u8", None, None));
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: vlr_data.clone(),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    let expected_extra = vec![vec![0xDE, 0xAD, 0xBE, 7], vec![0xCA, 0xFE, 0xBA, 250]];
+    for (i, eb) in expected_extra.iter().enumerate() {
+        writer
+            .write_point(las::Point {
+                x: 1000.0 + i as f64,
+                y: 2000.0,
+                z: 50.0,
+                color: Some(las::Color::new(1000, 2000, 3000)),
+                gps_time: Some(0.0),
+                extra_bytes: eb.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    assert_eq!(
+        cloud.opaque_extra_bytes.as_ref().unwrap().bytes_per_point,
+        3
+    );
+    assert!(matches!(
+        cloud.scalar_fields.get("flag_u8").unwrap().values,
+        ScalarValues::U8(_)
+    ));
+
+    export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+
+    let mut reader = las::Reader::from_path(&dst).unwrap();
+    let out_descs = parse_las_extra_bytes_vlr(reader.header());
+    assert_eq!(out_descs.len(), 2);
+    assert_eq!(out_descs[0].data_type, 0);
+    assert_eq!(out_descs[0].raw_record, vlr_data[0..192]);
+    assert_eq!(out_descs[1].data_type, 1);
+    assert_eq!(out_descs[1].name, "flag_u8");
+    let got_extra: Vec<Vec<u8>> = reader.points().map(|p| p.unwrap().extra_bytes).collect();
+    assert_eq!(got_extra, expected_extra);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn u16_depth_scale_mismatch_fails_closed_then_reconciles_to_f64() {
+    let mut a = simple_cloud("a", &[0.0, 1.0]);
+    let mut b = simple_cloud("b", &[2.0, 3.0]);
+    a.scalar_fields.insert(
+        "depth".into(),
+        ScalarField::new(
+            "depth",
+            ScalarValues::U16(Arc::new(vec![100, 200])),
+            None,
+            Some(0.01),
+            Some(0.0),
+            Some("m".into()),
+        )
+        .unwrap(),
+    );
+    b.scalar_fields.insert(
+        "depth".into(),
+        ScalarField::new(
+            "depth",
+            ScalarValues::U16(Arc::new(vec![1500, 2500])),
+            None,
+            Some(0.001),
+            Some(0.0),
+            Some("m".into()),
+        )
+        .unwrap(),
+    );
+
+    let err = merge_clouds(&[&a, &b], MergeOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("allow-lossy-scalar-widen"),
+        "{err}"
+    );
+
+    let (merged, rep) = merge_clouds(
+        &[&a, &b],
+        MergeOptions {
+            name: "m".into(),
+            allow_coarse_origin: false,
+            allow_mixed_crs: false,
+            allow_lossy_scalar_widen: true,
+        },
+    )
+    .unwrap();
+    assert!(rep
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("scalar_scale_reconciled_to_f64:")));
+    let df = merged.scalar_fields.get("depth").unwrap();
+    assert!(matches!(df.values, ScalarValues::F64(_)));
+    let vals: Vec<f64> = (0..4).map(|i| df.physical_value(i).unwrap()).collect();
+    assert!((vals[0] - 1.0).abs() < 1e-12);
+    assert!((vals[1] - 2.0).abs() < 1e-12);
+    assert!((vals[2] - 1.5).abs() < 1e-12);
+    assert!((vals[3] - 2.5).abs() < 1e-12);
+}
+
+#[test]
+fn lossless_u64_partial_merge_and_collision_roundtrip_las_ply_ascii() {
+    let dir = tmp_dir("u64_rt");
+    let big = (1u64 << 60) + 1;
+    let mut a = simple_cloud("a", &[0.0, 1.0]);
+    let b = simple_cloud("b", &[2.0]);
+
+    for (tag, second_val, expect_companion) in
+        [("nodata", big + 5, false), ("collide", u64::MAX, true)]
+    {
+        a.scalar_fields.insert(
+            "id".into(),
+            ScalarField::new(
+                "id",
+                ScalarValues::U64(Arc::new(vec![big, second_val])),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let (merged, rep) = merge_clouds(&[&a, &b], MergeOptions::default()).unwrap();
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("partial_scalar_field_masked:")));
+        let mf = merged.scalar_fields.get("id").unwrap();
+        assert!(matches!(mf.values, ScalarValues::U64(_)));
+        assert_eq!(mf.valid_count, 2);
+
+        // LAS 1.4 round-trip (no_data_bit or companion id_valid on u64::MAX collision)
+        let las_p = dir.join(format!("{tag}.las"));
+        export_cloud_las_laz_with_scalars(
+            &merged,
+            &las_p,
+            u32::MAX,
+            None,
+            &ScalarExportOptions::default(),
+        )
+        .unwrap();
+        let re_las = PointCloud::from_las_path(&las_p).unwrap();
+        let rlas_f = re_las.scalar_fields.get("id").unwrap();
+        let ScalarValues::U64(ref vals) = rlas_f.values else {
+            panic!("expected U64 after LAS roundtrip");
+        };
+        assert_eq!(vals[0], big);
+        assert_eq!(vals[1], second_val);
+        assert!(is_valid_at(
+            rlas_f.valid_mask.as_deref().map(Vec::as_slice),
+            0
+        ));
+        assert!(is_valid_at(
+            rlas_f.valid_mask.as_deref().map(Vec::as_slice),
+            1
+        ));
+        assert!(!is_valid_at(
+            rlas_f.valid_mask.as_deref().map(Vec::as_slice),
+            2
+        ));
+        assert_eq!(rlas_f.valid_count, 2);
+        let reader = las::Reader::from_path(&las_p).unwrap();
+        let descs = parse_las_extra_bytes_vlr(reader.header());
+        assert_eq!(
+            descs.iter().any(|d| d.name == "id_valid"),
+            expect_companion,
+            "tag={tag}"
+        );
+
+        // PLY round-trip (companion id_valid)
+        let ply_p = dir.join(format!("{tag}.ply"));
+        export_cloud_ply_with_scalars(&merged, &ply_p, &ScalarExportOptions::default()).unwrap();
+        let re_ply = PointCloud::from_las_path(&ply_p).unwrap();
+        let rply_f = re_ply.scalar_fields.get("id").unwrap();
+        let ScalarValues::U64(ref pvals) = rply_f.values else {
+            panic!("expected U64 after PLY roundtrip");
+        };
+        assert_eq!(pvals[0], big);
+        assert_eq!(pvals[1], second_val);
+        assert_eq!(rply_f.valid_count, 2);
+        assert!(!is_valid_at(
+            rply_f.valid_mask.as_deref().map(Vec::as_slice),
+            2
+        ));
+
+        // ASCII round-trip (companion id_valid)
+        let asc_p = dir.join(format!("{tag}.txt"));
+        export_cloud_ascii_with_scalars(&merged, &asc_p, &ScalarExportOptions::default()).unwrap();
+        let asc_fields = load_ascii_scalar_fields(&asc_p, true).unwrap();
+        let rasc_f = asc_fields.get("id").unwrap();
+        let ScalarValues::U64(ref avals) = rasc_f.values else {
+            panic!("expected U64 after ASCII roundtrip");
+        };
+        assert_eq!(avals[0], big);
+        assert_eq!(avals[1], second_val);
+        assert_eq!(rasc_f.valid_count, 2);
+        assert!(!is_valid_at(
+            rasc_f.valid_mask.as_deref().map(Vec::as_slice),
+            2
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f64_bit_exact_stats_nodata_aux_u32_and_name_limit() {
+    let dir = tmp_dir("f64_ops");
+    let mut c = simple_cloud("c", &[0.0, 1.0, 2.0]);
+    let exact = 1_234_567_890.123_456_f64;
+    c.scalar_fields.insert(
+        "gps_exact".into(),
+        ScalarField::new(
+            "gps_exact",
+            ScalarValues::F64(Arc::new(vec![exact, f64::NAN, exact + 0.5])),
+            None,
+            None,
+            None,
+            Some("s".into()),
+        )
+        .unwrap(),
+    );
+    let sf = c.scalar_fields.get("gps_exact").unwrap();
+    assert_eq!(sf.valid_count, 2);
+    assert!((sf.min - exact).abs() < 1e-12);
+    assert!((sf.max - (exact + 0.5)).abs() < 1e-12);
+    let hist = sf.histogram(4);
+    assert_eq!(hist.invalid_count, 1);
+    assert_eq!(hist.counts.iter().sum::<usize>(), 2);
+    let aux = sf.encode_aux_u32();
+    assert_eq!(aux[1], SCALAR_NODATA_U32);
+    assert_ne!(aux[0], SCALAR_NODATA_U32);
+
+    let las_p = dir.join("f64.las");
+    export_cloud_las_laz_with_scalars(&c, &las_p, u32::MAX, None, &ScalarExportOptions::default())
+        .unwrap();
+    let re = PointCloud::from_las_path(&las_p).unwrap();
+    let ScalarValues::F64(ref vals) = re.scalar_fields.get("gps_exact").unwrap().values else {
+        panic!("expected F64");
+    };
+    assert_eq!(vals[0].to_bits(), exact.to_bits());
+    assert_eq!(vals[2].to_bits(), (exact + 0.5).to_bits());
+    assert!(vals[1].is_nan());
+
+    // 32-byte LAS Extra Bytes name limit rejected fail-closed
+    c.scalar_fields.insert(
+        "a_very_long_scalar_field_name_over_32_bytes".into(),
+        ScalarField::new(
+            "a_very_long_scalar_field_name_over_32_bytes",
+            ScalarValues::U8(Arc::new(vec![1, 2, 3])),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let err = export_cloud_las_laz_with_scalars(
+        &c,
+        &dir.join("bad.las"),
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("32-byte"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn widening_slicing_subsample_scalar_op_diff_and_bake_rgb() {
+    let mut a = simple_cloud("a", &[0.0, 1.0]);
+    let mut b = simple_cloud("b", &[2.0, 3.0]);
+    a.scalar_fields.insert(
+        "w".into(),
+        ScalarField::new(
+            "w",
+            ScalarValues::U8(Arc::new(vec![10, 20])),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    b.scalar_fields.insert(
+        "w".into(),
+        ScalarField::new(
+            "w",
+            ScalarValues::U16(Arc::new(vec![300, 400])),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let (widened, _) = merge_clouds(&[&a, &b], MergeOptions::default()).unwrap();
+    assert!(matches!(
+        widened.scalar_fields.get("w").unwrap().values,
+        ScalarValues::U16(_)
+    ));
+
+    // Incompatible U8 + F32 rejected without opt-in
+    let mut c_flt = simple_cloud("f", &[4.0]);
+    c_flt.scalar_fields.insert(
+        "w".into(),
+        ScalarField::new(
+            "w",
+            ScalarValues::F32(Arc::new(vec![1.5])),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(merge_clouds(&[&a, &c_flt], MergeOptions::default()).is_err());
+
+    // ScalarOp
+    let scaled = apply_scalar_op(&widened, "w", ScalarOp::Scale(2.0), "w2").unwrap();
+    assert_eq!(scaled.physical_value(2), Some(600.0));
+
+    // Subset, split, subsample preserve length 1:1
+    let sub = subset_cloud(&widened, &[true, false, true, false], "sub").unwrap();
+    assert_eq!(sub.scalar_fields.get("w").unwrap().values.len(), 2);
+    assert_eq!(
+        sub.scalar_fields.get("w").unwrap().physical_value(1),
+        Some(300.0)
+    );
+    let (rem, ext) = split_cloud(&widened, &[false, true, false, true], "ext").unwrap();
+    assert_eq!(rem.scalar_fields.get("w").unwrap().values.len(), 2);
+    assert_eq!(
+        ext.scalar_fields.get("w").unwrap().physical_value(0),
+        Some(20.0)
+    );
+    let (ds, _) =
+        subsample_point_cloud(&widened, SubsampleMethod::RandomCount { count: 2, seed: 7 })
+            .unwrap();
+    assert_eq!(ds.scalar_fields.get("w").unwrap().values.len(), 2);
+
+    // Non-mutating attach_diff_scalar_field + opt-in bake_scalar_rgb
+    let mut target = simple_cloud("tgt", &[0.0, 1.0]);
+    let before_rgba: Vec<[u8; 4]> = target.points.iter().map(|p| p.rgba).collect();
+    let ref_cloud = simple_cloud("ref", &[0.0, 1.0]);
+    let diff = compute_cloud_diff(
+        &target,
+        &ref_cloud,
+        &DiffParams {
+            mode: DiffMode::CloudToCloudDz,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    attach_diff_scalar_field(&mut target, &diff).unwrap();
+    assert_eq!(target.active_scalar_field.as_deref(), Some("diff_delta"));
+    assert!(target.scalar_fields.contains_key("diff_delta"));
+    let after_rgba: Vec<[u8; 4]> = target.points.iter().map(|p| p.rgba).collect();
+    assert_eq!(before_rgba, after_rgba, "display diff must not mutate RGB");
+
+    let baked =
+        bake_scalar_rgb(&target, "diff_delta", ScalarColormap::Diverging, -0.5, 0.5).unwrap();
+    assert_ne!(baked.points[0].rgba, before_rgba[0]);
+}

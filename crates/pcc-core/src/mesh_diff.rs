@@ -377,6 +377,9 @@ mod tests {
             has_classifications: false,
             points: Arc::from(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         };
         let res = compute_cloud_to_mesh_diff(
             &cloud,

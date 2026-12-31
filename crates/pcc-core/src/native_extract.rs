@@ -840,6 +840,9 @@ mod tests {
             has_classifications: false,
             points: Arc::new(gpu_pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         };
 
         let scene = build_bev_scene_from_cloud(&cloud).expect("us-ft bev scene");

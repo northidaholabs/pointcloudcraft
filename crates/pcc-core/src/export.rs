@@ -362,7 +362,7 @@ pub fn write_export_receipt_with_meta(
     receipt.exact_grid_preserved = meta.exact_grid_preserved;
     receipt.worst_case_f32_error_m = meta.worst_case_f32_error_m;
     receipt.warnings = meta.warnings.clone();
-    crate::scene::apply_registration_receipt_defaults(&mut receipt, cloud);
+    crate::scene_merge_io::apply_registration_receipt_defaults(&mut receipt, cloud);
     receipt.write_json_atomic(receipt_path)?;
     Ok(receipt)
 }
@@ -377,7 +377,7 @@ fn validate_finite_xyz(coords: [f64; 3], context: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_slice_bounds(slice_bounds: Option<([f32; 3], [f32; 3])>) -> Result<()> {
+pub(crate) fn validate_slice_bounds(slice_bounds: Option<([f32; 3], [f32; 3])>) -> Result<()> {
     if let Some((mn, mx)) = slice_bounds {
         for i in 0..3 {
             if !mn[i].is_finite() || !mx[i].is_finite() {
@@ -395,7 +395,7 @@ fn validate_slice_bounds(slice_bounds: Option<([f32; 3], [f32; 3])>) -> Result<(
     Ok(())
 }
 
-fn point_matches_filters(
+pub(crate) fn point_matches_filters(
     pos: [f32; 3],
     cls: u8,
     class_mask: u32,

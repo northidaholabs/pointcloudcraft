@@ -181,6 +181,9 @@ impl PccApp {
             has_classifications: src.has_classifications,
             points: Arc::new(Vec::new()),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         };
         self.reset_crop_scene_for_cloud();
         self.color_mode = default_color_mode_for_cloud(&self.cloud);
@@ -371,6 +374,9 @@ impl PccApp {
                             has_classifications: src.has_classifications,
                             points: Arc::clone(&pts_arc),
                             registration: None,
+                            scalar_fields: Default::default(),
+                            active_scalar_field: None,
+                            opaque_extra_bytes: None,
                         };
                         self.class_counts = compute_class_counts(&self.cloud.points);
                         self.reset_crop_scene_for_cloud();

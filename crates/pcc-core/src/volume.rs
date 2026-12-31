@@ -491,6 +491,9 @@ mod tests {
             has_classifications: true,
             points: Arc::new(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
         }
     }
 

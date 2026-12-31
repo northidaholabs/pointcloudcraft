@@ -202,6 +202,19 @@ pub fn load_ascii_path_with_mapping(
             "ASCII load produced no points".into(),
         ));
     };
+    let scalar_fields = if mapping.has_header {
+        crate::load_ascii_scalar_fields(&source_path, true).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let scalar_fields = if scalar_fields
+        .values()
+        .all(|f| f.values.len() == points.len())
+    {
+        scalar_fields
+    } else {
+        Default::default()
+    };
     Ok(PointCloud {
         id: next_cloud_id(),
         source_path: Some(source_path),
@@ -215,6 +228,9 @@ pub fn load_ascii_path_with_mapping(
         has_classifications,
         points: Arc::new(points),
         registration: None,
+        scalar_fields,
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
     })
 }
 

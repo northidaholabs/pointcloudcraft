@@ -55,6 +55,10 @@ pub mod nilabs_extract;
 pub mod nilm;
 pub mod qa;
 pub mod raster;
+pub mod scalar_field;
+pub mod scalar_io;
+mod scalar_merge;
+mod scalar_text_io;
 pub mod scene;
 pub mod scene_merge_io;
 pub mod section;
@@ -150,8 +154,9 @@ pub use copilot::{
 };
 pub use corridor_io::{write_cross_sections_dxf, write_station_offset_csv};
 pub use diff::{
-    compute_cloud_diff, compute_cloud_to_surface_diff, diverging_delta_rgba, DiffHistogram,
-    DiffMode, DiffParams, DiffResult, DiffSummary, DIFF_HISTOGRAM_BINS,
+    attach_diff_scalar_field, compute_cloud_diff, compute_cloud_to_surface_diff,
+    diverging_delta_rgba, DiffHistogram, DiffMode, DiffParams, DiffResult, DiffSummary,
+    DIFF_HISTOGRAM_BINS,
 };
 pub use diff_io::{write_diff_report_csv, write_diff_report_json};
 pub use dxf::{
@@ -287,15 +292,26 @@ pub use qa::{sha256_file, ExportParameters, QaDecision, QaFlag, QaQueue, QaStatu
 pub use raster::{
     export_geotiff_raster, RasterParams, RasterProduct, RasterSummary, MAX_RASTER_PIXELS,
 };
+pub use scalar_field::{
+    all_valid_bitset, apply_scalar_op, bake_scalar_rgb, is_valid_at, merge_scalar_fields,
+    set_valid_bit, slice_valid_mask_by_bools, slice_valid_mask_by_indices, OpaqueExtraBytes,
+    ScalarColormap, ScalarField, ScalarHistogram, ScalarMergeOptions, ScalarOp, ScalarValues,
+    MAX_LAS_EXTRA_NAME_BYTES, SCALAR_NODATA_U32,
+};
+pub use scalar_io::{
+    attach_paired_valid_masks, export_cloud_ascii_with_scalars, export_cloud_las_laz_with_scalars,
+    export_cloud_ply_with_scalars, extract_las_scalar_fields, load_ascii_scalar_fields,
+    parse_las_extra_bytes_vlr, LasExtraByteDesc, ScalarExportOptions, ScalarExportReport,
+};
 pub use scene::{
-    f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_json,
-    parse_matrix4x4_str, transform_cloud, validate_affine_matrix4x4, validate_cloud_name,
-    MergeOptions, MergeResult, SceneCloud, SceneCloudSummary, SceneTree, TransformOptions,
-    TransformResult, AFFINE_EPS, MAX_MERGE_HALF_EXTENT_M, MAX_SCENE_CLOUDS,
+    f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_str,
+    transform_cloud, validate_affine_matrix4x4, validate_cloud_name, MergeOptions, MergeResult,
+    SceneCloud, SceneCloudSummary, SceneTree, TransformOptions, TransformResult, AFFINE_EPS,
+    MAX_MERGE_HALF_EXTENT_M, MAX_SCENE_CLOUDS,
 };
 pub use scene_merge_io::{
-    stream_merge_las_files, write_transformed_las_laz, StreamMergeOptions, StreamMergeReport,
-    MAX_STREAM_LAS_SCALE_M,
+    parse_matrix4x4_json, stream_merge_las_files, write_transformed_las_laz, StreamMergeOptions,
+    StreamMergeReport, MAX_STREAM_LAS_SCALE_M,
 };
 pub use section::{normalize_azimuth_deg, SectionAlignment};
 pub use segment::{
