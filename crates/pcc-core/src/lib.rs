@@ -2,6 +2,8 @@ pub mod align;
 mod align_icp;
 mod align_pairs;
 pub mod alignment;
+pub mod ascii_io;
+pub mod ascii_parse;
 pub mod asprs_grid;
 pub mod audit;
 pub mod bev;
@@ -72,6 +74,14 @@ pub use align_pairs::{
 pub use alignment::{
     format_station, format_station_offset, parse_landxml_alignment, parse_landxml_alignment_str,
     AlignmentFrame, CorridorAlignment, StationOffset,
+};
+pub use ascii_io::{
+    load_ascii_path, load_ascii_path_with_mapping, load_last_ascii_mapping, peek_ascii_cloud,
+    peek_ascii_cloud_with_delimiter, save_last_ascii_mapping, stream_from_ascii_path,
+    stream_from_ascii_path_with_mapping,
+};
+pub use ascii_parse::{
+    is_ascii_cloud_path, AsciiColumnRole, AsciiDelimiter, AsciiMapping, AsciiPeek,
 };
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};

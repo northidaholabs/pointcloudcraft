@@ -1,5 +1,6 @@
 mod adapt_bridge;
 mod ai_bridge;
+mod ascii_dialog;
 mod cli_args;
 mod control_server;
 mod copc_bridge;
@@ -560,6 +561,7 @@ impl eframe::App for PccApp {
         self.draw_mcp_connect_window(ctx);
         self.draw_x9_scanner_window(ctx);
         self.draw_gcp_window(ctx);
+        self.draw_ascii_mapping_dialog(ctx);
         self.draw_surface_window(ctx);
         self.draw_survey_engineering_windows(ctx);
 
@@ -752,6 +754,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         last_camera_interaction: None,
         fps_ema: 60.0,
     };
+    app.file_dialogs.skip_ascii_mapping_dialog = true;
     app.init_startup_lines(startup_pending);
     app
 }

@@ -32,6 +32,8 @@ pub(crate) struct FileDialogState {
     pub(crate) load_workspace_rx: Option<Receiver<Option<PathBuf>>>,
     pub(crate) open_dxf_rx: Option<Receiver<Option<PathBuf>>>,
     pub(crate) dialog_opener: Option<DialogOpener>,
+    pub(crate) ascii_dialog: Option<crate::ascii_dialog::AsciiImportDialog>,
+    pub(crate) skip_ascii_mapping_dialog: bool,
 }
 
 impl FileDialogState {
@@ -58,7 +60,8 @@ impl FileDialogState {
 /// Classify a dropped or picked path without touching the filesystem.
 ///
 /// Handles `.pcc.json` (case-insensitive) as `Workspace`, `.dxf` as `DxfOverlay`,
-/// and `.las`, `.laz`, `.ply`, `.tzf`, and `.e57` as `PointCloud`.
+/// and `.las`, `.laz`, `.ply`, `.tzf`, `.e57`, `.xyz`, `.txt`, `.csv`, `.asc`,
+/// and `.pts` as `PointCloud`.
 /// Plain `.json` and all other extensions are classified as `Unsupported`.
 pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -75,7 +78,9 @@ pub(crate) fn classify_dropped_path(path: &Path) -> DroppedFileKind {
         .as_deref()
     {
         Some("dxf") => DroppedFileKind::DxfOverlay,
-        Some("las" | "laz" | "ply" | "tzf" | "e57") => DroppedFileKind::PointCloud,
+        Some("las" | "laz" | "ply" | "tzf" | "e57" | "xyz" | "txt" | "csv" | "asc" | "pts") => {
+            DroppedFileKind::PointCloud
+        }
         _ => DroppedFileKind::Unsupported,
     }
 }
@@ -96,14 +101,16 @@ fn ensure_workspace_extension(path: PathBuf) -> PathBuf {
 fn default_workspace_filename(cloud_name: &str) -> String {
     let trimmed = cloud_name.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let stem = [".laz", ".las", ".ply", ".tzf", ".e57"]
-        .iter()
-        .find_map(|ext| {
-            lower
-                .ends_with(ext)
-                .then(|| &trimmed[..trimmed.len().saturating_sub(ext.len())])
-        })
-        .unwrap_or(trimmed);
+    let stem = [
+        ".laz", ".las", ".ply", ".tzf", ".e57", ".xyz", ".txt", ".csv", ".asc", ".pts",
+    ]
+    .iter()
+    .find_map(|ext| {
+        lower
+            .ends_with(ext)
+            .then(|| &trimmed[..trimmed.len().saturating_sub(ext.len())])
+    })
+    .unwrap_or(trimmed);
     let sanitized: String = stem
         .chars()
         .map(|c| {
@@ -150,7 +157,9 @@ impl PccApp {
         ui.menu_button("File", |ui| {
             if ui
                 .button(format!("Open Cloud… ({m}+O)"))
-                .on_hover_text("Open a .laz, .las, .tzf, .ply, or .e57 point cloud")
+                .on_hover_text(
+                    "Open a .laz, .las, .tzf, .ply, .e57, .xyz, .txt, .csv, .asc, or .pts point cloud",
+                )
                 .clicked()
             {
                 self.open_file_dialog_async();
@@ -345,7 +354,7 @@ impl PccApp {
             DroppedFileKind::Unsupported => {
                 let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                 self.status_msg = format!(
-                    "Unsupported file type: {label} (expected .las, .laz, .ply, .tzf, .e57, .dxf, or .pcc.json)"
+                    "Unsupported file type: {label} (expected .las, .laz, .ply, .tzf, .e57, .xyz, .txt, .csv, .asc, .pts, .dxf, or .pcc.json)"
                 );
             }
         }
@@ -700,6 +709,12 @@ mod tests {
             "Site.E57",
             "/data/scan.E57",
             "/data/sub/cloud.LaZ",
+            "cloud.xyz",
+            "CLOUD.XYZ",
+            "scan.txt",
+            "scan.csv",
+            "scan.asc",
+            "scan.pts",
         ];
         for p in clouds {
             assert_eq!(
@@ -726,7 +741,7 @@ mod tests {
         }
 
         for p in [
-            "notes.txt",
+            "notes.md",
             "data.foo",
             "plain.json",
             "pcc.json",
@@ -784,7 +799,7 @@ mod tests {
         let orig_counts = app.qa_queue.counts();
         let orig_undo = app.undo_stack.len();
 
-        for bad in ["notes.txt", "data.foo", "plain.json"] {
+        for bad in ["notes.md", "data.foo", "plain.json"] {
             app.route_dropped_file(PathBuf::from(bad));
             assert!(
                 app.status_msg.contains("Unsupported file type"),
@@ -1242,7 +1257,7 @@ mod tests {
         let mut app = test_app(false);
         let dropped = vec![
             egui::DroppedFile {
-                path: Some(PathBuf::from("first.txt")),
+                path: Some(PathBuf::from("first.md")),
                 ..Default::default()
             },
             egui::DroppedFile {
@@ -1268,7 +1283,7 @@ mod tests {
         );
         assert!(
             app.status_msg
-                .contains("expected .las, .laz, .ply, .tzf, .e57, .dxf, or .pcc.json"),
+                .contains("expected .las, .laz, .ply, .tzf, .e57, .xyz, .txt, .csv, .asc, .pts, .dxf, or .pcc.json"),
             "unexpected status: {}",
             app.status_msg
         );

@@ -287,3 +287,11 @@ features:
     required_terms:
       - "segment|crop box"
       - "new cloud|keep inside|keep outside"
+
+  - id: "ascii_xyz_point_cloud_import"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "\\.xyz|ASCII"
+      - "column mapping|\\.pts|\\.csv"

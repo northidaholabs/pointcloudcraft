@@ -22,14 +22,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a .las/.laz point cloud and print a deterministic JSON summary
+    /// Inspect a point cloud and print a deterministic JSON summary
     Inspect {
-        /// Path to a .las or .laz file (omit to inspect the built-in demo corridor)
+        /// Path to a .las, .laz, .e57, .xyz, .txt, .csv, .asc, or .pts file (omit to inspect the built-in demo corridor)
         path: Option<PathBuf>,
     },
     /// Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density and CRS warnings)
     Audit {
-        /// Path to a .las or .laz file (omit to audit the built-in demo corridor)
+        /// Path to a .las, .laz, .e57, .xyz, .txt, .csv, .asc, or .pts file (omit to audit the built-in demo corridor)
         path: Option<PathBuf>,
     },
     /// Export the synthetic demo corridor DXF + cryptographic receipt.json
