@@ -169,9 +169,14 @@ impl PccApp {
     }
 
     pub(crate) fn scene_select_cloud(&mut self, id: u64) -> Result<(), String> {
+        if id == self.cloud.id {
+            return Ok(());
+        }
+        let before = self.snapshot_cloud_edit();
         let mut tree = self.snapshot_scene_tree();
         tree.select(id).map_err(|e| e.to_string())?;
         self.apply_scene_tree(tree, true);
+        self.push_cloud_undo(before);
         self.status_msg = format!(
             "Active cloud: {} ({} pts)",
             self.cloud.name,
@@ -181,18 +186,36 @@ impl PccApp {
     }
 
     pub(crate) fn scene_rename_cloud(&mut self, id: u64, name: String) -> Result<String, String> {
+        let prev = self.scene_cloud_by_id(id).map(|c| c.name.clone());
+        let before = self.snapshot_cloud_edit();
         let mut tree = self.snapshot_scene_tree();
         let clean = tree.rename(id, name).map_err(|e| e.to_string())?;
         self.apply_scene_tree(tree, false);
+        if prev.as_deref() != Some(clean.as_str()) {
+            self.push_cloud_undo(before);
+        }
         self.status_msg = format!("Renamed cloud {id} to {clean}");
         Ok(clean)
     }
 
     pub(crate) fn scene_set_visibility(&mut self, id: u64, visible: bool) -> Result<(), String> {
+        let prev = if id == self.cloud.id {
+            Some(self.crop.active_visible)
+        } else {
+            self.crop
+                .scene
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.visible)
+        };
+        let before = self.snapshot_cloud_edit();
         let mut tree = self.snapshot_scene_tree();
         tree.set_visibility(id, visible)
             .map_err(|e| e.to_string())?;
         self.apply_scene_tree(tree, false);
+        if prev != Some(visible) {
+            self.push_cloud_undo(before);
+        }
         if id == self.cloud.id {
             if visible {
                 self.pending_gpu_clear = false;
@@ -669,5 +692,41 @@ mod tests {
         assert!(app.crop.active_visible);
         assert!(!app.pending_gpu_clear);
         assert!(app.pending_gpu_upload.is_some());
+    }
+
+    #[test]
+    fn rename_and_visibility_are_undoable_with_zero_retained_bytes() {
+        let mut app = test_app(false);
+        let id = app.cloud.id;
+        let orig_name = app.cloud.name.clone();
+        let mut live = HashSet::new();
+        live.insert(app.cloud.points.as_ptr() as usize);
+
+        app.scene_rename_cloud(id, "renamed_cloud".into()).unwrap();
+        app.scene_set_visibility(id, false).unwrap();
+        assert_eq!(app.undo_stack.len(), 2);
+        let retained: usize = app
+            .undo_stack
+            .iter()
+            .map(|s| pcc_core::unique_retained_bytes(&live, collect_snapshot_buffers(s)))
+            .sum();
+        assert_eq!(
+            retained, 0,
+            "Tier-1 metadata undo must retain 0 point bytes"
+        );
+
+        assert!(app.undo());
+        assert!(app.crop.active_visible);
+        assert!(app.pending_gpu_upload.is_some());
+        assert!(!app.pending_gpu_clear);
+
+        assert!(app.undo());
+        assert_eq!(app.cloud.name, orig_name);
+
+        let id2 = app.scene_clone_cloud(id, Some("second".into())).unwrap();
+        app.scene_select_cloud(id2).unwrap();
+        assert_eq!(app.cloud.id, id2);
+        assert!(app.undo());
+        assert_eq!(app.cloud.id, id);
     }
 }

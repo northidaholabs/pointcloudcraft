@@ -44,6 +44,7 @@ struct InputHeaderMeta {
     sha256: String,
     crs: CrsInfo,
     wkt: Option<String>,
+    crs_vlrs: Vec<las::Vlr>,
     scale: [f64; 3],
     offset: [f64; 3],
     version: (u8, u8),
@@ -163,7 +164,7 @@ fn choose_output_grid(
         let half_span = (union_max[k] - union_min[k]).abs() * 0.5;
         let midpoint = 0.5 * (union_min[k] + union_max[k]);
         let s = widen_scale_to_fit(finest, half_span);
-        if s > MAX_STREAM_LAS_SCALE_M {
+        if s > MAX_STREAM_LAS_SCALE_M && s > finest {
             if !allow_coarse_scale {
                 return Err(PccError::InvalidData(format!(
                     "Streaming LAS merge axis {k} span ({:.2} m) requires scale {s:.6} m > {MAX_STREAM_LAS_SCALE_M:.3} m (1 mm limit). Pass --allow-coarse-scale to proceed.",
@@ -304,6 +305,16 @@ pub fn stream_merge_las_files(
             union_min[k] = union_min[k].min(scan_min[k]);
             union_max[k] = union_max[k].max(scan_max[k]);
         }
+        let crs_vlrs: Vec<las::Vlr> = header
+            .vlrs()
+            .iter()
+            .chain(header.evlrs().iter())
+            .filter(|v| {
+                v.user_id.eq_ignore_ascii_case("LASF_Projection")
+                    && matches!(v.record_id, 34735..=34737)
+            })
+            .cloned()
+            .collect();
         let sha256 = sha256_file(path)?;
         metas.push(InputHeaderMeta {
             path: path.clone(),
@@ -311,6 +322,7 @@ pub fn stream_merge_las_files(
             sha256,
             crs: crs.clone(),
             wkt: crs.wkt.clone(),
+            crs_vlrs,
             scale,
             offset,
             version: ver,
@@ -366,6 +378,15 @@ pub fn stream_merge_las_files(
             builder.evlrs.push(vlr);
         } else {
             builder.vlrs.push(vlr);
+        }
+    } else if !metas[0].crs_vlrs.is_empty() {
+        builder.has_wkt_crs = false;
+        for vlr in &metas[0].crs_vlrs {
+            if vlr.data.len() > u16::MAX as usize {
+                builder.evlrs.push(vlr.clone());
+            } else {
+                builder.vlrs.push(vlr.clone());
+            }
         }
     }
 
@@ -899,6 +920,106 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.starts_with("stale_header_bounds:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn differing_offsets_at_native_0_01_scale_small_span_merges_without_coarse_flag() {
+        let dir = std::env::temp_dir().join(format!("pcc_merge_001_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.las");
+        let b = dir.join("b.las");
+        let out = dir.join("out.las");
+        write_test_las(
+            &a,
+            [0.01, 0.01, 0.01],
+            [0.0, 0.0, 0.0],
+            &[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            None,
+        );
+        write_test_las(
+            &b,
+            [0.01, 0.01, 0.01],
+            [1.0, 0.0, 0.0],
+            &[[10.0, 0.0, 0.0]],
+            None,
+        );
+        let rep = stream_merge_las_files(&[a, b], &out, StreamMergeOptions::default()).unwrap();
+        assert_eq!(rep.point_count, 3);
+        assert_eq!(rep.scale, [0.01, 0.01, 0.01]);
+        assert!(!rep.exact_grid_preserved);
+        assert!(!rep
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("coarse_las_scale")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_merge_preserves_geokey_only_las12_epsg26911_crs() {
+        let dir = std::env::temp_dir().join(format!("pcc_merge_geokey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_geokey_las12 = |path: &Path, offset: [f64; 3], pt: [f64; 3]| {
+            let mut builder = las::Builder::from((1, 2));
+            builder.point_format = las::point::Format::new(2).unwrap();
+            builder.transforms = las::Vector {
+                x: las::Transform {
+                    scale: 0.001,
+                    offset: offset[0],
+                },
+                y: las::Transform {
+                    scale: 0.001,
+                    offset: offset[1],
+                },
+                z: las::Transform {
+                    scale: 0.001,
+                    offset: offset[2],
+                },
+            };
+            // GeoKeyDirectoryTag (34735): header + ProjectedCSTypeGeoKey (3072) = 26911 + ProjLinearUnitsGeoKey (3076) = 9001
+            let mut data = Vec::with_capacity(24);
+            for v in [1u16, 1, 0, 2, 3072, 0, 1, 26911, 3076, 0, 1, 9001] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            builder.vlrs.push(las::Vlr {
+                user_id: "LASF_Projection".into(),
+                record_id: 34735,
+                description: "GeoKeyDirectoryTag".into(),
+                data,
+            });
+            let mut writer = las::Writer::from_path(path, builder.into_header().unwrap()).unwrap();
+            writer
+                .write_point(las::Point {
+                    x: pt[0],
+                    y: pt[1],
+                    z: pt[2],
+                    color: Some(las::Color::new(10, 20, 30)),
+                    ..Default::default()
+                })
+                .unwrap();
+            writer.close().unwrap();
+        };
+        let a = dir.join("a_gk.las");
+        let b = dir.join("b_gk.las");
+        let out = dir.join("merged_gk.las");
+        write_geokey_las12(
+            &a,
+            [500_000.0, 5_000_000.0, 0.0],
+            [500_001.0, 5_000_001.0, 1.0],
+        );
+        write_geokey_las12(
+            &b,
+            [500_000.0, 5_000_000.0, 0.0],
+            [500_002.0, 5_000_002.0, 2.0],
+        );
+        let rep = stream_merge_las_files(&[a, b], &out, StreamMergeOptions::default()).unwrap();
+        assert_eq!(rep.point_count, 2);
+        let reader = las::Reader::from_path(&out).unwrap();
+        let crs = extract_crs_from_header(reader.header());
+        assert!(crs.label.contains("26911"), "got crs label={}", crs.label);
+        assert_eq!(crs.units, "m");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

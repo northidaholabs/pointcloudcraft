@@ -210,7 +210,13 @@ impl PccApp {
         self.crop.scene = snap.scene;
         self.crop.selection = snap.selection;
         self.class_counts = compute_class_counts(&self.cloud.points);
-        self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+        if self.crop.active_visible {
+            self.pending_gpu_clear = false;
+            self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+        } else {
+            self.pending_gpu_upload = None;
+            self.pending_gpu_clear = true;
+        }
         self.invalidate_spatial_index();
         self.schedule_spatial_index_build();
         self.refresh_lines();

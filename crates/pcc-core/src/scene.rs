@@ -545,19 +545,28 @@ pub fn transform_cloud(
         && (r[0][0] * r[0][2] + r[1][0] * r[1][2] + r[2][0] * r[2][2]).abs() < 1e-6
         && (r[0][1] * r[0][2] + r[1][1] * r[1][2] + r[2][1] * r[2][2]).abs() < 1e-6
         && _det > 0.0;
-    let (method_label, recorded_scale) = if is_rigid_or_sim {
-        ("affine_4x4", mean_scale)
+    let (method_label, recorded_transform) = if is_rigid_or_sim && mean_scale > 0.0 {
+        let inv = 1.0 / mean_scale;
+        let rot = [
+            [r[0][0] * inv, r[0][1] * inv, r[0][2] * inv],
+            [r[1][0] * inv, r[1][1] * inv, r[1][2] * inv],
+            [r[2][0] * inv, r[2][1] * inv, r[2][2] * inv],
+        ];
+        (
+            "affine_4x4",
+            RigidTransform3d {
+                rotation: rot,
+                translation: [matrix[0][3], matrix[1][3], matrix[2][3]],
+                scale: mean_scale,
+                pivot_world: [0.0, 0.0, 0.0],
+            },
+        )
     } else {
-        ("affine_4x4_general", mean_scale)
+        ("affine_4x4_general", RigidTransform3d::identity())
     };
     out.registration = Some(RegistrationProvenance {
         method: method_label.into(),
-        transform: RigidTransform3d {
-            rotation: r,
-            translation: [matrix[0][3], matrix[1][3], matrix[2][3]],
-            scale: recorded_scale,
-            pivot_world: [0.0, 0.0, 0.0],
-        },
+        transform: recorded_transform,
         dz_shift: None,
         before_rmse: 0.0,
         after_rmse: 0.0,
@@ -976,6 +985,7 @@ mod tests {
             transform_cloud(&cloud, &sheared, TransformOptions::default()).unwrap();
         let reg = xformed.registration.as_ref().unwrap();
         assert_eq!(reg.method, "affine_4x4_general");
+        assert_eq!(reg.transform, RigidTransform3d::identity());
         assert_eq!(reg.affine_matrix4x4, Some(sheared));
         assert_eq!(
             reg.prior_registration.as_ref().unwrap().method,
@@ -1035,5 +1045,43 @@ mod tests {
         assert_eq!(tiles[1]["name"], "tile_b");
         assert!(rec["worst_case_f32_error_m"].as_f64().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn similarity_2x_transform_stores_orthonormal_rotation_without_double_scaling() {
+        let cloud = make_cloud(
+            "sim",
+            [10.0, 20.0, 30.0],
+            &[[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+            "meters",
+        );
+        // 2x uniform scale + 90-degree Z rotation + translation [1, 2, 3].
+        let m = [
+            [0.0, -2.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (xformed, _res) = transform_cloud(&cloud, &m, TransformOptions::default()).unwrap();
+        let reg = xformed.registration.as_ref().unwrap();
+        assert_eq!(reg.method, "affine_4x4");
+        assert!((reg.transform.scale - 2.0).abs() < 1e-12);
+        let rot = reg.transform.rotation;
+        for (c, _) in rot.iter().enumerate() {
+            let norm =
+                (rot[0][c] * rot[0][c] + rot[1][c] * rot[1][c] + rot[2][c] * rot[2][c]).sqrt();
+            assert!((norm - 1.0).abs() < 1e-12, "column {c} norm={norm}");
+        }
+        let p = [11.0, 22.0, 33.0];
+        let got = reg.transform.transform_point_world(p);
+        let exp = apply_affine_world(&m, p);
+        for k in 0..3 {
+            assert!(
+                (got[k] - exp[k]).abs() < 1e-9,
+                "axis {k}: got={} exp={}",
+                got[k],
+                exp[k]
+            );
+        }
     }
 }

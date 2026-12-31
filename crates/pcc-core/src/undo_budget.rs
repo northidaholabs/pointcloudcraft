@@ -139,6 +139,24 @@ pub fn enforce_tier2_undo_budget<T>(
         }
     }
 
+    // Drop oversized individual redo entries BEFORE evicting valid undo history.
+    let mut idx = redo.len();
+    while idx > 0 {
+        idx -= 1;
+        let entry_bytes = unique_retained_bytes(live_ptrs, extract_buffers(&redo[idx]));
+        if entry_bytes > budget_bytes {
+            redo.remove(idx);
+            evicted_redo += 1;
+            if warning.is_none() {
+                warning = Some(format!(
+                    "Redo entry dropped: snapshot requires {:.1} MiB, exceeding undo budget {:.1} MiB (set PCC_UNDO_BUDGET_MB to raise).",
+                    entry_bytes as f64 / (1024.0 * 1024.0),
+                    budget_bytes as f64 / (1024.0 * 1024.0),
+                ));
+            }
+        }
+    }
+
     let mut retained = measure_stacks(live_ptrs, undo, redo, &extract_buffers);
     while retained > budget_bytes {
         if undo.len() > 1 {
@@ -224,6 +242,20 @@ mod tests {
         assert_eq!(rep3.evicted_undo, 0);
         assert_eq!(mixed, vec![(1, 300), (2, 300)]);
         assert_eq!(rep3.retained_bytes_after, 600);
+    }
+
+    #[test]
+    fn oversized_redo_dropped_without_evicting_valid_undo_history() {
+        let live = HashSet::new();
+        let mut undo = vec![(1usize, 300usize), (2, 300)];
+        let mut redo = vec![(3usize, 2048usize)];
+        let rep = enforce_tier2_undo_budget(1024, &live, &mut undo, &mut redo, |e| vec![*e]);
+        assert!(redo.is_empty());
+        assert_eq!(undo.len(), 2);
+        assert_eq!(rep.evicted_undo, 0);
+        assert_eq!(rep.evicted_redo, 1);
+        assert_eq!(rep.retained_bytes_after, 600);
+        assert!(rep.warning.is_some());
     }
 
     #[test]
