@@ -362,6 +362,7 @@ pub fn write_export_receipt_with_meta(
     receipt.exact_grid_preserved = meta.exact_grid_preserved;
     receipt.worst_case_f32_error_m = meta.worst_case_f32_error_m;
     receipt.warnings = meta.warnings.clone();
+    crate::scene::apply_registration_receipt_defaults(&mut receipt, cloud);
     receipt.write_json_atomic(receipt_path)?;
     Ok(receipt)
 }

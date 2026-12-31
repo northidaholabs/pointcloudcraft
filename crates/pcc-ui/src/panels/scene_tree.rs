@@ -142,6 +142,10 @@ impl PccApp {
             self.crop.active_visible = act.visible;
             if activate_changed && act.id != prev_active_id {
                 self.activate_cloud_entity(act.cloud);
+                if !act.visible {
+                    self.pending_gpu_upload = None;
+                    self.pending_gpu_clear = true;
+                }
             } else {
                 self.cloud = act.cloud;
             }
@@ -190,6 +194,13 @@ impl PccApp {
             .map_err(|e| e.to_string())?;
         self.apply_scene_tree(tree, false);
         if id == self.cloud.id {
+            if visible {
+                self.pending_gpu_clear = false;
+                self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+            } else {
+                self.pending_gpu_upload = None;
+                self.pending_gpu_clear = true;
+            }
             self.refresh_lines();
         }
         Ok(())
@@ -640,5 +651,23 @@ mod tests {
         assert!(
             app.undo_stack.len() + app.redo_stack.len() <= crate::workspace::MAX_UNDO_HISTORY + 1
         );
+    }
+
+    #[test]
+    fn scene_hide_active_cloud_clears_gpu_upload_and_reshow_reuploads() {
+        let mut app = test_app(false);
+        let id = app.cloud.id;
+        app.pending_gpu_upload = Some(Arc::clone(&app.cloud.points));
+        app.pending_gpu_clear = false;
+
+        app.scene_set_visibility(id, false).unwrap();
+        assert!(!app.crop.active_visible);
+        assert!(app.pending_gpu_upload.is_none());
+        assert!(app.pending_gpu_clear);
+
+        app.scene_set_visibility(id, true).unwrap();
+        assert!(app.crop.active_visible);
+        assert!(!app.pending_gpu_clear);
+        assert!(app.pending_gpu_upload.is_some());
     }
 }

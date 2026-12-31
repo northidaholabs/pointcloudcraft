@@ -246,10 +246,10 @@ pub use raster::{
     export_geotiff_raster, RasterParams, RasterProduct, RasterSummary, MAX_RASTER_PIXELS,
 };
 pub use scene::{
-    f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_str,
-    transform_cloud, validate_affine_matrix4x4, validate_cloud_name, MergeOptions, MergeResult,
-    SceneCloud, SceneCloudSummary, SceneTree, TransformOptions, TransformResult, AFFINE_EPS,
-    MAX_MERGE_HALF_EXTENT_M, MAX_SCENE_CLOUDS,
+    f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_json,
+    parse_matrix4x4_str, transform_cloud, validate_affine_matrix4x4, validate_cloud_name,
+    MergeOptions, MergeResult, SceneCloud, SceneCloudSummary, SceneTree, TransformOptions,
+    TransformResult, AFFINE_EPS, MAX_MERGE_HALF_EXTENT_M, MAX_SCENE_CLOUDS,
 };
 pub use scene_merge_io::{
     stream_merge_las_files, write_transformed_las_laz, StreamMergeOptions, StreamMergeReport,

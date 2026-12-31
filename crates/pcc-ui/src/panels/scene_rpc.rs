@@ -1,49 +1,11 @@
 //! Live JSON-RPC handlers for PointCloudCraft v1.3 Scene Tree operations.
 
 use crate::PccApp;
-use pcc_core::{parse_matrix4x4_file, parse_matrix4x4_str, MergeOptions, TransformOptions};
+use pcc_core::{parse_matrix4x4_json, MergeOptions, TransformOptions};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 fn parse_matrix_param(params: &Value) -> Result<[[f64; 4]; 4], String> {
-    if let Some(arr) = params.get("matrix").and_then(|v| v.as_array()) {
-        if arr.len() == 4 && arr[0].is_array() {
-            let mut m = [[0.0f64; 4]; 4];
-            for (r, row_v) in arr.iter().enumerate() {
-                let row = row_v
-                    .as_array()
-                    .ok_or_else(|| "matrix rows must be arrays of 4 numbers".to_string())?;
-                if row.len() != 4 {
-                    return Err("matrix rows must have exactly 4 entries".into());
-                }
-                for (c, val) in row.iter().enumerate() {
-                    m[r][c] = val
-                        .as_f64()
-                        .ok_or_else(|| "matrix entries must be numbers".to_string())?;
-                }
-            }
-            pcc_core::validate_affine_matrix4x4(&m).map_err(|e| e.to_string())?;
-            return Ok(m);
-        }
-        if arr.len() == 16 {
-            let mut m = [[0.0f64; 4]; 4];
-            for (i, val) in arr.iter().enumerate() {
-                m[i / 4][i % 4] = val
-                    .as_f64()
-                    .ok_or_else(|| "matrix entries must be numbers".to_string())?;
-            }
-            pcc_core::validate_affine_matrix4x4(&m).map_err(|e| e.to_string())?;
-            return Ok(m);
-        }
-        return Err("matrix must be a 4x4 nested array or 16-element flat array".into());
-    }
-    if let Some(raw) = params.get("matrix").and_then(|v| v.as_str()) {
-        return parse_matrix4x4_str(raw).map_err(|e| e.to_string());
-    }
-    if let Some(path) = params.get("matrix_file").and_then(|v| v.as_str()) {
-        return parse_matrix4x4_file(&PathBuf::from(path)).map_err(|e| e.to_string());
-    }
-    Err("Missing 'matrix' or 'matrix_file' parameter".into())
+    parse_matrix4x4_json(params).map_err(|e| e.to_string())
 }
 
 impl PccApp {

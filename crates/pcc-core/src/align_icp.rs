@@ -347,6 +347,9 @@ pub fn align_icp_point_to_plane(
         reference_file,
         reference_sha256: reference.input_sha256.clone(),
         affine_matrix4x4: None,
+        prior_registration: None,
+        worst_case_f32_error_m: None,
+        input_tiles: None,
         applied_at_utc: now_utc_iso(),
     };
     cloud.registration = Some(prov.clone());

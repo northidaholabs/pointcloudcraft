@@ -42,13 +42,10 @@ struct InputHeaderMeta {
     path: PathBuf,
     name: String,
     sha256: String,
-    point_count: u64,
     crs: CrsInfo,
     wkt: Option<String>,
     scale: [f64; 3],
     offset: [f64; 3],
-    min_world: [f64; 3],
-    max_world: [f64; 3],
     version: (u8, u8),
 }
 
@@ -222,9 +219,9 @@ pub fn stream_merge_las_files(
     let mut any_v14 = false;
 
     for (idx, path) in inputs.iter().enumerate() {
-        let reader = las::Reader::from_path(path)?;
-        let header = reader.header();
-        let crs = extract_crs_from_header(header);
+        let mut reader = las::Reader::from_path(path)?;
+        let header = reader.header().clone();
+        let crs = extract_crs_from_header(&header);
         let bounds = header.bounds();
         let transforms = header.transforms();
         let scale = [transforms.x.scale, transforms.y.scale, transforms.z.scale];
@@ -233,14 +230,8 @@ pub fn stream_merge_las_files(
             transforms.y.offset,
             transforms.z.offset,
         ];
-        let min_w = [bounds.min.x, bounds.min.y, bounds.min.z];
-        let max_w = [bounds.max.x, bounds.max.y, bounds.max.z];
-        if !min_w.iter().all(|v| v.is_finite()) || !max_w.iter().all(|v| v.is_finite()) {
-            return Err(PccError::InvalidData(format!(
-                "Input header bounds are non-finite: {}",
-                path.display()
-            )));
-        }
+        let hdr_min = [bounds.min.x, bounds.min.y, bounds.min.z];
+        let hdr_max = [bounds.max.x, bounds.max.y, bounds.max.z];
         if idx > 0 {
             if let Err(err) = validate_crs_compatible(&metas[0].crs, &crs) {
                 if !opts.allow_mixed_crs {
@@ -249,10 +240,6 @@ pub fn stream_merge_las_files(
                 warnings.push(format!("mixed_crs_override: {}", path.display()));
             }
         }
-        for k in 0..3 {
-            union_min[k] = union_min[k].min(min_w[k]);
-            union_max[k] = union_max[k].max(max_w[k]);
-        }
         let pf = header.point_format();
         has_color |= pf.has_color;
         has_gps_time |= pf.has_gps_time;
@@ -260,23 +247,72 @@ pub fn stream_merge_las_files(
         if ver >= (1, 4) {
             any_v14 = true;
         }
-        let sha256 = sha256_file(path)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("input.las")
             .to_string();
+        if pf.has_nir {
+            warnings.push(format!(
+                "attribute_dropped: file={name}, attribute=nir, format={}",
+                pf.to_u8().unwrap_or(0)
+            ));
+        }
+        if pf.has_waveform {
+            warnings.push(format!(
+                "attribute_dropped: file={name}, attribute=waveform, format={}",
+                pf.to_u8().unwrap_or(0)
+            ));
+        }
+        if pf.extra_bytes > 0 {
+            warnings.push(format!(
+                "attribute_dropped: file={name}, attribute=extra_bytes, bytes={}",
+                pf.extra_bytes
+            ));
+        }
+        let mut scan_min = [f64::INFINITY; 3];
+        let mut scan_max = [f64::NEG_INFINITY; 3];
+        let mut scanned_count = 0u64;
+        for pt_res in reader.points() {
+            let pt = pt_res?;
+            let coords = [pt.x, pt.y, pt.z];
+            if !coords.iter().all(|v| v.is_finite()) {
+                return Err(PccError::InvalidData(format!(
+                    "Input file contains non-finite coordinates: {}",
+                    path.display()
+                )));
+            }
+            for k in 0..3 {
+                scan_min[k] = scan_min[k].min(coords[k]);
+                scan_max[k] = scan_max[k].max(coords[k]);
+            }
+            scanned_count += 1;
+        }
+        if scanned_count == 0 {
+            return Err(PccError::InvalidData(format!(
+                "Cannot stream-merge empty LAS/LAZ file: {}",
+                path.display()
+            )));
+        }
+        let header_stale = !hdr_min.iter().all(|v| v.is_finite())
+            || !hdr_max.iter().all(|v| v.is_finite())
+            || (0..3).any(|k| scan_min[k] < hdr_min[k] - 1e-9 || scan_max[k] > hdr_max[k] + 1e-9);
+        if header_stale {
+            warnings.push(format!("stale_header_bounds: file={name}"));
+        }
+        for k in 0..3 {
+            union_min[k] = union_min[k].min(scan_min[k]);
+            union_max[k] = union_max[k].max(scan_max[k]);
+        }
+        let sha256 = sha256_file(path)?;
         metas.push(InputHeaderMeta {
             path: path.clone(),
             name,
             sha256,
-            point_count: header.number_of_points(),
             crs: crs.clone(),
             wkt: crs.wkt.clone(),
             scale,
             offset,
-            min_world: min_w,
-            max_world: max_w,
             version: ver,
         });
     }
@@ -378,7 +414,9 @@ pub fn stream_merge_las_files(
                 if !use_v14 && !has_gps_time {
                     pt.gps_time = None;
                 }
-                let _ = (meta.min_world, meta.max_world, meta.point_count);
+                pt.nir = None;
+                pt.waveform = None;
+                pt.extra_bytes.clear();
                 writer.write_point(pt)?;
                 count += 1;
             }
@@ -768,6 +806,99 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .starts_with("transform_extent_exceeds_1mm_precision")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_merge_warns_when_format8_nir_attribute_dropped() {
+        let dir = std::env::temp_dir().join(format!("pcc_merge_nir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_fmt8 = |path: &Path, pts: &[[f64; 3]]| {
+            let mut builder = las::Builder::from((1, 4));
+            builder.point_format = las::point::Format::new(8).unwrap();
+            builder.transforms = las::Vector {
+                x: las::Transform {
+                    scale: 0.001,
+                    offset: 0.0,
+                },
+                y: las::Transform {
+                    scale: 0.001,
+                    offset: 0.0,
+                },
+                z: las::Transform {
+                    scale: 0.001,
+                    offset: 0.0,
+                },
+            };
+            let mut writer = las::Writer::from_path(path, builder.into_header().unwrap()).unwrap();
+            for p in pts {
+                let pt = las::Point {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2],
+                    color: Some(las::Color::new(100, 200, 300)),
+                    gps_time: Some(1.0),
+                    nir: Some(500),
+                    ..Default::default()
+                };
+                writer.write_point(pt).unwrap();
+            }
+            writer.close().unwrap();
+        };
+        let a = dir.join("a_nir.las");
+        let b = dir.join("b_nir.las");
+        let out = dir.join("merged_nir.las");
+        write_fmt8(&a, &[[0.0, 0.0, 0.0]]);
+        write_fmt8(&b, &[[5.0, 0.0, 0.0]]);
+        let rep = stream_merge_las_files(&[a, b], &out, StreamMergeOptions::default()).unwrap();
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("attribute_dropped:") && w.contains("attribute=nir")));
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep.receipt_path).unwrap()).unwrap();
+        assert!(rec["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("attribute=nir")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_merge_reconciles_stale_narrow_header_bounds() {
+        let dir = std::env::temp_dir().join(format!("pcc_merge_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a_stale.las");
+        let b = dir.join("b_ok.las");
+        let out = dir.join("merged_stale.las");
+        write_test_las(
+            &a,
+            [0.001, 0.001, 0.001],
+            [0.0, 0.0, 0.0],
+            &[[0.0, 0.0, 0.0], [100_000.0, 0.0, 0.0]],
+            None,
+        );
+        // Corrupt header max_x in place to a stale narrow bound (10.0 m instead of 100_000.0 m).
+        let mut bytes = std::fs::read(&a).unwrap();
+        let stale_max_x = 10.0f64.to_le_bytes();
+        bytes[179..187].copy_from_slice(&stale_max_x);
+        std::fs::write(&a, bytes).unwrap();
+        write_test_las(
+            &b,
+            [0.002, 0.002, 0.002],
+            [1.0, 0.0, 0.0],
+            &[[1.0, 0.0, 0.0]],
+            None,
+        );
+        let rep = stream_merge_las_files(&[a, b], &out, StreamMergeOptions::default()).unwrap();
+        assert_eq!(rep.point_count, 3);
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("stale_header_bounds:")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

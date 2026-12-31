@@ -1,9 +1,8 @@
 //! MCP tool schemas and headless/live dispatch for v1.3 Scene Tree operations.
 
 use pcc_core::{
-    parse_matrix4x4_file, parse_matrix4x4_str, send_control_request, stream_merge_las_files,
-    transform_cloud, validate_affine_matrix4x4, write_transformed_las_laz, PointCloud,
-    StreamMergeOptions, TransformOptions,
+    parse_matrix4x4_json, send_control_request, stream_merge_las_files, transform_cloud,
+    write_transformed_las_laz, PointCloud, StreamMergeOptions, TransformOptions,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -77,44 +76,7 @@ pub(crate) fn scene_mcp_tool_defs() -> Vec<Value> {
 }
 
 fn parse_matrix_value(args: &Value) -> Result<[[f64; 4]; 4], String> {
-    if let Some(arr) = args.get("matrix").and_then(|v| v.as_array()) {
-        if arr.len() == 4 && arr[0].is_array() {
-            let mut m = [[0.0f64; 4]; 4];
-            for (r, rv) in arr.iter().enumerate() {
-                let row = rv
-                    .as_array()
-                    .ok_or_else(|| "matrix rows must be arrays of 4 numbers".to_string())?;
-                if row.len() != 4 {
-                    return Err("matrix rows must have 4 entries".into());
-                }
-                for (c, v) in row.iter().enumerate() {
-                    m[r][c] = v
-                        .as_f64()
-                        .ok_or_else(|| "matrix entries must be numbers".to_string())?;
-                }
-            }
-            validate_affine_matrix4x4(&m).map_err(|e| e.to_string())?;
-            return Ok(m);
-        }
-        if arr.len() == 16 {
-            let mut m = [[0.0f64; 4]; 4];
-            for (i, v) in arr.iter().enumerate() {
-                m[i / 4][i % 4] = v
-                    .as_f64()
-                    .ok_or_else(|| "matrix entries must be numbers".to_string())?;
-            }
-            validate_affine_matrix4x4(&m).map_err(|e| e.to_string())?;
-            return Ok(m);
-        }
-        return Err("matrix must be a 4x4 nested array or 16-element array".into());
-    }
-    if let Some(s) = args.get("matrix").and_then(|v| v.as_str()) {
-        return parse_matrix4x4_str(s).map_err(|e| e.to_string());
-    }
-    if let Some(p) = args.get("matrix_file").and_then(|v| v.as_str()) {
-        return parse_matrix4x4_file(Path::new(p)).map_err(|e| e.to_string());
-    }
-    Err("Missing 'matrix' or 'matrix_file'".into())
+    parse_matrix4x4_json(args).map_err(|e| e.to_string())
 }
 
 pub(crate) fn try_handle_scene_mcp_tool(

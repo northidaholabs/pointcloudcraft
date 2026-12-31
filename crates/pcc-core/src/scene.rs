@@ -120,11 +120,11 @@ impl SceneTree {
         self.clouds.iter_mut().find(|e| e.id == id)
     }
 
-    pub fn active(&self) -> &SceneCloud {
+    pub fn active(&self) -> Option<&SceneCloud> {
         self.clouds
             .iter()
             .find(|e| e.id == self.active_id)
-            .unwrap_or(&self.clouds[0])
+            .or_else(|| self.clouds.first())
     }
 
     pub fn add(&mut self, cloud: PointCloud, activate: bool) -> Result<u64> {
@@ -372,6 +372,55 @@ pub fn parse_matrix4x4_file(path: &Path) -> Result<[[f64; 4]; 4]> {
     parse_matrix4x4_str(&raw)
 }
 
+/// Parse and affine-validate a JSON object containing `"matrix"` (4×4 nested array,
+/// 16-element flat array, or whitespace/comma string) or `"matrix_file"` (file path).
+pub fn parse_matrix4x4_json(params: &serde_json::Value) -> Result<[[f64; 4]; 4]> {
+    if let Some(arr) = params.get("matrix").and_then(|v| v.as_array()) {
+        if arr.len() == 4 && arr[0].is_array() {
+            let mut m = [[0.0f64; 4]; 4];
+            for (r, row_v) in arr.iter().enumerate() {
+                let row = row_v.as_array().ok_or_else(|| {
+                    PccError::InvalidData("matrix rows must be arrays of 4 numbers".into())
+                })?;
+                if row.len() != 4 {
+                    return Err(PccError::InvalidData(
+                        "matrix rows must have exactly 4 entries".into(),
+                    ));
+                }
+                for (c, val) in row.iter().enumerate() {
+                    m[r][c] = val.as_f64().ok_or_else(|| {
+                        PccError::InvalidData("matrix entries must be numbers".into())
+                    })?;
+                }
+            }
+            let _ = validate_affine_matrix4x4(&m)?;
+            return Ok(m);
+        }
+        if arr.len() == 16 {
+            let mut m = [[0.0f64; 4]; 4];
+            for (i, val) in arr.iter().enumerate() {
+                m[i / 4][i % 4] = val.as_f64().ok_or_else(|| {
+                    PccError::InvalidData("matrix entries must be numbers".into())
+                })?;
+            }
+            let _ = validate_affine_matrix4x4(&m)?;
+            return Ok(m);
+        }
+        return Err(PccError::InvalidData(
+            "matrix must be a 4x4 nested array or 16-element flat array".into(),
+        ));
+    }
+    if let Some(raw) = params.get("matrix").and_then(|v| v.as_str()) {
+        return parse_matrix4x4_str(raw);
+    }
+    if let Some(path) = params.get("matrix_file").and_then(|v| v.as_str()) {
+        return parse_matrix4x4_file(Path::new(path));
+    }
+    Err(PccError::InvalidData(
+        "Missing 'matrix' or 'matrix_file' parameter".into(),
+    ))
+}
+
 #[inline]
 fn apply_affine_world(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
     [
@@ -480,16 +529,33 @@ pub fn transform_cloud(
     out.origin_world = new_origin;
     out.bounds = bounds;
     out.points = Arc::new(new_pts);
+    let r = [
+        [matrix[0][0], matrix[0][1], matrix[0][2]],
+        [matrix[1][0], matrix[1][1], matrix[1][2]],
+        [matrix[2][0], matrix[2][1], matrix[2][2]],
+    ];
+    let c0_norm = (r[0][0] * r[0][0] + r[1][0] * r[1][0] + r[2][0] * r[2][0]).sqrt();
+    let c1_norm = (r[0][1] * r[0][1] + r[1][1] * r[1][1] + r[2][1] * r[2][1]).sqrt();
+    let c2_norm = (r[0][2] * r[0][2] + r[1][2] * r[1][2] + r[2][2] * r[2][2]).sqrt();
+    let mean_scale = (c0_norm + c1_norm + c2_norm) / 3.0;
+    let is_rigid_or_sim = (c0_norm - mean_scale).abs() < 1e-6
+        && (c1_norm - mean_scale).abs() < 1e-6
+        && (c2_norm - mean_scale).abs() < 1e-6
+        && (r[0][0] * r[0][1] + r[1][0] * r[1][1] + r[2][0] * r[2][1]).abs() < 1e-6
+        && (r[0][0] * r[0][2] + r[1][0] * r[1][2] + r[2][0] * r[2][2]).abs() < 1e-6
+        && (r[0][1] * r[0][2] + r[1][1] * r[1][2] + r[2][1] * r[2][2]).abs() < 1e-6
+        && _det > 0.0;
+    let (method_label, recorded_scale) = if is_rigid_or_sim {
+        ("affine_4x4", mean_scale)
+    } else {
+        ("affine_4x4_general", mean_scale)
+    };
     out.registration = Some(RegistrationProvenance {
-        method: "affine_4x4".into(),
+        method: method_label.into(),
         transform: RigidTransform3d {
-            rotation: [
-                [matrix[0][0], matrix[0][1], matrix[0][2]],
-                [matrix[1][0], matrix[1][1], matrix[1][2]],
-                [matrix[2][0], matrix[2][1], matrix[2][2]],
-            ],
+            rotation: r,
             translation: [matrix[0][3], matrix[1][3], matrix[2][3]],
-            scale: 1.0,
+            scale: recorded_scale,
             pivot_world: [0.0, 0.0, 0.0],
         },
         dz_shift: None,
@@ -501,6 +567,12 @@ pub fn transform_cloud(
         reference_file: None,
         reference_sha256: None,
         affine_matrix4x4: Some(*matrix),
+        prior_registration: cloud.registration.clone().map(Box::new),
+        worst_case_f32_error_m: Some(worst_err),
+        input_tiles: cloud
+            .registration
+            .as_ref()
+            .and_then(|reg| reg.input_tiles.clone()),
         applied_at_utc: now_utc_iso(),
     });
 
@@ -655,7 +727,23 @@ pub fn merge_clouds(
         has_rgb,
         has_classifications: has_cls,
         points: Arc::new(merged_pts),
-        registration: None,
+        registration: Some(RegistrationProvenance {
+            method: "merge".into(),
+            transform: RigidTransform3d::identity(),
+            dz_shift: None,
+            before_rmse: 0.0,
+            after_rmse: 0.0,
+            before_rmse_z: None,
+            after_rmse_z: None,
+            control_count: 0,
+            reference_file: None,
+            reference_sha256: None,
+            affine_matrix4x4: None,
+            prior_registration: None,
+            worst_case_f32_error_m: Some(worst_err),
+            input_tiles: Some(source_inputs.clone()),
+            applied_at_utc: now_utc_iso(),
+        }),
     };
     let result = MergeResult {
         name,
@@ -667,6 +755,23 @@ pub fn merge_clouds(
         warnings,
     };
     Ok((out, result))
+}
+
+pub(crate) fn apply_registration_receipt_defaults(
+    receipt: &mut crate::Receipt,
+    cloud: &PointCloud,
+) {
+    let Some(reg) = cloud.registration.as_ref() else {
+        return;
+    };
+    if receipt.worst_case_f32_error_m.is_none() {
+        receipt.worst_case_f32_error_m = reg.worst_case_f32_error_m;
+    }
+    if receipt.input_tiles.is_empty() {
+        if let Some(tiles) = reg.input_tiles.as_ref().filter(|t| !t.is_empty()) {
+            receipt.input_tiles = tiles.clone();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -828,5 +933,107 @@ mod tests {
         let removed = tree.delete(b_id).unwrap();
         assert_eq!(removed.id, b_id);
         assert_eq!(tree.active_id(), a_id);
+
+        let empty = SceneTree::from_parts(Vec::new(), 0);
+        assert!(empty.active().is_none());
+    }
+
+    #[test]
+    fn align_then_transform_then_export_preserves_both_registrations() {
+        let dir = std::env::temp_dir().join(format!("pcc_chain_prov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cloud = make_cloud(
+            "scan",
+            [100.0, 200.0, 10.0],
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            "meters",
+        );
+        cloud.registration = Some(RegistrationProvenance {
+            method: "helmert_3d".into(),
+            transform: RigidTransform3d::vertical_shift(0.5),
+            dz_shift: Some(0.5),
+            before_rmse: 0.25,
+            after_rmse: 0.01,
+            before_rmse_z: None,
+            after_rmse_z: None,
+            control_count: 4,
+            reference_file: Some("ref.csv".into()),
+            reference_sha256: Some("abc".into()),
+            affine_matrix4x4: None,
+            prior_registration: None,
+            worst_case_f32_error_m: None,
+            input_tiles: None,
+            applied_at_utc: "2026-01-01T00:00:00Z".into(),
+        });
+        let sheared = [
+            [1.0, 0.2, 0.0, 5.0],
+            [0.0, 1.0, 0.0, 6.0],
+            [0.0, 0.0, 1.0, 7.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (xformed, _res) =
+            transform_cloud(&cloud, &sheared, TransformOptions::default()).unwrap();
+        let reg = xformed.registration.as_ref().unwrap();
+        assert_eq!(reg.method, "affine_4x4_general");
+        assert_eq!(reg.affine_matrix4x4, Some(sheared));
+        assert_eq!(
+            reg.prior_registration.as_ref().unwrap().method,
+            "helmert_3d"
+        );
+
+        let out_las = dir.join("chained.las");
+        let rec_path = crate::receipt_path_for_export(&out_las);
+        crate::export_cloud_las_laz(&xformed, &out_las, u32::MAX, None).unwrap();
+        crate::write_export_receipt_with_meta(
+            &xformed,
+            &out_las,
+            &crate::QaQueue::default(),
+            &rec_path,
+            &crate::ExportReceiptMeta::default(),
+        )
+        .unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+        assert_eq!(rec["registration"]["method"], "affine_4x4_general");
+        assert!(rec["registration"]["affine_matrix4x4"].is_array());
+        assert_eq!(
+            rec["registration"]["prior_registration"]["method"],
+            "helmert_3d"
+        );
+        assert!(rec["worst_case_f32_error_m"].as_f64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_clouds_then_export_preserves_input_tiles_and_error_bound() {
+        let dir = std::env::temp_dir().join(format!("pcc_merge_prov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = make_cloud("tile_a", [0.0, 0.0, 0.0], &[[0.0, 0.0, 0.0]], "meters");
+        a.input_sha256 = Some("1111".into());
+        let mut b = make_cloud("tile_b", [10.0, 0.0, 0.0], &[[0.0, 0.0, 0.0]], "meters");
+        b.input_sha256 = Some("2222".into());
+        let (merged, _res) = merge_clouds(&[&a, &b], MergeOptions::default()).unwrap();
+
+        let out_las = dir.join("merged.las");
+        let rec_path = crate::receipt_path_for_export(&out_las);
+        crate::export_cloud_las_laz(&merged, &out_las, u32::MAX, None).unwrap();
+        crate::write_export_receipt_with_meta(
+            &merged,
+            &out_las,
+            &crate::QaQueue::default(),
+            &rec_path,
+            &crate::ExportReceiptMeta::default(),
+        )
+        .unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+        let tiles = rec["input_tiles"].as_array().unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0]["name"], "tile_a");
+        assert_eq!(tiles[1]["name"], "tile_b");
+        assert!(rec["worst_case_f32_error_m"].as_f64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
