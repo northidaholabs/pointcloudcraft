@@ -4,12 +4,9 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
-Reserved for follow-on v1.2 tools still in review: subsampling, XYZ/ASCII import, crop to a new cloud with a 3D box, and on-screen point-pair picking.
+Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair picking.
 
-### Added
-- **Point cloud subsampling (`pcc subsample` / `pcc_subsample` / `Survey -> Subsample Cloud…`)**: writes a new LAS/LAZ cloud and leaves the source unchanged. Methods are random by target count or percent, spatial by minimum point spacing in cloud units, and voxel grid. Classification, intensity, RGB, and GPS time are kept. LAS/LAZ/COPC inputs stream without loading the full source. The desktop action is undoable.
-
-## [1.2.0] - Unreleased
+## [1.2.0] - 2026-12-30
 
 ### Added
 - **Bare-earth ground classification (`pcc classify-ground` / `pcc_classify_ground` / `Survey -> Bare-Earth Ground (CSF)`)**: classifies unclassified scans into ASPRS Class 2 (Ground) and non-ground in place, keeps point order, and records undoable class deltas so Ground+Road, Road Z-Slab, and TIN DTM work on raw scans.
@@ -19,6 +16,7 @@ Reserved for follow-on v1.2 tools still in review: subsampling, XYZ/ASCII import
 - **Corridor alignment, stationing, and curb template stepping (`pcc alignment` / `pcc template-step` / `pcc_alignment` / `pcc_template_step` / `Survey -> Corridor Alignment & Curb Stepping`)**: imports DXF or LandXML 1.2 alignments, reports live station and offset, steps a curb template along the alignment, and exports station/offset CSV plus multi-station cross-section DXF.
 - **Overhead clearance analysis (`pcc clearance` / `pcc_clearance` / `Survey -> Clearance Analysis`)**: measures vertical clearance and horizontal obstructions against a corridor alignment or XY grid, flags violations, and exports CSV, 3D DXF vectors, and `receipt.json`.
 - **GeoTIFF raster export (`pcc raster` / `pcc_export_raster` / `Export -> GeoTIFF Raster`)**: writes georeferenced DSM, DTM, canopy height, hillshade, ortho RGB, and ortho intensity GeoTIFFs with a `.tfw` worldfile and SHA-256 `receipt.json`.
+- **Point cloud subsampling (`pcc subsample` / `pcc_subsample` / `Survey -> Subsample Cloud…`)**: writes a new LAS/LAZ cloud and leaves the source unchanged. Methods are random by target count or percent, spatial by minimum point spacing in cloud units, and voxel grid. Classification, intensity, RGB, and GPS time are kept. LAS/LAZ/COPC inputs stream without loading the full source. The desktop action is undoable.
 - Licensed AI model bundles (`.nilm`) now include the optional topography and airborne models. PointCloudCraft checks each bundle and loads it in memory, so decrypted model files never touch your disk.
 
 ### Fixed
