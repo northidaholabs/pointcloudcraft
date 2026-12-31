@@ -23,6 +23,6 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 
 | Feature | Surveyor Workflow | Impact | Status |
 |---|---|---|---|
-| On-screen point-pair picking for Helmert registration | Click matching points on a reference cloud and an aligned cloud instead of typing CSV pairs | Faster coarse alignment before ICP on overlapping scans | Closed in this PR |
+| On-screen point-pair picking for Helmert registration | Click matching points on a reference cloud and an aligned cloud instead of typing CSV pairs | Faster coarse alignment before ICP on overlapping scans | Merged (PR #94) |
 
 None currently open. Log newly observed surveyor gaps here with workflow, impact, and status.
