@@ -409,7 +409,7 @@ fn discretize_spiral(
 
 /// Parse a LandXML 1.2 `.xml` `<Alignment>` (`<Line>`, `<Curve>`, `<Spiral>`).
 pub fn parse_landxml_alignment(path: &Path) -> Result<CorridorAlignment> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = crate::landxml_read::read_landxml_text(path)?;
     parse_landxml_alignment_str(&raw)
 }
 
@@ -541,5 +541,23 @@ mod tests {
             "az={}",
             mid_frame.azimuth_deg
         );
+    }
+
+    #[test]
+    fn parse_landxml_alignment_reads_iso_8859_1_file() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>",
+            "<LandXML><Alignments><Alignment name=\"caf\u{e9}\" staStart=\"0\">",
+            "<CoordGeom><Line><Start>0 0</Start><End>0 10</End></Line></CoordGeom>",
+            "</Alignment></Alignments></LandXML>"
+        );
+        let latin1: Vec<u8> = xml.chars().map(|c| c as u8).collect();
+        let path =
+            std::env::temp_dir().join(format!("pcc_lx_align_latin1_{}.xml", std::process::id()));
+        std::fs::write(&path, latin1).unwrap();
+        let al = parse_landxml_alignment(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(al.name, "café");
+        assert!((al.total_length - 10.0).abs() < 1e-9);
     }
 }

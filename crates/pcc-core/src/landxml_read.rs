@@ -7,6 +7,53 @@ use crate::{BareEarthSurface, PccError, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Decode LandXML bytes as text.
+///
+/// Accepts UTF-8 (with or without BOM), UTF-16 with BOM, and ISO-8859-1 /
+/// Windows-1252 when the XML declaration or payload is not valid UTF-8.
+pub(crate) fn decode_landxml_bytes(bytes: &[u8]) -> Result<String> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(bytes[3..].to_vec()).map_err(|e| {
+            PccError::InvalidData(format!("LandXML UTF-8 BOM payload is invalid: {e}"))
+        });
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(bytes, true);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(bytes, false);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => Ok(bytes.iter().map(|&b| b as char).collect()),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+        return Err(PccError::InvalidData(
+            "LandXML UTF-16 payload has an odd byte length".into(),
+        ));
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes[2..].as_chunks::<2>().0 {
+        let unit = if little_endian {
+            u16::from_le_bytes(*chunk)
+        } else {
+            u16::from_be_bytes(*chunk)
+        };
+        units.push(unit);
+    }
+    String::from_utf16(&units)
+        .map_err(|e| PccError::InvalidData(format!("LandXML UTF-16 payload is invalid: {e}")))
+}
+
+/// Read a LandXML file from disk and decode it to Unicode text.
+pub(crate) fn read_landxml_text(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    decode_landxml_bytes(&bytes)
+}
+
 /// Extract attribute value (double or single quoted) from an XML opening tag slice.
 pub(crate) fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     let needle = format!("{attr}=");
@@ -23,7 +70,7 @@ pub(crate) fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> 
 
 /// Parse a LandXML 1.2 `.xml` file containing a `<Surface>` (`<Pnts>` + `<Faces>`).
 pub fn parse_landxml_surface(path: &Path) -> Result<BareEarthSurface> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = read_landxml_text(path)?;
     parse_landxml_surface_str(&raw)
 }
 
@@ -245,5 +292,38 @@ mod tests {
         let z_mid = sampler.sample_z(500_005.0, 5_200_005.0).unwrap();
         assert!((z_mid - 102.0).abs() < 1e-3, "got {z_mid}");
         assert!(sampler.sample_z(500_050.0, 5_200_050.0).is_none());
+    }
+
+    #[test]
+    fn decode_landxml_bytes_accepts_iso_8859_1_and_utf16() {
+        let latin1 =
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><LandXML><!-- caf\xe9 --></LandXML>";
+        let decoded = decode_landxml_bytes(latin1).unwrap();
+        assert!(decoded.contains("caf\u{e9}"));
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in "<LandXML/>".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_landxml_bytes(&utf16).unwrap(), "<LandXML/>");
+    }
+
+    #[test]
+    fn parse_landxml_surface_reads_iso_8859_1_file() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n",
+            "<LandXML><Surfaces><Surface name=\"caf\u{e9}\"><Definition surfType=\"TIN\">",
+            "<Pnts>",
+            "<P id=\"1\">0 0 1</P><P id=\"2\">0 10 1</P><P id=\"3\">10 0 1</P>",
+            "</Pnts><Faces><F>1 2 3</F></Faces>",
+            "</Definition></Surface></Surfaces></LandXML>"
+        );
+        let latin1: Vec<u8> = xml.chars().map(|c| c as u8).collect();
+        let path = std::env::temp_dir().join(format!("pcc_lx_latin1_{}.xml", std::process::id()));
+        std::fs::write(&path, latin1).unwrap();
+        let parsed = parse_landxml_surface(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parsed.nodes.len(), 3);
+        assert_eq!(parsed.faces.len(), 1);
     }
 }

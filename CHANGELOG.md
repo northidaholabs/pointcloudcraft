@@ -6,6 +6,9 @@ All notable changes to PointCloudCraft are documented in this file.
 
 Follow-on tools in review: XYZ/ASCII import and point-pair picking.
 
+### Fixed
+- **LandXML import of ISO-8859-1 and UTF-16 files**: surface and alignment readers now decode LandXML that is not UTF-8, including files declared as ISO-8859-1.
+
 ## [1.2.0] - 2026-12-31
 
 ### Added
