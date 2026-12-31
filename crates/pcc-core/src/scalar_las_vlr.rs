@@ -24,6 +24,7 @@ pub struct LasExtraByteDesc {
     pub scale: Option<f64>,
     pub offset: Option<f64>,
     pub raw_record: Vec<u8>,
+    pub channel: Option<u8>,
     pub emit_vlr: bool,
 }
 
@@ -217,12 +218,9 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
             let options = rec[3];
             let name = parse_c_str(&rec[4..36]);
             if data_type == 0 {
-                let len = u16::from_le_bytes([rec[0], rec[1]]) as usize;
-                let byte_len = if len > 0 {
-                    len
-                } else {
-                    (options as usize).max(1)
-                };
+                // ASPRS LAS 1.4 R15 Table 25: undocumented `data_type == 0` encodes byte length
+                // directly in `options` (`rec[3]`).
+                let byte_len = options as usize;
                 out.push(LasExtraByteDesc {
                     data_type: 0,
                     options,
@@ -233,9 +231,10 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                     scale: None,
                     offset: None,
                     raw_record: rec.to_vec(),
+                    channel: None,
                     emit_vlr: true,
                 });
-                byte_offset += byte_len;
+                byte_offset = byte_offset.saturating_add(byte_len);
                 continue;
             }
             let elem_sz = scalar_type_size(data_type);
@@ -255,9 +254,10 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                     scale,
                     offset,
                     raw_record: rec.to_vec(),
+                    channel: None,
                     emit_vlr: true,
                 });
-                byte_offset += elem_sz;
+                byte_offset = byte_offset.saturating_add(elem_sz);
             } else if (11..=30).contains(&data_type) {
                 let base_idx = (data_type - 11) % 10 + 1;
                 let channels = (data_type - 11) / 10 + 2;
@@ -287,9 +287,10 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                         scale,
                         offset,
                         raw_record: rec.to_vec(),
+                        channel: Some(ch),
                         emit_vlr: ch == 0,
                     });
-                    byte_offset += sz;
+                    byte_offset = byte_offset.saturating_add(sz);
                 }
             }
         }
@@ -437,7 +438,29 @@ pub struct LasExtraChunkDecoder {
 }
 
 impl LasExtraChunkDecoder {
-    pub fn new(descs: &[LasExtraByteDesc], initial_cap: usize) -> Result<Self> {
+    pub fn new(
+        descs: &[LasExtraByteDesc],
+        extra_stride: usize,
+        initial_cap: usize,
+    ) -> Result<Self> {
+        let mut total_desc_bytes = 0usize;
+        for d in descs {
+            if d.data_type == 0 && d.byte_len == 0 {
+                return Err(PccError::InvalidData(format!(
+                    "LAS Extra Bytes undocumented descriptor '{}' has invalid byte length 0",
+                    d.name
+                )));
+            }
+            total_desc_bytes = total_desc_bytes.checked_add(d.byte_len).ok_or_else(|| {
+                PccError::InvalidData("LAS Extra Bytes descriptor lengths overflow usize".into())
+            })?;
+        }
+        if total_desc_bytes != extra_stride {
+            return Err(PccError::InvalidData(format!(
+                "LAS Extra Bytes descriptor byte sum ({total_desc_bytes}) does not match point_format.extra_bytes ({extra_stride})"
+            )));
+        }
+
         let mut opaque_descs = Vec::new();
         let mut opaque_vlr = Vec::new();
         let mut opaque_bpp = 0usize;
@@ -476,6 +499,7 @@ impl LasExtraChunkDecoder {
                 field_name: d.name.clone(),
                 raw_record: raw_rec,
                 byte_len: d.byte_len,
+                channel: d.channel,
                 emit_vlr: d.emit_vlr,
             });
             cols.push(ScalarColState {
@@ -489,7 +513,11 @@ impl LasExtraChunkDecoder {
             opaque_descs,
             opaque_vlr,
             opaque_bpp,
-            opaque_data: Vec::with_capacity(initial_cap.saturating_mul(opaque_bpp)),
+            opaque_data: Vec::with_capacity(
+                initial_cap
+                    .saturating_mul(opaque_bpp)
+                    .min(256 * 1024 * 1024),
+            ),
             cols,
             layout,
             count: 0,
@@ -552,9 +580,44 @@ impl LasExtraChunkDecoder {
     }
 }
 
+pub(crate) fn validate_cloud_sidecar_lengths(cloud: &PointCloud) -> Result<()> {
+    let n = cloud.points.len();
+    let expected_mask = n.div_ceil(8);
+    for (k, f) in &cloud.scalar_fields {
+        if f.values.len() != n {
+            return Err(PccError::InvalidData(format!(
+                "Scalar field '{k}' length {} does not match point count {n}",
+                f.values.len()
+            )));
+        }
+        if let Some(m) = f.valid_mask.as_deref() {
+            if m.len() != expected_mask {
+                return Err(PccError::InvalidData(format!(
+                    "Scalar field '{k}' valid_mask byte length {} does not match expected {expected_mask} for {n} points",
+                    m.len()
+                )));
+            }
+        }
+    }
+    if let Some(op) = &cloud.opaque_extra_bytes {
+        let expected_opaque = n.checked_mul(op.bytes_per_point).ok_or_else(|| {
+            PccError::InvalidData("Opaque extra bytes size overflow for point count".into())
+        })?;
+        if op.bytes_per_point == 0 || op.data.len() != expected_opaque {
+            return Err(PccError::InvalidData(format!(
+                "Opaque extra bytes buffer length {} does not match expected {expected_opaque} ({n} points x {} B/pt)",
+                op.data.len(),
+                op.bytes_per_point
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn can_reuse_scalar_slot(
     field_name: &str,
     raw_rec: &[u8; EXTRA_BYTES_REC_LEN],
+    channel: Option<u8>,
     field: &ScalarField,
     kept: &[usize],
     opts: &ScalarExportOptions,
@@ -562,13 +625,26 @@ pub(crate) fn can_reuse_scalar_slot(
     if opts.mask_fill.is_some() || opts.rename_scalars.contains_key(field_name) {
         return false;
     }
-    let dt = raw_rec[2];
+    let raw_dt = raw_rec[2];
     let rec_opts = raw_rec[3];
-    let rec_sc = ((rec_opts & 0x08) != 0)
-        .then(|| f64::from_le_bytes(raw_rec[112..120].try_into().unwrap_or([0; 8])));
-    let rec_of = ((rec_opts & 0x10) != 0)
-        .then(|| f64::from_le_bytes(raw_rec[136..144].try_into().unwrap_or([0; 8])));
-    if field.values.las_data_type() != dt
+    let (expected_dt, ch_idx) = if (11..=30).contains(&raw_dt) {
+        let Some(ch) = channel else {
+            return false;
+        };
+        ((raw_dt - 11) % 10 + 1, ch as usize)
+    } else if channel.is_some() {
+        return false;
+    } else {
+        (raw_dt, 0usize)
+    };
+    let sc_off = 112 + ch_idx * 8;
+    let of_off = 136 + ch_idx * 8;
+    let nd_off = 40 + ch_idx * 8;
+    let rec_sc = ((rec_opts & 0x08) != 0 && sc_off + 8 <= raw_rec.len())
+        .then(|| f64::from_le_bytes(raw_rec[sc_off..sc_off + 8].try_into().unwrap_or([0; 8])));
+    let rec_of = ((rec_opts & 0x10) != 0 && of_off + 8 <= raw_rec.len())
+        .then(|| f64::from_le_bytes(raw_rec[of_off..of_off + 8].try_into().unwrap_or([0; 8])));
+    if field.values.las_data_type() != expected_dt
         || field.scale.map(f64::to_bits) != rec_sc.map(f64::to_bits)
         || field.offset.map(f64::to_bits) != rec_of.map(f64::to_bits)
     {
@@ -579,9 +655,12 @@ pub(crate) fn can_reuse_scalar_slot(
     if !has_invalid {
         return true;
     }
+    let mut nd_raw = [0u8; 8];
+    if nd_off + 8 <= raw_rec.len() {
+        nd_raw.copy_from_slice(&raw_rec[nd_off..nd_off + 8]);
+    }
     if field.values.is_float() {
         let has_nd = (rec_opts & 0x01) != 0;
-        let nd_raw: [u8; 8] = raw_rec[40..48].try_into().unwrap_or([0; 8]);
         return kept.iter().all(|&i| {
             if is_valid_at(vm, i) {
                 return true;
@@ -597,9 +676,8 @@ pub(crate) fn can_reuse_scalar_slot(
             }
         });
     }
-    (rec_opts & 0x01) != 0 && {
-        let nd_raw: [u8; 8] = raw_rec[40..48].try_into().unwrap_or([0; 8]);
-        kept.iter().all(|&i| {
+    (rec_opts & 0x01) != 0
+        && kept.iter().all(|&i| {
             let mut b = Vec::with_capacity(8);
             push_scalar_le(&mut b, &field.values, i, false, &[0; 8], None);
             let eq = b.as_slice() == &nd_raw[..b.len()];
@@ -609,7 +687,6 @@ pub(crate) fn can_reuse_scalar_slot(
                 eq
             }
         })
-    }
 }
 
 pub(crate) fn transforms_fit_kept(cloud: &PointCloud, kept: &[usize], t: &[(f64, f64); 3]) -> bool {

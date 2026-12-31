@@ -31,9 +31,13 @@ fn eb_record(
     offset: Option<f64>,
 ) -> Vec<u8> {
     let mut rec = vec![0u8; 192];
-    rec[0..2].copy_from_slice(&len_if_opaque.to_le_bytes());
     rec[2] = data_type;
-    let mut o = options;
+    let mut o = if data_type == 0 {
+        // ASPRS LAS 1.4 R15 Table 25: undocumented `data_type == 0` stores byte length in `options`.
+        len_if_opaque as u8
+    } else {
+        options
+    };
     if scale.is_some() {
         o |= 0x08;
     }
@@ -1050,6 +1054,259 @@ fn no_extra_bytes_gps_las_allocates_no_point_attrs() {
             .and_then(|m| m.point_attrs.as_ref())
             .is_none(),
         "GPS-bearing LAS without Extra Bytes must not retain per-point LasPointAttrs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn las_extra_bytes_layout_mismatch_fails_closed() {
+    let dir = tmp_dir("eb_mismatch");
+    for (tag, extra_bytes, vlr_rec) in [
+        (
+            "overrun",
+            4u16,
+            eb_record(0, 7, 0, "too_wide_u64", None, None),
+        ),
+        (
+            "trailing",
+            6u16,
+            eb_record(0, 5, 0, "u32_short", None, None),
+        ),
+    ] {
+        let src = dir.join(format!("{tag}.las"));
+        let mut builder = las::Builder::from((1, 4));
+        let mut pf = las::point::Format::new(7).unwrap();
+        pf.extra_bytes = extra_bytes;
+        builder.point_format = pf;
+        builder.vlrs.push(las::Vlr {
+            user_id: "LASF_Spec".into(),
+            record_id: 4,
+            description: "Extra Bytes".into(),
+            data: vlr_rec,
+        });
+        let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+        writer
+            .write_point(las::Point {
+                x: 100.0,
+                y: 200.0,
+                z: 10.0,
+                gps_time: Some(1.0),
+                color: Some(las::Color::new(100, 200, 300)),
+                extra_bytes: vec![0x11; extra_bytes as usize],
+                ..Default::default()
+            })
+            .unwrap();
+        writer.close().unwrap();
+        let err = PointCloud::from_las_path(&src).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match point_format.extra_bytes"),
+            "tag={tag}: unexpected err {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn las_multichannel_data_type_13_and_opaque_roundtrip_byte_identical() {
+    let dir = tmp_dir("dt13_opaque");
+    let src = dir.join("src.las");
+    let dst = dir.join("dst.las");
+
+    // data_type 13 = 2 x u16 (4 bytes) per ASPRS LAS 1.4 Table 24, followed by spec-conformant
+    // 2-byte opaque block (options=2).
+    let dt13_rec = eb_record(0, 13, 0, "vec2u16", None, None);
+    let op_rec = eb_record(2, 0, 0, "vendor_opt", None, None);
+    assert_eq!(op_rec[0..2], [0, 0]);
+    assert_eq!(op_rec[3], 2);
+    let mut vlr_data = Vec::new();
+    vlr_data.extend_from_slice(&dt13_rec);
+    vlr_data.extend_from_slice(&op_rec);
+
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 6;
+    builder.point_format = pf;
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: 1000.0,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: 2000.0,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: 50.0,
+        },
+    };
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: vlr_data.clone(),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    writer
+        .write_point(las::Point {
+            x: 1001.0,
+            y: 2002.0,
+            z: 51.0,
+            intensity: 500,
+            gps_time: Some(42.5),
+            color: Some(las::Color::new(100, 200, 300)),
+            extra_bytes: vec![11, 22, 33, 44, 0xDE, 0xAD],
+            ..Default::default()
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    assert_eq!(cloud.scalar_fields.len(), 2);
+    export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+
+    let reader = las::Reader::from_path(&dst).unwrap();
+    let out_vlr = reader
+        .header()
+        .vlrs()
+        .iter()
+        .find(|v| v.user_id.eq_ignore_ascii_case("LASF_Spec") && v.record_id == 4)
+        .unwrap();
+    assert_eq!(out_vlr.data, vlr_data, "VLR bytes must match identically");
+    let (src_len, src_raw) = read_raw_las_point_bytes(&src);
+    let (dst_len, dst_raw) = read_raw_las_point_bytes(&dst);
+    assert_eq!(src_len, dst_len);
+    assert_eq!(src_raw, dst_raw, "raw point record bytes must match");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_rejects_stale_scalar_and_opaque_lengths() {
+    let dir = tmp_dir("stale_len");
+    let mut c = simple_cloud("stale", &[0.0, 1.0]);
+    c.scalar_fields.insert(
+        "s".into(),
+        ScalarField::new(
+            "s",
+            ScalarValues::U8(Arc::new(vec![1])), // len 1 != 2 points
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let def = ScalarExportOptions::default();
+    assert!(
+        export_cloud_las_laz_with_scalars(&c, &dir.join("s.las"), u32::MAX, None, &def).is_err()
+    );
+    assert!(export_cloud_ply_with_scalars(&c, &dir.join("s.ply"), &def).is_err());
+    assert!(export_cloud_ascii_with_scalars(&c, &dir.join("s.txt"), &def).is_err());
+
+    let mut op_c = simple_cloud("stale_op", &[0.0, 1.0]);
+    op_c.opaque_extra_bytes = Some(pcc_core::OpaqueExtraBytes {
+        bytes_per_point: 3,
+        data: Arc::new(vec![1, 2, 3]), // 3 != 2 * 3
+        raw_vlr_record: eb_record(3, 0, 0, "op", None, None),
+    });
+    assert!(
+        export_cloud_las_laz_with_scalars(&op_c, &dir.join("o.las"), u32::MAX, None, &def).is_err()
+    );
+    assert!(export_cloud_ply_with_scalars(&op_c, &dir.join("o.ply"), &def).is_err());
+    assert!(export_cloud_ascii_with_scalars(&op_c, &dir.join("o.txt"), &def).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_import_masks_bad_cells_without_demoting_u64_or_corrupting_ply_int() {
+    let dir = tmp_dir("text_mask_lossless");
+    let big1 = (1u64 << 60) + 1;
+    let big2 = (1u64 << 60) + 2;
+
+    // ASCII: short row missing `id` must NOT demote U64 to F64
+    let asc_p = dir.join("u64_short.txt");
+    std::fs::write(
+        &asc_p,
+        format!("x y z id\n0 0 0 {big1}\n1 0 0\n2 0 0 {big2}\n"),
+    )
+    .unwrap();
+    let (fields, warnings) = load_ascii_scalar_fields_with_mapping(&asc_p, None, true).unwrap();
+    let idf = &fields["id"];
+    let ScalarValues::U64(ref vals) = idf.values else {
+        panic!(
+            "expected U64 preserved without F64 demotion, got {:?}",
+            idf.values.type_name()
+        );
+    };
+    assert_eq!(vals[0], big1);
+    assert_eq!(vals[2], big2);
+    assert_eq!(idf.valid_count, 2);
+    assert!(!is_valid_at(
+        idf.valid_mask.as_deref().map(Vec::as_slice),
+        1
+    ));
+    assert!(warnings
+        .iter()
+        .any(|w| w.contains("malformed_scalar_value_masked")));
+
+    // ASCII PLY: bad int cell `"oops"` must be marked invalid, NOT valid 0
+    let ply_p = dir.join("bad_int.ply");
+    std::fs::write(
+        &ply_p,
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty int32 cls_ext\nend_header\n0 0 0 5\n1 0 0 oops\n2 0 0 9\n",
+    )
+    .unwrap();
+    let ply_cloud = PointCloud::from_las_path(&ply_p).unwrap();
+    let pf = &ply_cloud.scalar_fields["cls_ext"];
+    assert_eq!(pf.valid_count, 2);
+    assert!(is_valid_at(pf.valid_mask.as_deref().map(Vec::as_slice), 0));
+    assert!(!is_valid_at(pf.valid_mask.as_deref().map(Vec::as_slice), 1));
+    assert!(is_valid_at(pf.valid_mask.as_deref().map(Vec::as_slice), 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ascii_scalar_reader_uses_same_row_validation_as_xyz_loader() {
+    let dir = tmp_dir("ascii_unified_row");
+    let p = dir.join("unified.txt");
+    std::fs::write(
+        &p,
+        "Preamble\nE N H intensity dist\n10 20 30 100 1.5\nbad_x 20 30 100 9.9\n11 21 31 bad_int 8.8\n12 22 32 200 2.5\n",
+    )
+    .unwrap();
+    let mapping = AsciiMapping {
+        delimiter: AsciiDelimiter::Whitespace,
+        skip_lines: 2,
+        has_header: true,
+        decimal_comma: false,
+        columns: vec![
+            AsciiColumnRole::X,
+            AsciiColumnRole::Y,
+            AsciiColumnRole::Z,
+            AsciiColumnRole::Intensity,
+            AsciiColumnRole::Ignore,
+        ],
+    };
+    let (fields, warnings) =
+        load_ascii_scalar_fields_with_mapping(&p, Some(&mapping), true).unwrap();
+    assert_eq!(fields.len(), 1);
+    let dist = &fields["dist"];
+    assert_eq!(dist.values.len(), 2);
+    assert_eq!(dist.physical_value(0), Some(1.5));
+    assert_eq!(dist.physical_value(1), Some(2.5));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("malformed_ascii_row_skipped: 2")),
+        "expected 2 skipped rows warning, got {warnings:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

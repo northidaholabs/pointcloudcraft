@@ -295,7 +295,7 @@ impl ScanStats {
     }
 }
 
-struct ParsedRow {
+pub(crate) struct ParsedRow {
     xyz: [f64; 3],
     rgb: Option<[f64; 3]>,
     intensity: Option<f64>,
@@ -463,7 +463,11 @@ fn scan_ascii_bounds(
     Ok(stats)
 }
 
-fn parse_mapped_row(line: &str, mapping: &AsciiMapping, line_no: usize) -> Result<ParsedRow> {
+pub(crate) fn parse_mapped_row(
+    line: &str,
+    mapping: &AsciiMapping,
+    line_no: usize,
+) -> Result<ParsedRow> {
     let tokens = split_ascii_line(line, mapping.delimiter);
     let needed = mapping
         .columns

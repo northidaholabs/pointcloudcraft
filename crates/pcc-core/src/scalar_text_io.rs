@@ -7,7 +7,7 @@ use crate::ascii_parse::{
 use crate::export::{create_sibling_tmp, remove_tmp_best_effort, rename_or_cleanup};
 use crate::scalar_field::{is_valid_at, set_valid_bit, ScalarField, ScalarValues};
 use crate::scalar_io::{push_scalar_le, ScalarExportOptions, ScalarExportReport};
-use crate::scalar_las_vlr::validate_text_scalar_name;
+use crate::scalar_las_vlr::{validate_cloud_sidecar_lengths, validate_text_scalar_name};
 use crate::{PccError, PointCloud, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -84,6 +84,7 @@ pub fn export_cloud_ply_with_scalars(
     out_path: &Path,
     opts: &ScalarExportOptions,
 ) -> Result<ScalarExportReport> {
+    validate_cloud_sidecar_lengths(cloud)?;
     let mut warnings = Vec::new();
     if cloud.opaque_extra_bytes.is_some() {
         warnings.push("opaque_extra_bytes_skipped: PLY does not support LAS data_type 0".into());
@@ -185,6 +186,7 @@ pub fn export_cloud_ascii_with_scalars(
     out_path: &Path,
     opts: &ScalarExportOptions,
 ) -> Result<ScalarExportReport> {
+    validate_cloud_sidecar_lengths(cloud)?;
     let mut warnings = Vec::new();
     if cloud.opaque_extra_bytes.is_some() {
         warnings.push("opaque_extra_bytes_skipped: ASCII does not support LAS data_type 0".into());
@@ -288,7 +290,14 @@ pub fn export_cloud_ascii_with_scalars(
     })
 }
 
-enum ColAccum {
+struct ColAccum {
+    kind: ColKind,
+    mask: Vec<u8>,
+    any_invalid: bool,
+    count: usize,
+}
+
+enum ColKind {
     U64 { vals: Vec<u64>, all_zero_one: bool },
     I64(Vec<i64>),
     F64(Vec<f64>),
@@ -296,84 +305,119 @@ enum ColAccum {
 
 impl ColAccum {
     fn new() -> Self {
-        Self::U64 {
-            vals: Vec::new(),
-            all_zero_one: true,
+        Self {
+            kind: ColKind::U64 {
+                vals: Vec::new(),
+                all_zero_one: true,
+            },
+            mask: Vec::new(),
+            any_invalid: false,
+            count: 0,
+        }
+    }
+
+    fn record_slot(&mut self, valid: bool) {
+        let idx = self.count;
+        self.count += 1;
+        if idx.is_multiple_of(8) {
+            self.mask.push(0);
+        }
+        if valid {
+            set_valid_bit(&mut self.mask, idx, true);
+        } else {
+            self.any_invalid = true;
         }
     }
 
     fn push_str(&mut self, s: &str, decimal_comma: bool) -> bool {
         let trimmed = s.trim();
-        match self {
-            Self::U64 { vals, all_zero_one } => {
+        let ok = match &mut self.kind {
+            ColKind::U64 { vals, all_zero_one } => {
                 if let Ok(u) = trimmed.parse::<u64>() {
                     if u > 1 {
                         *all_zero_one = false;
                     }
                     vals.push(u);
-                    return true;
-                }
-                if let Ok(iv) = trimmed.parse::<i64>() {
+                    true
+                } else if let Ok(iv) = trimmed.parse::<i64>() {
                     if vals.iter().all(|&u| u <= i64::MAX as u64) {
                         let mut out: Vec<i64> = vals.iter().map(|&u| u as i64).collect();
                         out.push(iv);
-                        *self = Self::I64(out);
-                        return true;
+                        self.kind = ColKind::I64(out);
+                        true
+                    } else {
+                        // Preserve existing > i64::MAX u64 values losslessly; mask this row instead.
+                        vals.push(0);
+                        false
                     }
+                } else if let Ok(fv) = parse_ascii_f64(trimmed, decimal_comma) {
+                    if fv.is_finite() {
+                        let mut out: Vec<f64> = vals.iter().map(|&u| u as f64).collect();
+                        out.push(fv);
+                        self.kind = ColKind::F64(out);
+                        true
+                    } else {
+                        vals.push(0);
+                        false
+                    }
+                } else {
+                    // Missing/unparseable cell: keep U64 intact and mask this row invalid.
+                    vals.push(0);
+                    false
                 }
-                let (fv, ok) = parse_opt_f64(trimmed, decimal_comma);
-                let mut out: Vec<f64> = vals.iter().map(|&u| u as f64).collect();
-                out.push(fv);
-                *self = Self::F64(out);
-                ok
             }
-            Self::I64(vals) => {
+            ColKind::I64(vals) => {
                 if let Ok(iv) = trimmed.parse::<i64>() {
                     vals.push(iv);
-                    return true;
+                    true
+                } else if let Ok(fv) = parse_ascii_f64(trimmed, decimal_comma) {
+                    if fv.is_finite() {
+                        let mut out: Vec<f64> = vals.iter().map(|&i| i as f64).collect();
+                        out.push(fv);
+                        self.kind = ColKind::F64(out);
+                        true
+                    } else {
+                        vals.push(0);
+                        false
+                    }
+                } else {
+                    vals.push(0);
+                    false
                 }
-                let (fv, ok) = parse_opt_f64(trimmed, decimal_comma);
-                let mut out: Vec<f64> = vals.iter().map(|&i| i as f64).collect();
-                out.push(fv);
-                *self = Self::F64(out);
-                ok
             }
-            Self::F64(vals) => {
+            ColKind::F64(vals) => {
                 let (fv, ok) = parse_opt_f64(trimmed, decimal_comma);
                 vals.push(fv);
-                ok
+                ok && fv.is_finite()
             }
-        }
+        };
+        self.record_slot(ok);
+        ok
     }
 
-    fn push_nan(&mut self) {
-        match self {
-            Self::U64 { vals, .. } => {
-                let mut out: Vec<f64> = vals.iter().map(|&u| u as f64).collect();
-                out.push(f64::NAN);
-                *self = Self::F64(out);
-            }
-            Self::I64(vals) => {
-                let mut out: Vec<f64> = vals.iter().map(|&i| i as f64).collect();
-                out.push(f64::NAN);
-                *self = Self::F64(out);
-            }
-            Self::F64(vals) => vals.push(f64::NAN),
+    fn push_missing(&mut self) {
+        match &mut self.kind {
+            ColKind::U64 { vals, .. } => vals.push(0),
+            ColKind::I64(vals) => vals.push(0),
+            ColKind::F64(vals) => vals.push(f64::NAN),
         }
+        self.record_slot(false);
     }
 
-    fn into_values(self, name: &str) -> ScalarValues {
-        match self {
-            Self::U64 { vals, all_zero_one } => {
-                if name.ends_with("_valid") && all_zero_one {
+    fn into_parts(self, name: &str) -> (ScalarValues, Option<Arc<Vec<u8>>>) {
+        let sv = match self.kind {
+            ColKind::U64 { vals, all_zero_one } => {
+                if name.ends_with("_valid") && all_zero_one && !self.any_invalid {
                     ScalarValues::U8(Arc::new(vals.into_iter().map(|u| u as u8).collect()))
                 } else {
                     ScalarValues::U64(Arc::new(vals))
                 }
             }
-            Self::I64(vals) => ScalarValues::I64(Arc::new(vals)),
-            Self::F64(vals) => ScalarValues::F64(Arc::new(vals)),
-        }
+            ColKind::I64(vals) => ScalarValues::I64(Arc::new(vals)),
+            ColKind::F64(vals) => ScalarValues::F64(Arc::new(vals)),
+        };
+        let vm = self.any_invalid.then(|| Arc::new(self.mask));
+        (sv, vm)
     }
 }
 
@@ -498,32 +542,7 @@ pub fn load_ascii_scalar_fields_with_mapping(
                 .collect::<Vec<&str>>(),
         };
         if let Some(m) = mapping {
-            let needed_xyz = m
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    matches!(
-                        r,
-                        AsciiColumnRole::X | AsciiColumnRole::Y | AsciiColumnRole::Z
-                    )
-                })
-                .map(|(i, _)| i)
-                .max()
-                .unwrap_or(2);
-            let xyz_ok = toks.len() > needed_xyz
-                && m.columns.iter().enumerate().all(|(i, r)| {
-                    if !matches!(
-                        r,
-                        AsciiColumnRole::X | AsciiColumnRole::Y | AsciiColumnRole::Z
-                    ) {
-                        return true;
-                    }
-                    toks.get(i).is_some_and(|t| {
-                        parse_ascii_f64(t, decimal_comma).is_ok_and(f64::is_finite)
-                    })
-                });
-            if !xyz_ok {
+            if crate::ascii_io::parse_mapped_row(&line, m, line_no).is_err() {
                 skipped_rows += 1;
                 continue;
             }
@@ -536,7 +555,7 @@ pub fn load_ascii_scalar_fields_with_mapping(
                     }
                 }
                 None => {
-                    accums[ci].push_nan();
+                    accums[ci].push_missing();
                     bad_cells[ci] += 1;
                 }
             }
@@ -558,10 +577,10 @@ pub fn load_ascii_scalar_fields_with_mapping(
                 "malformed_scalar_value_masked: {name} ({bad} row(s))"
             ));
         }
-        let sv = acc.into_values(&name);
+        let (sv, vm) = acc.into_parts(&name);
         out.insert(
             name.clone(),
-            ScalarField::new(name, sv, None, None, None, None)?,
+            ScalarField::new(name, sv, vm, None, None, None)?,
         );
     }
     if auto_valid_mask {

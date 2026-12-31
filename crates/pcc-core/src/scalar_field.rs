@@ -266,6 +266,8 @@ pub enum LasLayoutSlot {
         field_name: String,
         raw_record: [u8; 192],
         byte_len: usize,
+        /// Channel index for multi-channel Extra Bytes (`data_type 11..=30`), `None` for `1..=10`.
+        channel: Option<u8>,
         /// Emit the 192-byte VLR record header before this slot (`false` for channels 1+ of 11..=30).
         emit_vlr: bool,
     },

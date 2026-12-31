@@ -14,7 +14,8 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use crate::scalar_las_vlr::{
-    can_reuse_scalar_slot, transforms_fit_kept, validate_las_name, EXTRA_BYTES_REC_LEN,
+    can_reuse_scalar_slot, transforms_fit_kept, validate_cloud_sidecar_lengths, validate_las_name,
+    EXTRA_BYTES_REC_LEN,
 };
 pub use crate::scalar_las_vlr::{
     parse_las_extra_bytes_vlr, LasExtraByteDesc, LasExtraChunkDecoder, LasPointAttrs,
@@ -50,7 +51,7 @@ pub fn extract_las_scalar_fields(
     auto_valid_mask: bool,
 ) -> Result<ExtractedLasScalars> {
     let n = raw_extra_bytes.len().checked_div(row_stride).unwrap_or(0);
-    let mut dec = LasExtraChunkDecoder::new(descs, n)?;
+    let mut dec = LasExtraChunkDecoder::new(descs, row_stride, n)?;
     dec.push_rows((0..n).map(|i| &raw_extra_bytes[i * row_stride..(i + 1) * row_stride]));
     dec.finish(auto_valid_mask)
 }
@@ -208,6 +209,7 @@ pub fn export_cloud_las_laz_with_scalars(
         }
     };
     validate_slice_bounds(slice_bounds)?;
+    validate_cloud_sidecar_lengths(cloud)?;
     let origin = cloud.origin_world;
     let mut kept = Vec::new();
     let mut min_w = [f64::INFINITY; 3];
@@ -253,11 +255,11 @@ pub fn export_cloud_las_laz_with_scalars(
             LasLayoutSlot::Scalar {
                 field_name,
                 raw_record,
+                channel,
                 ..
-            } => cloud
-                .scalar_fields
-                .get(field_name)
-                .is_some_and(|f| can_reuse_scalar_slot(field_name, raw_record, f, &kept, opts)),
+            } => cloud.scalar_fields.get(field_name).is_some_and(|f| {
+                can_reuse_scalar_slot(field_name, raw_record, *channel, f, &kept, opts)
+            }),
         });
         if layout_ok {
             for slot in &m.extra_layout {
@@ -279,6 +281,7 @@ pub fn export_cloud_las_laz_with_scalars(
                         raw_record,
                         byte_len,
                         emit_vlr,
+                        ..
                     } => {
                         if *emit_vlr {
                             vlr_data.extend_from_slice(raw_record);

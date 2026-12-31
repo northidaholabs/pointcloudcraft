@@ -349,7 +349,11 @@ impl PointCloud {
                 let mut points: Vec<CloudPointGpu> = Vec::with_capacity(initial_cap);
                 let mut has_color_flags: Vec<bool> = Vec::with_capacity(initial_cap);
                 let mut extra_decoder = if has_extra {
-                    Some(crate::LasExtraChunkDecoder::new(&extra_descs, initial_cap)?)
+                    Some(crate::LasExtraChunkDecoder::new(
+                        &extra_descs,
+                        extra_stride,
+                        initial_cap,
+                    )?)
                 } else {
                     None
                 };
@@ -1075,6 +1079,8 @@ impl PointCloud {
         let mut ply_extra_f32: Vec<Vec<f32>> = Vec::new();
         let mut ply_extra_f64: Vec<Vec<f64>> = Vec::new();
         let mut ply_extra_meta: Vec<(String, String, usize)> = Vec::new();
+        let mut ply_extra_masks: Vec<(Vec<u8>, bool)> = Vec::new();
+        let mut ply_ascii_row_idx = 0usize;
         for (_, ty, name) in &extra_ply_props {
             let slot = match ty.as_str() {
                 "uchar" | "uint8" => {
@@ -1119,6 +1125,7 @@ impl PointCloud {
                 }
             };
             ply_extra_meta.push((name.clone(), ty.clone(), slot));
+            ply_extra_masks.push((Vec::new(), false));
         }
         let mut min_w = [f64::INFINITY; 3];
         let mut max_w = [f64::NEG_INFINITY; 3];
@@ -1217,22 +1224,112 @@ impl PointCloud {
                     };
                     raw_rgb.push(rgb);
                 }
+                let row_idx = ply_ascii_row_idx;
+                ply_ascii_row_idx += 1;
+                if row_idx.is_multiple_of(8) {
+                    for (m, _) in &mut ply_extra_masks {
+                        m.push(0);
+                    }
+                }
                 for (ei, &(ci, ref ty, _)) in extra_ply_props.iter().enumerate() {
                     let s = cols.get(ci).copied().unwrap_or("");
                     let slot = ply_extra_meta[ei].2;
-                    match ty.as_str() {
-                        "uchar" | "uint8" => ply_extra_u8[slot].push(s.parse().unwrap_or(0)),
-                        "char" | "int8" => ply_extra_i8[slot].push(s.parse().unwrap_or(0)),
-                        "ushort" | "uint16" => ply_extra_u16[slot].push(s.parse().unwrap_or(0)),
-                        "short" | "int16" => ply_extra_i16[slot].push(s.parse().unwrap_or(0)),
-                        "uint" | "uint32" => ply_extra_u32[slot].push(s.parse().unwrap_or(0)),
-                        "int" | "int32" => ply_extra_i32[slot].push(s.parse().unwrap_or(0)),
-                        "uint64" => ply_extra_u64[slot].push(s.parse().unwrap_or(0)),
-                        "int64" => ply_extra_i64[slot].push(s.parse().unwrap_or(0)),
+                    let valid = match ty.as_str() {
+                        "uchar" | "uint8" => match s.parse::<u8>() {
+                            Ok(v) => {
+                                ply_extra_u8[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_u8[slot].push(0);
+                                false
+                            }
+                        },
+                        "char" | "int8" => match s.parse::<i8>() {
+                            Ok(v) => {
+                                ply_extra_i8[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_i8[slot].push(0);
+                                false
+                            }
+                        },
+                        "ushort" | "uint16" => match s.parse::<u16>() {
+                            Ok(v) => {
+                                ply_extra_u16[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_u16[slot].push(0);
+                                false
+                            }
+                        },
+                        "short" | "int16" => match s.parse::<i16>() {
+                            Ok(v) => {
+                                ply_extra_i16[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_i16[slot].push(0);
+                                false
+                            }
+                        },
+                        "uint" | "uint32" => match s.parse::<u32>() {
+                            Ok(v) => {
+                                ply_extra_u32[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_u32[slot].push(0);
+                                false
+                            }
+                        },
+                        "int" | "int32" => match s.parse::<i32>() {
+                            Ok(v) => {
+                                ply_extra_i32[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_i32[slot].push(0);
+                                false
+                            }
+                        },
+                        "uint64" => match s.parse::<u64>() {
+                            Ok(v) => {
+                                ply_extra_u64[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_u64[slot].push(0);
+                                false
+                            }
+                        },
+                        "int64" => match s.parse::<i64>() {
+                            Ok(v) => {
+                                ply_extra_i64[slot].push(v);
+                                true
+                            }
+                            Err(_) => {
+                                ply_extra_i64[slot].push(0);
+                                false
+                            }
+                        },
                         "float" | "float32" => {
-                            ply_extra_f32[slot].push(s.parse().unwrap_or(f32::NAN))
+                            let v = s.parse::<f32>().unwrap_or(f32::NAN);
+                            ply_extra_f32[slot].push(v);
+                            v.is_finite()
                         }
-                        _ => ply_extra_f64[slot].push(s.parse().unwrap_or(f64::NAN)),
+                        _ => {
+                            let v = s.parse::<f64>().unwrap_or(f64::NAN);
+                            ply_extra_f64[slot].push(v);
+                            v.is_finite()
+                        }
+                    };
+                    if valid {
+                        crate::set_valid_bit(&mut ply_extra_masks[ei].0, row_idx, true);
+                    } else {
+                        ply_extra_masks[ei].1 = true;
                     }
                 }
             }
@@ -1480,7 +1577,7 @@ impl PointCloud {
             .to_string();
 
         let mut scalar_fields = std::collections::BTreeMap::new();
-        for (name, ty, slot) in ply_extra_meta {
+        for (ei, (name, ty, slot)) in ply_extra_meta.into_iter().enumerate() {
             let sv = match ty.as_str() {
                 "uchar" | "uint8" => {
                     crate::ScalarValues::U8(Arc::new(std::mem::take(&mut ply_extra_u8[slot])))
@@ -1511,26 +1608,31 @@ impl PointCloud {
                 }
                 _ => crate::ScalarValues::F64(Arc::new(std::mem::take(&mut ply_extra_f64[slot]))),
             };
-            let vm = match &sv {
-                crate::ScalarValues::F32(v) if v.iter().any(|x| !x.is_finite()) => {
-                    let mut m = vec![0u8; v.len().div_ceil(8)];
-                    for (i, x) in v.iter().enumerate() {
-                        if x.is_finite() {
-                            crate::set_valid_bit(&mut m, i, true);
+            let (parsed_mask, parsed_any_invalid) = std::mem::take(&mut ply_extra_masks[ei]);
+            let vm = if parsed_any_invalid && !parsed_mask.is_empty() {
+                Some(Arc::new(parsed_mask))
+            } else {
+                match &sv {
+                    crate::ScalarValues::F32(v) if v.iter().any(|x| !x.is_finite()) => {
+                        let mut m = vec![0u8; v.len().div_ceil(8)];
+                        for (i, x) in v.iter().enumerate() {
+                            if x.is_finite() {
+                                crate::set_valid_bit(&mut m, i, true);
+                            }
                         }
+                        Some(Arc::new(m))
                     }
-                    Some(Arc::new(m))
-                }
-                crate::ScalarValues::F64(v) if v.iter().any(|x| !x.is_finite()) => {
-                    let mut m = vec![0u8; v.len().div_ceil(8)];
-                    for (i, x) in v.iter().enumerate() {
-                        if x.is_finite() {
-                            crate::set_valid_bit(&mut m, i, true);
+                    crate::ScalarValues::F64(v) if v.iter().any(|x| !x.is_finite()) => {
+                        let mut m = vec![0u8; v.len().div_ceil(8)];
+                        for (i, x) in v.iter().enumerate() {
+                            if x.is_finite() {
+                                crate::set_valid_bit(&mut m, i, true);
+                            }
                         }
+                        Some(Arc::new(m))
                     }
-                    Some(Arc::new(m))
+                    _ => None,
                 }
-                _ => None,
             };
             if let Ok(sf) = crate::ScalarField::new(name.clone(), sv, vm, None, None, None) {
                 scalar_fields.insert(name, sf);
