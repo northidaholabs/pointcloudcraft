@@ -304,3 +304,11 @@ features:
     required_terms:
       - "IFC4X3_ADD2|IFC 4\\.3"
       - "IfcMapConversion|IfcAlignment|IfcTriangulatedFaceSet"
+
+  - id: "scene_tree_merge_transform"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Scene Tree|multi-cloud"
+      - "merge|transform"

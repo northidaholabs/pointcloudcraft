@@ -24,12 +24,14 @@ pub(crate) enum CropHandle {
 #[derive(Clone, Debug)]
 pub(crate) struct SceneCloudEntity {
     pub(crate) id: u64,
+    pub(crate) visible: bool,
     pub(crate) cloud: PointCloud,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CloudEditUndo {
     pub(crate) active_cloud: PointCloud,
+    pub(crate) active_visible: bool,
     pub(crate) scene: Vec<SceneCloudEntity>,
     pub(crate) selection: Option<Vec<bool>>,
 }
@@ -37,6 +39,8 @@ pub(crate) struct CloudEditUndo {
 #[derive(Clone)]
 pub(crate) struct CropSegmentState {
     pub(crate) scene: Vec<SceneCloudEntity>,
+    pub(crate) active_visible: bool,
+    pub(crate) scene_ui: crate::panels::scene_tree::SceneTreeUiState,
     pub(crate) selection: Option<Vec<bool>>,
     pub(crate) segment_active: bool,
     pub(crate) polygon_screen: Vec<[f32; 2]>,
@@ -54,6 +58,8 @@ impl Default for CropSegmentState {
     fn default() -> Self {
         Self {
             scene: Vec::new(),
+            active_visible: true,
+            scene_ui: crate::panels::scene_tree::SceneTreeUiState::default(),
             selection: None,
             segment_active: false,
             polygon_screen: Vec::new(),
@@ -98,6 +104,7 @@ impl PccApp {
         }
         self.crop.scene.push(SceneCloudEntity {
             id: self.cloud.id,
+            visible: self.crop.active_visible,
             cloud: self.cloud.clone(),
         });
     }
@@ -187,9 +194,10 @@ impl PccApp {
         )
     }
 
-    fn snapshot_cloud_edit(&self) -> CloudEditUndo {
+    pub(crate) fn snapshot_cloud_edit(&self) -> CloudEditUndo {
         CloudEditUndo {
             active_cloud: self.cloud.clone(),
+            active_visible: self.crop.active_visible,
             scene: self.crop.scene.clone(),
             selection: self.crop.selection.clone(),
         }
@@ -198,6 +206,7 @@ impl PccApp {
     pub(crate) fn restore_cloud_edit(&mut self, snap: CloudEditUndo) -> CloudEditUndo {
         let inverse = self.snapshot_cloud_edit();
         self.cloud = snap.active_cloud;
+        self.crop.active_visible = snap.active_visible;
         self.crop.scene = snap.scene;
         self.crop.selection = snap.selection;
         self.class_counts = compute_class_counts(&self.cloud.points);
@@ -208,17 +217,15 @@ impl PccApp {
         inverse
     }
 
-    fn push_cloud_undo(&mut self, before: CloudEditUndo) {
+    pub(crate) fn push_cloud_undo(&mut self, before: CloudEditUndo) {
         let mut snap = self.capture_undo_snapshot(None);
         snap.cloud_edit_undo = Some(before);
         self.undo_stack.push(snap);
-        if self.undo_stack.len() > crate::workspace::MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
-        }
         self.redo_stack.clear();
+        self.enforce_app_undo_budget();
     }
 
-    fn activate_cloud_entity(&mut self, cloud: PointCloud) {
+    pub(crate) fn activate_cloud_entity(&mut self, cloud: PointCloud) {
         self.cloud = cloud;
         self.class_counts = compute_class_counts(&self.cloud.points);
         self.class_mask = u32::MAX;
@@ -241,9 +248,10 @@ impl PccApp {
         let Some(idx) = self.crop.scene.iter().position(|e| e.id == id) else {
             return Err("Scene cloud not found".into());
         };
-        let next = self.crop.scene.remove(idx).cloud;
+        let ent = self.crop.scene.remove(idx);
         self.stash_active_cloud();
-        self.activate_cloud_entity(next);
+        self.crop.active_visible = ent.visible;
+        self.activate_cloud_entity(ent.cloud);
         self.status_msg = format!(
             "Active cloud: {} ({} pts)",
             self.cloud.name,
@@ -263,6 +271,7 @@ impl PccApp {
             }
             self.crop.scene.push(SceneCloudEntity {
                 id: extracted.id,
+                visible: true,
                 cloud: extracted,
             });
         }

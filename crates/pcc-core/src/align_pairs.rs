@@ -99,6 +99,7 @@ pub fn align_cloud_helmert_with_options(
         control_count: correspondences.len(),
         reference_file,
         reference_sha256,
+        affine_matrix4x4: None,
         applied_at_utc: now_utc_iso(),
     };
     cloud.registration = Some(prov.clone());

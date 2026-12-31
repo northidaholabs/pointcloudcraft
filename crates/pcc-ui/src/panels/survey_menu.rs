@@ -147,8 +147,10 @@ impl PccApp {
                     ui.close_menu();
                 }
                 if ui
-                    .button("Scene Clouds…")
-                    .on_hover_text("Switch the active cloud among extracted scene clouds")
+                    .button("Scene Tree…")
+                    .on_hover_text(
+                        "Manage multiple clouds: visibility, rename, clone, delete, merge, and 4x4 affine transforms",
+                    )
                     .clicked()
                 {
                     self.crop.show_scene_window = true;

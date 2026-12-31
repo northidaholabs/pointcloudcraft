@@ -30,7 +30,7 @@ impl PccApp {
 
     pub(crate) fn draw_crop_segment_windows(&mut self, ctx: &egui::Context) {
         self.draw_crop_box_window(ctx);
-        self.draw_scene_clouds_window(ctx);
+        self.draw_scene_tree_window(ctx);
     }
 
     fn draw_crop_box_window(&mut self, ctx: &egui::Context) {
@@ -136,35 +136,6 @@ impl PccApp {
         } else if extract_outside {
             if let Err(msg) = self.extract_crop_box(SegmentKeep::Outside, self.crop.cut) {
                 self.status_msg = format!("Crop error: {msg}");
-            }
-        }
-    }
-
-    fn draw_scene_clouds_window(&mut self, ctx: &egui::Context) {
-        if !self.crop.show_scene_window {
-            return;
-        }
-        let mut open = self.crop.show_scene_window;
-        let mut activate: Option<u64> = None;
-        egui::Window::new("Scene Clouds")
-            .open(&mut open)
-            .default_width(280.0)
-            .show(ctx, |ui| {
-                ui.label("Extracted clouds stay in the scene. Export uses the active cloud.");
-                let active_label =
-                    format!("* {} ({} pts)", self.cloud.name, self.cloud.points.len());
-                let _ = ui.selectable_label(true, active_label);
-                for ent in &self.crop.scene {
-                    let label = format!("{} ({} pts)", ent.cloud.name, ent.cloud.points.len());
-                    if ui.selectable_label(false, label).clicked() {
-                        activate = Some(ent.id);
-                    }
-                }
-            });
-        self.crop.show_scene_window = open;
-        if let Some(id) = activate {
-            if let Err(msg) = self.activate_scene_cloud(id) {
-                self.status_msg = msg;
             }
         }
     }
