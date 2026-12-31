@@ -273,7 +273,7 @@ features:
       - "voxel|spatial|random"
 
   - id: "segment_crop_new_cloud"
-    since: "unreleased"
+    since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
