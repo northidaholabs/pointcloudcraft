@@ -87,18 +87,35 @@ fn parse_nez_point(body: &str) -> Option<[f64; 3]> {
     }
 }
 
-fn first_surface_slice(xml: &str) -> &str {
-    let start = xml
-        .find("<Surface ")
-        .or_else(|| xml.find("<Surface>"))
-        .unwrap_or(0);
-    let rest = &xml[start..];
-    if start == 0 && !xml.contains("<Surface") {
-        return xml;
+fn next_surface_start(xml: &str, from: usize) -> Option<usize> {
+    let a = xml[from..].find("<Surface ").map(|i| from + i);
+    let b = xml[from..].find("<Surface>").map(|i| from + i);
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
     }
-    rest.find("</Surface>")
-        .map(|end| &rest[..end])
-        .unwrap_or(rest)
+}
+
+fn first_surface_slice(xml: &str) -> &str {
+    let mut from = 0usize;
+    let mut first_any = None;
+    while let Some(start) = next_surface_start(xml, from) {
+        let rest = &xml[start..];
+        let end = rest.find("</Surface>").unwrap_or(rest.len());
+        let slice = &rest[..end];
+        if first_any.is_none() {
+            first_any = Some(slice);
+        }
+        let has_point = slice.contains("<P ") || slice.contains("<P>") || slice.contains("<P/");
+        let has_face = slice.contains("<F>") || slice.contains("<F ");
+        if has_point && has_face {
+            return slice;
+        }
+        from = start + end.max(1);
+    }
+    first_any.unwrap_or(xml)
 }
 
 fn parse_cgpoint_map(xml: &str) -> HashMap<String, [f64; 3]> {
@@ -423,6 +440,20 @@ mod tests {
         assert_eq!(parsed.faces.len(), 1);
         assert!((parsed.z_min - 10.0).abs() < 1e-9);
         assert!((parsed.nodes[1][0] - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_landxml_surface_skips_non_tin_surface_before_first_tin() {
+        let xml = r#"<LandXML><Surfaces>
+            <Surface name="BRIDGE"><SourceData><Breaklines><Breakline><PntList3D>0 0 1 1 0 1</PntList3D></Breakline></Breaklines></SourceData></Surface>
+            <Surface name="EG"><Definition surfType="TIN"><Pnts>
+                <P id="1">0 0 10</P><P id="2">0 10 10</P><P id="3">10 0 10</P>
+            </Pnts><Faces><F>1 2 3</F></Faces></Definition></Surface>
+        </Surfaces></LandXML>"#;
+        let parsed = parse_landxml_surface_str(xml).unwrap();
+        assert_eq!(parsed.nodes.len(), 3);
+        assert_eq!(parsed.faces.len(), 1);
+        assert!((parsed.z_max - 10.0).abs() < 1e-9);
     }
 
     #[test]
