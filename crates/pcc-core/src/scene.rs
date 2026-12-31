@@ -345,7 +345,10 @@ pub fn parse_matrix4x4_str(raw: &str) -> Result<[[f64; 4]; 4]> {
                 continue;
             }
             let v = tok.parse::<f64>().map_err(|_| {
-                PccError::InvalidData(format!("Invalid numeric entry in 4x4 matrix: '{tok}'"))
+                PccError::InvalidData(format!(
+                    "Invalid numeric entry in 4x4 matrix at index {}",
+                    vals.len()
+                ))
             })?;
             vals.push(v);
         }
@@ -366,8 +369,19 @@ pub fn parse_matrix4x4_str(raw: &str) -> Result<[[f64; 4]; 4]> {
     Ok(m)
 }
 
-/// Read and validate a row-major 4×4 matrix file.
+/// Read and validate a row-major 4×4 matrix file (regular files <= 64 KiB only).
 pub fn parse_matrix4x4_file(path: &Path) -> Result<[[f64; 4]; 4]> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(PccError::InvalidData(
+            "Matrix file must be a regular file (symlinks, devices, and FIFOs rejected)".into(),
+        ));
+    }
+    if meta.len() > 65_536 {
+        return Err(PccError::InvalidData(
+            "Matrix file exceeds 64 KiB limit".into(),
+        ));
+    }
     let raw = std::fs::read_to_string(path)?;
     parse_matrix4x4_str(&raw)
 }
@@ -1082,6 +1096,17 @@ mod tests {
                 got[k],
                 exp[k]
             );
+        }
+    }
+
+    #[test]
+    fn parse_matrix_hides_bad_token_and_rejects_special_files() {
+        let err = parse_matrix4x4_str("-----BEGIN PRIVATE KEY-----").unwrap_err();
+        assert!(!err.to_string().contains("BEGIN"), "leaked token: {err}");
+        #[cfg(unix)]
+        {
+            let dev_err = parse_matrix4x4_file(Path::new("/dev/zero")).unwrap_err();
+            assert!(dev_err.to_string().contains("regular file"), "{dev_err}");
         }
     }
 }

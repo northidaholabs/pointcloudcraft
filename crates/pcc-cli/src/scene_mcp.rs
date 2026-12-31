@@ -128,10 +128,13 @@ fn handle_merge(args: &Value, port: u16) -> Result<Value, String> {
         let Some(out_s) = args.get("out").and_then(|v| v.as_str()) else {
             return Err("Headless pcc_scene_merge requires 'out' path".into());
         };
-        let inputs: Vec<PathBuf> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(PathBuf::from))
-            .collect();
+        let mut inputs = Vec::with_capacity(arr.len());
+        for v in arr {
+            let Some(p) = v.as_str() else {
+                return Err("Every entry in 'paths' must be a string".into());
+            };
+            inputs.push(PathBuf::from(p));
+        }
         let opts = StreamMergeOptions {
             allow_mixed_crs: args
                 .get("allow_mixed_crs")

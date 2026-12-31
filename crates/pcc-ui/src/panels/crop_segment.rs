@@ -203,12 +203,30 @@ impl PccApp {
         }
     }
 
+    /// Lightweight metadata-only snapshot for Tier-1 undo (rename / visibility / select)
+    /// that avoids deep-copying `selection: Option<Vec<bool>>`.
+    pub(crate) fn snapshot_cloud_metadata(&self) -> CloudEditUndo {
+        CloudEditUndo {
+            active_cloud: self.cloud.clone(),
+            active_visible: self.crop.active_visible,
+            scene: self.crop.scene.clone(),
+            selection: None,
+        }
+    }
+
     pub(crate) fn restore_cloud_edit(&mut self, snap: CloudEditUndo) -> CloudEditUndo {
-        let inverse = self.snapshot_cloud_edit();
+        let same_active = snap.active_cloud.id == self.cloud.id;
+        let inverse = if snap.selection.is_none() && same_active {
+            self.snapshot_cloud_metadata()
+        } else {
+            self.snapshot_cloud_edit()
+        };
         self.cloud = snap.active_cloud;
         self.crop.active_visible = snap.active_visible;
         self.crop.scene = snap.scene;
-        self.crop.selection = snap.selection;
+        if snap.selection.is_some() || !same_active {
+            self.crop.selection = snap.selection;
+        }
         self.class_counts = compute_class_counts(&self.cloud.points);
         if self.crop.active_visible {
             self.pending_gpu_clear = false;

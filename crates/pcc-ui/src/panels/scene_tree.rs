@@ -172,7 +172,7 @@ impl PccApp {
         if id == self.cloud.id {
             return Ok(());
         }
-        let before = self.snapshot_cloud_edit();
+        let before = self.snapshot_cloud_metadata();
         let mut tree = self.snapshot_scene_tree();
         tree.select(id).map_err(|e| e.to_string())?;
         self.apply_scene_tree(tree, true);
@@ -187,7 +187,7 @@ impl PccApp {
 
     pub(crate) fn scene_rename_cloud(&mut self, id: u64, name: String) -> Result<String, String> {
         let prev = self.scene_cloud_by_id(id).map(|c| c.name.clone());
-        let before = self.snapshot_cloud_edit();
+        let before = self.snapshot_cloud_metadata();
         let mut tree = self.snapshot_scene_tree();
         let clean = tree.rename(id, name).map_err(|e| e.to_string())?;
         self.apply_scene_tree(tree, false);
@@ -208,7 +208,7 @@ impl PccApp {
                 .find(|e| e.id == id)
                 .map(|e| e.visible)
         };
-        let before = self.snapshot_cloud_edit();
+        let before = self.snapshot_cloud_metadata();
         let mut tree = self.snapshot_scene_tree();
         tree.set_visibility(id, visible)
             .map_err(|e| e.to_string())?;
@@ -360,7 +360,16 @@ impl PccApp {
                 for s in &summaries {
                     ui.horizontal(|ui| {
                         let mut vis = s.visible;
-                        if ui.checkbox(&mut vis, "").clicked() {
+                        let tip = if s.active {
+                            "Toggle active cloud visibility"
+                        } else {
+                            "Select cloud to toggle visibility (active cloud renders)"
+                        };
+                        if ui
+                            .add_enabled(s.active, egui::Checkbox::without_text(&mut vis))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
                             action_vis = Some((s.id, vis));
                         }
                         let mut checked_merge = self.crop.scene_ui.merge_selected.contains(&s.id);
@@ -702,6 +711,7 @@ mod tests {
         let mut live = HashSet::new();
         live.insert(app.cloud.points.as_ptr() as usize);
 
+        app.crop.selection = Some(vec![true; 8192]);
         app.scene_rename_cloud(id, "renamed_cloud".into()).unwrap();
         app.scene_set_visibility(id, false).unwrap();
         assert_eq!(app.undo_stack.len(), 2);
@@ -719,9 +729,11 @@ mod tests {
         assert!(app.crop.active_visible);
         assert!(app.pending_gpu_upload.is_some());
         assert!(!app.pending_gpu_clear);
+        assert_eq!(app.crop.selection.as_ref().map(|v| v.len()), Some(8192));
 
         assert!(app.undo());
         assert_eq!(app.cloud.name, orig_name);
+        assert_eq!(app.crop.selection.as_ref().map(|v| v.len()), Some(8192));
 
         let id2 = app.scene_clone_cloud(id, Some("second".into())).unwrap();
         app.scene_select_cloud(id2).unwrap();

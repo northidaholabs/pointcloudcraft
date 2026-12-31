@@ -88,7 +88,16 @@ impl PccApp {
                 let Some(ids_arr) = params.get("ids").and_then(|v| v.as_array()) else {
                     return err(-32602, "Missing array 'ids'");
                 };
-                let ids: Vec<u64> = ids_arr.iter().filter_map(|v| v.as_u64()).collect();
+                let mut ids = Vec::with_capacity(ids_arr.len());
+                for v in ids_arr {
+                    let Some(cid) = v.as_u64() else {
+                        return err(
+                            -32602,
+                            "Every entry in 'ids' must be a non-negative integer",
+                        );
+                    };
+                    ids.push(cid);
+                }
                 let opts = MergeOptions {
                     name: params
                         .get("name")
@@ -235,5 +244,15 @@ mod tests {
             .unwrap();
         assert!(del["error"].is_null(), "{del}");
         assert_eq!(del["result"]["count"], 2);
+
+        // Reject invalid non-integer entries in ids instead of silently dropping them
+        let bad_merge = app
+            .handle_control_rpc(
+                json!(11),
+                "pcc.scene_merge",
+                &json!({ "ids": [id1, id2, "x"] }),
+            )
+            .unwrap();
+        assert_eq!(bad_merge["error"]["code"], -32602, "{bad_merge}");
     }
 }
