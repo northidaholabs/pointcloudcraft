@@ -12,6 +12,7 @@ Follow-on tools in review: XYZ/ASCII import.
 ### Fixed
 - **LandXML import of ISO-8859-1 and UTF-16 files**: surface and alignment readers now decode LandXML that is not UTF-8, including files declared as ISO-8859-1.
 - **LandXML surface import**: reads the first TIN surface only, skips non-TIN surface records, resolves `<P pntRef>` points from `<CgPoint>`, and skips faces marked invisible.
+- **LandXML alignment import**: resolves `<Start>` / `<End>` / `<Center>` points stored as `pntRef`, and uses a curve `length` attribute to choose the matching arc when `rot` disagrees.
 
 ## [1.2.0] - 2026-12-31
 
