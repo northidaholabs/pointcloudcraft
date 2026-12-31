@@ -6,12 +6,7 @@ All notable changes to PointCloudCraft are documented in this file.
 
 Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair picking.
 
-### Changed
-- JSON and DXF exports no longer include drafting or survey disclaimer fields.
-- Plainer wording in the README and changelog. Performance notes keep their numbers.
-- The `pcc audit` CLI help and `pcc_audit_scan` MCP description now list 1-unit grid density, P10 density, and CRS warnings.
-
-## [1.2.0] - 2026-12-30
+## [1.2.0] - 2026-12-31
 
 ### Added
 - **Bare-earth ground classification (`pcc classify-ground` / `pcc_classify_ground` / `Survey -> Bare-Earth Ground (CSF)`)**: classifies unclassified scans into ASPRS Class 2 (Ground) and non-ground in place, keeps point order, and records undoable class deltas so Ground+Road, Road Z-Slab, and TIN DTM work on raw scans.
@@ -23,6 +18,11 @@ Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair
 - **GeoTIFF raster export (`pcc raster` / `pcc_export_raster` / `Export -> GeoTIFF Raster`)**: writes georeferenced DSM, DTM, canopy height, hillshade, ortho RGB, and ortho intensity GeoTIFFs with a `.tfw` worldfile and SHA-256 `receipt.json`.
 - **Point cloud subsampling (`pcc subsample` / `pcc_subsample` / `Survey -> Subsample Cloud…`)**: writes a new LAS/LAZ cloud and leaves the source unchanged. Methods are random by target count or percent, spatial by minimum point spacing in cloud units, and voxel grid. Classification, intensity, RGB, and GPS time are kept. LAS/LAZ/COPC inputs stream without loading the full source. The desktop action is undoable.
 - Licensed AI model bundles (`.nilm`) now include the optional topography and airborne models. PointCloudCraft checks each bundle and loads it in memory, so decrypted model files never touch your disk.
+
+### Changed
+- JSON and DXF exports no longer include drafting or survey disclaimer fields.
+- Plainer wording in the README and changelog. Performance notes keep their numbers.
+- The `pcc audit` CLI help and `pcc_audit_scan` MCP description now list 1-unit grid density, P10 density, and CRS warnings.
 
 ### Fixed
 - **GCP vertical alignment class filter (`pcc align --gcp --ground-only` / `pcc_align`)**: check-shot sampling can now restrict to ASPRS Ground (2) and Road (11), matching `pcc gcp-check --ground-only`, so roof and canopy returns no longer pull the datum shift.
