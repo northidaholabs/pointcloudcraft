@@ -8,8 +8,7 @@ Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair
 
 ### Changed
 - JSON and DXF exports no longer include drafting or survey disclaimer fields.
-- Changelog performance notes describe public LiDAR datasets in plain words and keep the original numbers.
-- README copy now says File handling and shortcuts, QA Review Queue, and SHA-256 `receipt.json` provenance.
+- Plainer wording in the README and changelog. Performance notes keep their numbers.
 - The `pcc audit` CLI help and `pcc_audit_scan` MCP description now list 1-unit grid density, P10 density, and CRS warnings.
 
 ## [1.2.0] - 2026-12-30
@@ -31,7 +30,7 @@ Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair
 ## [1.1.0] - 2026-12-30
 
 ### Performance
-- **16-byte quantized compute rasterization & GUI adoption**: added `cs_raster_u64_q16` (single-pass 64-bit `atomicMin`) plus `cs_depth_q16` / `cs_color_q16` (32-bit fallback) so `Compute Rasterizer` runs directly on 16-byte quantized spatial chunks without falling back to hardware raster, switched desktop spatial uploads to `upload_spatial_quantized_chunks`, and delivered faster wall times with full VRAM savings (`compute_u64_q16_sse_pt2.0`: `0.612 ms` wall / `0.374 ms` GPU / `1,633 FPS` with `-18.4%` VRAM on a 200 m public corridor LiDAR dataset; `1.608 ms` wall / `0.715 ms` GPU / `621.8 FPS` with `-7.0%` VRAM on USGS 28.8M).
+- **16-byte quantized compute rasterization & GUI adoption**: added `cs_raster_u64_q16` (single-pass 64-bit `atomicMin`) plus `cs_depth_q16` / `cs_color_q16` (32-bit fallback) so `Compute Rasterizer` runs directly on 16-byte quantized spatial chunks without falling back to hardware raster, switched desktop spatial uploads to `upload_spatial_quantized_chunks`, which cut wall time and VRAM (`compute_u64_q16_sse_pt2.0`: `0.612 ms` wall / `0.374 ms` GPU / `1,633 FPS` with `-18.4%` VRAM on a 200 m public corridor LiDAR dataset; `1.608 ms` wall / `0.715 ms` GPU / `621.8 FPS` with `-7.0%` VRAM on USGS 28.8M).
 - **COPC 1.0 region-materialize bridge**: added `CopcStreamSource::materialize_region` (coarse-to-fine parallel batch decode with early point cap), `MaterializedRegion`, async `Load Region` / `Load Sliced Region` controls when streaming `.copc.laz`, and the `copc:materialize` palette command so Fence, Surface, Profile, and Native ONNX extract work on cropped sub-regions of massive COPC files.
 - **CI workflow hardening**: added non-test file-size ratchet check and CPU-only `pcc-render --lib` / `pcc-ui --lib` tests to `.github/workflows/ci.yml`.
 - **16-byte quantized spatial chunks & out-of-core COPC 1.0 LRU streaming**: added `shader_q16.wgsl` quantized chunk rendering (`<= 64 m` span, `< 1 mm` precision error; `18.4%` VRAM saved on a 200 m public corridor LiDAR dataset and `7.0%` on USGS 28.8M at identical `0.247 ms` / `0.332 ms` SSE LOD frame times) and `CopcStreamSource` + root-pinned `CopcLruStreamer` (`PCC_COPC_VRAM_BUDGET_MB`, default `2 GiB`) for instant COPC 1.0 open (`0.7 ms` open, `35.7 ms` root first frame, `8.29 MB` VRAM for 65/2,093 nodes at `2,618 FPS` steady state on a 6.28M-point fixture) with resident-node picking and status-bar telemetry.
