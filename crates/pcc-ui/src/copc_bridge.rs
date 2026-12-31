@@ -181,6 +181,7 @@ impl PccApp {
             points: Arc::new(Vec::new()),
             registration: None,
         };
+        self.reset_crop_scene_for_cloud();
         self.color_mode = default_color_mode_for_cloud(&self.cloud);
 
         // Immediately decode root node(s) so the first coarse frame appears in <200 ms.
@@ -371,6 +372,7 @@ impl PccApp {
                             registration: None,
                         };
                         self.class_counts = compute_class_counts(&self.cloud.points);
+                        self.reset_crop_scene_for_cloud();
                         self.pending_gpu_upload = Some(pts_arc);
                         self.schedule_spatial_index_build();
                         self.refresh_lines();

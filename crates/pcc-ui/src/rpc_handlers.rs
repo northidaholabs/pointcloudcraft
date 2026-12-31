@@ -406,6 +406,8 @@ impl PccApp {
             "pcc.adapt" => self.handle_rpc_adapt(id, params),
             "pcc.extract_native" => self.handle_rpc_extract_native(id, params),
             "pcc.fence_edit" => self.handle_rpc_fence(id, params),
+            "pcc.crop_box" => self.handle_rpc_crop_box(id, params),
+            "pcc.segment" => self.handle_rpc_segment(id, params),
             "pcc.ui" => self.handle_rpc_ui(id, params, None),
             "pcc.build_surface" => self.handle_rpc_build_surface(id, params),
             other => self.handle_survey_rpc(id, other, params),
@@ -1809,6 +1811,7 @@ mod tests {
             active_feature_id: None,
             fence_undo: None,
             cloud_restore: None,
+            cloud_edit_undo: None,
         });
         let bad_load = app
             .handle_control_rpc(

@@ -202,6 +202,7 @@ impl PccApp {
             active_feature_id: self.active_feature_id.clone(),
             fence_undo,
             cloud_restore: None,
+            cloud_edit_undo: None,
         }
     }
 
@@ -549,6 +550,8 @@ impl PccApp {
         let mut undo_clicked = false;
         let mut clear_clicked = false;
         let mut close_clicked = false;
+        let mut select_inside_clicked = false;
+        let mut segment_inside_clicked = false;
 
         egui::Area::new(egui::Id::new("pcc_fence_hud"))
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -624,6 +627,22 @@ impl PccApp {
                                 pending_action = Some(FenceAction::HideOutside);
                             }
                             if ui
+                                .add_enabled(ready, theme::pill_button("Select Inside", false))
+                                .on_hover_text("Select visible points inside the fence")
+                                .clicked()
+                            {
+                                select_inside_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(ready, theme::pill_button("Segment Inside", false))
+                                .on_hover_text(
+                                    "Write points inside the fence to a new cloud and leave the source intact",
+                                )
+                                .clicked()
+                            {
+                                segment_inside_clicked = true;
+                            }
+                            if ui
                                 .add_enabled(can_undo, theme::pill_button("Undo Fence", false))
                                 .on_hover_text("Restore original ASPRS classes from last fence edit")
                                 .clicked()
@@ -657,6 +676,19 @@ impl PccApp {
                 Err(msg) => {
                     self.status_msg = format!("Fence error: {}", msg);
                 }
+            }
+        } else if select_inside_clicked {
+            if let Err(msg) = self.select_points_from_fence() {
+                self.status_msg = format!("Fence error: {msg}");
+            }
+        } else if segment_inside_clicked {
+            let poly = self.fence.polygon_xy.clone();
+            match self.segment_by_world_polygon(&poly, pcc_core::SegmentKeep::Inside, false) {
+                Ok(_) => {
+                    self.fence.clear_polygon();
+                    self.refresh_lines();
+                }
+                Err(msg) => self.status_msg = format!("Segment error: {msg}"),
             }
         } else if undo_clicked {
             if let Err(msg) = self.undo_last_fence() {

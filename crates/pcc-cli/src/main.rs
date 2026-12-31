@@ -5,6 +5,8 @@ mod clearance_raster_cmd;
 mod cli;
 mod commands;
 mod corridor_cmd;
+mod crop_cmd;
+mod crop_mcp;
 mod gcp_cmd;
 mod ground_align_cmd;
 mod subsample_cmd;
@@ -463,6 +465,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
             if let Some(arr) = resp["result"]["tools"].as_array_mut() {
                 arr.extend(v12_mcp::v12_mcp_tool_defs());
                 arr.push(subsample_mcp::subsample_mcp_tool_def());
+                arr.extend(crop_mcp::crop_mcp_tool_defs());
             }
             resp
         }
@@ -699,9 +702,12 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     }
                 }
                 other => {
-                    match v12_mcp::try_handle_v12_mcp_tool(other, &args_val, port).or_else(|| {
-                        subsample_mcp::try_handle_subsample_mcp_tool(other, &args_val, port)
-                    }) {
+                    match v12_mcp::try_handle_v12_mcp_tool(other, &args_val, port)
+                        .or_else(|| {
+                            subsample_mcp::try_handle_subsample_mcp_tool(other, &args_val, port)
+                        })
+                        .or_else(|| crop_mcp::try_handle_crop_mcp_tool(other, &args_val, port))
+                    {
                         Some(res) => mcp_tool_result(id, res),
                         None => json!({
                             "jsonrpc": "2.0",
@@ -814,7 +820,9 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 42);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_crop_box"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_segment"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

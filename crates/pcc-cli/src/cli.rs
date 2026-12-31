@@ -1,5 +1,5 @@
 use crate::{
-    bug_report, clearance_raster_cmd, commands, corridor_cmd, gcp_cmd, ground_align_cmd,
+    bug_report, clearance_raster_cmd, commands, corridor_cmd, crop_cmd, gcp_cmd, ground_align_cmd,
     subsample_cmd, volume_diff_cmd,
 };
 use clap::{Parser, Subcommand};
@@ -124,6 +124,10 @@ enum Commands {
     Subsample(subsample_cmd::SubsampleArgs),
     /// Export classified/cropped LAZ/LAS, PNEZD/PENZD CSV, GeoJSON, or R12 DXF + receipt.json
     Export(commands::ExportArgs),
+    /// Crop a cloud by axis-aligned bounds or an oriented box and write a new LAS/LAZ
+    Crop(crop_cmd::CropArgs),
+    /// Segment a cloud by a polygon file and write a new LAS/LAZ
+    Segment(crop_cmd::SegmentArgs),
     /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
     #[command(visible_alias = "bug-report")]
     ReportBug(bug_report::ReportBugArgs),
@@ -197,6 +201,8 @@ pub(crate) fn run(
         Commands::Surface(args) => commands::run_surface_cmd(args)?,
         Commands::Subsample(args) => subsample_cmd::run_subsample_cmd(args)?,
         Commands::Export(args) => commands::run_export_cmd(args)?,
+        Commands::Crop(args) => crop_cmd::run_crop_cmd(args)?,
+        Commands::Segment(args) => crop_cmd::run_segment_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
         Commands::Mcp => run_mcp_stdio()?,
     }

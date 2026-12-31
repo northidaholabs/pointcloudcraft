@@ -177,6 +177,7 @@ impl PccApp {
                     elapsed_ms
                 );
                 self.cloud = c;
+                self.reset_crop_scene_for_cloud();
                 self.invalidate_spatial_index();
                 self.schedule_spatial_index_build();
                 self.refresh_lines();
@@ -284,6 +285,7 @@ impl PccApp {
                         points: Arc::new(Vec::new()),
                         registration: None,
                     };
+                    self.reset_crop_scene_for_cloud();
                     self.refresh_lines();
                     if let Some(load) = &mut self.loading {
                         load.expected_points = expected_points;
@@ -346,6 +348,7 @@ impl PccApp {
                         self.cloud.has_rgb = has_rgb;
                         self.cloud.has_classifications = has_classifications;
                         self.cloud.points = Arc::clone(&pts);
+                        self.reset_crop_scene_for_cloud();
                         self.pending_gpu_lod_rebuild = Some(pts);
                         self.invalidate_spatial_index();
                         self.schedule_spatial_index_build();
