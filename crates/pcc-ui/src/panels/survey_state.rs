@@ -9,6 +9,7 @@ use crate::panels::corridor_panel::{append_corridor_overlay_lines, CorridorPanel
 use crate::panels::diff_panel::DiffPanelState;
 use crate::panels::ground_panel::GroundPanelState;
 use crate::panels::raster_panel::RasterPanelState;
+use crate::panels::subsample_panel::SubsamplePanelState;
 use crate::panels::volume_panel::{append_volume_heatmap_lines, VolumePanelState};
 use crate::PccApp;
 use eframe::egui;
@@ -24,6 +25,7 @@ pub(crate) struct SurveyEngineeringState {
     pub(crate) corridor: CorridorPanelState,
     pub(crate) clearance: ClearancePanelState,
     pub(crate) raster: RasterPanelState,
+    pub(crate) subsample: SubsamplePanelState,
 }
 
 impl SurveyEngineeringState {
@@ -64,6 +66,7 @@ impl PccApp {
         self.draw_corridor_window(ctx);
         self.draw_clearance_window(ctx);
         self.draw_raster_window(ctx);
+        self.draw_subsample_window(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {

@@ -263,3 +263,11 @@ features:
     required_terms:
       - "GeoTIFF|\\.tif"
       - "DSM|DTM|CHM|hillshade"
+
+  - id: "cloud_subsampling"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "subsample|Subsample"
+      - "voxel|spatial|random"

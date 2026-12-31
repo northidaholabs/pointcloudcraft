@@ -54,6 +54,7 @@ pub(crate) struct UndoSnapshot {
     pub(crate) feature_reviews: BTreeMap<String, FeatureReviewStatus>,
     pub(crate) active_feature_id: Option<String>,
     pub(crate) fence_undo: Option<FenceUndoEntry>,
+    pub(crate) cloud_restore: Option<pcc_core::PointCloud>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,12 +586,17 @@ impl PccApp {
             return false;
         };
         let redo_fence = prev.fence_undo.map(|entry| self.swap_fence_undo(entry));
-        self.redo_stack.push(self.capture_undo_snapshot(redo_fence));
+        let mut redo_snap = self.capture_undo_snapshot(redo_fence);
+        if prev.cloud_restore.is_some() {
+            redo_snap.cloud_restore = Some(self.cloud.clone());
+        }
+        self.redo_stack.push(redo_snap);
         self.restore_overlay(
             prev.overlay_polylines,
             prev.overlay_points,
             prev.overlay_header_comment,
         );
+        self.restore_subsample_undo(prev.cloud_restore);
         self.inline_edit.clear_active_tools();
         self.agent_toast = None;
         self.drafted_polylines = prev.drafted_polylines;
@@ -608,12 +614,17 @@ impl PccApp {
             return false;
         };
         let undo_fence = next.fence_undo.map(|entry| self.swap_fence_undo(entry));
-        self.undo_stack.push(self.capture_undo_snapshot(undo_fence));
+        let mut undo_snap = self.capture_undo_snapshot(undo_fence);
+        if next.cloud_restore.is_some() {
+            undo_snap.cloud_restore = Some(self.cloud.clone());
+        }
+        self.undo_stack.push(undo_snap);
         self.restore_overlay(
             next.overlay_polylines,
             next.overlay_points,
             next.overlay_header_comment,
         );
+        self.restore_subsample_undo(next.cloud_restore);
         self.inline_edit.clear_active_tools();
         self.agent_toast = None;
         self.drafted_polylines = next.drafted_polylines;
