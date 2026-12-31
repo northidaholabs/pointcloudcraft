@@ -565,7 +565,23 @@ pub type ControlCorrespondence = (String, [f64; 3], [f64; 3]);
 
 /// Parse control-point correspondences CSV (`id,src_x,src_y,src_z,dst_x,dst_y,dst_z`, optional header).
 pub fn parse_correspondences_csv(path: &Path) -> Result<Vec<ControlCorrespondence>> {
+    parse_correspondences_csv_with_min(path, 3)
+}
+
+/// Parse correspondences CSV, requiring at least `min_rows` valid control rows.
+pub fn parse_correspondences_csv_with_min(
+    path: &Path,
+    min_rows: usize,
+) -> Result<Vec<ControlCorrespondence>> {
     let raw = std::fs::read_to_string(path)?;
+    parse_correspondences_csv_str(&raw, min_rows)
+}
+
+/// Parse correspondences CSV text, requiring at least `min_rows` valid control rows.
+pub fn parse_correspondences_csv_str(
+    raw: &str,
+    min_rows: usize,
+) -> Result<Vec<ControlCorrespondence>> {
     let mut out = Vec::new();
     for (line_idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -601,10 +617,10 @@ pub fn parse_correspondences_csv(path: &Path) -> Result<Vec<ControlCorrespondenc
             }
         }
     }
-    if out.len() < 3 {
-        return Err(PccError::InvalidData(
-            "Correspondences CSV must contain at least 3 valid control rows".into(),
-        ));
+    if out.len() < min_rows {
+        return Err(PccError::InvalidData(format!(
+            "Correspondences CSV must contain at least {min_rows} valid control rows"
+        )));
     }
     Ok(out)
 }

@@ -1,5 +1,6 @@
 pub mod align;
 mod align_icp;
+mod align_pairs;
 pub mod alignment;
 pub mod asprs_grid;
 pub mod audit;
@@ -59,8 +60,14 @@ pub mod x9;
 
 pub use align::{
     align_cloud_helmert, align_icp_point_to_plane, apply_rigid_transform_to_cloud,
-    apply_vertical_bias_to_cloud, parse_correspondences_csv, solve_helmert_3d, AlignmentReport,
+    apply_vertical_bias_to_cloud, parse_correspondences_csv, parse_correspondences_csv_str,
+    parse_correspondences_csv_with_min, solve_helmert_3d, AlignmentReport, ControlCorrespondence,
     ControlPointResidual, IcpParams, RegistrationProvenance, RigidTransform3d,
+};
+pub use align_pairs::{
+    align_cloud_helmert_with_options, load_correspondences_csv_pairs, preview_helmert_pairs,
+    rigid_transform_to_matrix4x4, solve_helmert_3d_with_options, write_correspondences_csv,
+    write_transform_matrix4x4, HelmertOptions, HelmertPreview,
 };
 pub use alignment::{
     format_station, format_station_offset, parse_landxml_alignment, parse_landxml_alignment_str,

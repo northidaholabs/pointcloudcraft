@@ -203,6 +203,7 @@ impl PccApp {
             fence_undo,
             cloud_restore: None,
             cloud_edit_undo: None,
+            cloud_geom: None,
         }
     }
 

@@ -224,6 +224,14 @@ features:
       - "Helmert|ICP"
       - "ΔZ|datum"
 
+  - id: "point_pair_picking_registration"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "point pairs picking|point-pair"
+      - "Helmert|RMS"
+
   - id: "earthwork_volumetrics"
     since: "1.2.0"
     marketing_surfaces:

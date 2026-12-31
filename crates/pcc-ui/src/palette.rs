@@ -40,6 +40,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "gcp",
     "classify ground",
     "align",
+    "pair pick",
     "volume",
     "diff",
     "corridor",
@@ -445,6 +446,9 @@ impl PccApp {
             self.survey.ground.show_window = true;
         } else if c == "align" || c == "icp" || c == "helmert" {
             self.survey.align.show_window = true;
+        } else if c == "pair pick" || c == "point pairs" {
+            self.survey.align.pair.show_window = true;
+            self.survey.align.pair.picking = true;
         } else if c == "volume" || c == "cutfill" || c == "stockpile" {
             self.survey.volume.show_window = true;
         } else if c == "diff" || c == "deviation" {

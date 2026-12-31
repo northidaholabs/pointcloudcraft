@@ -1812,6 +1812,7 @@ mod tests {
             fence_undo: None,
             cloud_restore: None,
             cloud_edit_undo: None,
+            cloud_geom: None,
         });
         let bad_load = app
             .handle_control_rpc(

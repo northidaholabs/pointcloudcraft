@@ -164,6 +164,7 @@ impl PccApp {
                 self.gcp.reset_for_new_cloud();
                 self.surface.reset_for_new_cloud();
                 self.survey.reset_for_new_cloud();
+                self.survey.refresh_pair_pick_after_cloud_change();
                 self.overlay_dxf = None;
                 self.overlay_hidden_layers.clear();
                 self.pending_prior_artifacts = None;
@@ -181,6 +182,9 @@ impl PccApp {
                 self.invalidate_spatial_index();
                 self.schedule_spatial_index_build();
                 self.refresh_lines();
+                if self.survey.align.pair.show_window {
+                    self.refresh_pair_pick_gpu();
+                }
                 if !self.cloud.is_demo && self.cloud.source_path.is_some() {
                     self.check_prior_artifacts_for_open_cloud();
                 }
@@ -262,6 +266,7 @@ impl PccApp {
                     self.gcp.reset_for_new_cloud();
                     self.surface.reset_for_new_cloud();
                     self.survey.reset_for_new_cloud();
+                    self.survey.refresh_pair_pick_after_cloud_change();
                     self.overlay_dxf = None;
                     self.overlay_hidden_layers.clear();
                     self.pending_prior_artifacts = None;

@@ -8,6 +8,7 @@ impl PccApp {
     pub(crate) fn draw_survey_tools_menu(&mut self, ui: &mut egui::Ui) {
         let active = self.survey.ground.show_window
             || self.survey.align.show_window
+            || self.survey.align.pair.show_window
             || self.survey.volume.show_window
             || self.survey.diff.show_window
             || self.survey.corridor.show_window
@@ -39,6 +40,17 @@ impl PccApp {
                     .clicked()
                 {
                     self.survey.align.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Align (point pairs picking)...")
+                    .on_hover_text(
+                        "Pick matching points on a reference cloud and an aligned cloud, then apply Helmert registration",
+                    )
+                    .clicked()
+                {
+                    self.survey.align.pair.show_window = true;
+                    self.survey.align.pair.picking = true;
                     ui.close_menu();
                 }
                 if ui

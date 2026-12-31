@@ -56,6 +56,7 @@ pub(crate) struct UndoSnapshot {
     pub(crate) fence_undo: Option<FenceUndoEntry>,
     pub(crate) cloud_restore: Option<pcc_core::PointCloud>,
     pub(crate) cloud_edit_undo: Option<crate::panels::crop_segment::CloudEditUndo>,
+    pub(crate) cloud_geom: Option<crate::panels::pair_pick_panel::CloudGeomUndo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,7 +597,11 @@ impl PccApp {
         if prev.cloud_restore.is_some() {
             redo_snap.cloud_restore = Some(self.cloud.clone());
         }
+        redo_snap.cloud_geom = prev.cloud_geom.as_ref().map(|_| self.capture_cloud_geom());
         self.redo_stack.push(redo_snap);
+        if let Some(geom) = prev.cloud_geom {
+            self.restore_cloud_geom(geom);
+        }
         self.restore_overlay(
             prev.overlay_polylines,
             prev.overlay_points,
@@ -628,7 +633,11 @@ impl PccApp {
         if next.cloud_restore.is_some() {
             undo_snap.cloud_restore = Some(self.cloud.clone());
         }
+        undo_snap.cloud_geom = next.cloud_geom.as_ref().map(|_| self.capture_cloud_geom());
         self.undo_stack.push(undo_snap);
+        if let Some(geom) = next.cloud_geom {
+            self.restore_cloud_geom(geom);
+        }
         self.restore_overlay(
             next.overlay_polylines,
             next.overlay_points,

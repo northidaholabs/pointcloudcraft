@@ -21,6 +21,7 @@ pub(crate) struct AlignPanelState {
     pub(crate) last_report: Option<AlignmentReport>,
     pub(crate) status: String,
     pub(crate) last_error: Option<String>,
+    pub(crate) pair: crate::panels::pair_pick_panel::PairPickState,
     pick_helmert_rx: Option<Receiver<Option<PathBuf>>>,
     pick_ref_rx: Option<Receiver<Option<PathBuf>>>,
     icp_job_rx: Option<Receiver<Result<(PointCloud, AlignmentReport), String>>>,
@@ -38,6 +39,7 @@ impl Default for AlignPanelState {
             last_report: None,
             status: String::new(),
             last_error: None,
+            pair: crate::panels::pair_pick_panel::PairPickState::default(),
             pick_helmert_rx: None,
             pick_ref_rx: None,
             icp_job_rx: None,
@@ -47,13 +49,17 @@ impl Default for AlignPanelState {
 
 impl AlignPanelState {
     pub(crate) fn has_bg_work(&self) -> bool {
-        self.pick_helmert_rx.is_some() || self.pick_ref_rx.is_some() || self.icp_job_rx.is_some()
+        self.pick_helmert_rx.is_some()
+            || self.pick_ref_rx.is_some()
+            || self.icp_job_rx.is_some()
+            || self.pair.has_bg_work()
     }
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
         self.last_report = None;
         self.status.clear();
         self.last_error = None;
+        self.pair.reset_for_new_cloud();
     }
 }
 
@@ -343,6 +349,13 @@ impl PccApp {
                         .clicked()
                     {
                         run_helmert = true;
+                    }
+                    if ui
+                        .add(theme::pill_button("Pick pairs on screen...", false))
+                        .clicked()
+                    {
+                        self.survey.align.pair.show_window = true;
+                        self.survey.align.pair.picking = true;
                     }
                 });
 
