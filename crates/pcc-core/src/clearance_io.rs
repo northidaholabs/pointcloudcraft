@@ -41,8 +41,8 @@ pub fn write_clearance_dxf(
 ) -> Result<Receipt> {
     let mut doc = DxfDocument {
         header_comment: Some(format!(
-            "PointCloudCraft Clearance Analysis ({}) | Min: {:?} | Violations: {} | {}",
-            report.mode, report.min_clearance, report.violation_count, report.disclaimer
+            "PointCloudCraft Clearance Analysis ({}) | Min: {:?} | Violations: {}",
+            report.mode, report.min_clearance, report.violation_count
         )),
         ..DxfDocument::default()
     };

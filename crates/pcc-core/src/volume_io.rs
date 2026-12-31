@@ -140,8 +140,8 @@ pub fn write_volume_boundary_dxf(res: &VolumeResult, path: &Path) -> Result<()> 
     let z_ref = res.cells.first().map(|c| c.base_z).unwrap_or(0.0);
     let mut doc = DxfDocument {
         header_comment: Some(format!(
-            "Earthwork Volume | Cut={:.3} m3 | Fill={:.3} m3 | Net={:.3} m3 | {}",
-            res.cut_m3, res.fill_m3, res.net_m3, res.disclaimer
+            "Earthwork Volume | Cut={:.3} m3 | Fill={:.3} m3 | Net={:.3} m3",
+            res.cut_m3, res.fill_m3, res.net_m3
         )),
         ..DxfDocument::default()
     };

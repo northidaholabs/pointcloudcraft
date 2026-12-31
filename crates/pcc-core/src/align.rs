@@ -13,9 +13,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const ALIGN_DISCLAIMER: &str =
-    "Registration/datum shift is a drafting aid for licensed PLS review — verify against survey control before sealing.";
-
 /// 3D similarity / rigid transform applied around `pivot_world` in full `f64` world coordinates:
 /// `p_out = pivot_world + scale * R * (p_in - pivot_world) + translation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,7 +102,6 @@ pub struct AlignmentReport {
     pub converged: bool,
     pub inlier_count: usize,
     pub per_point_residuals: Vec<ControlPointResidual>,
-    pub disclaimer: String,
 }
 
 pub(crate) fn now_utc_iso() -> String {
@@ -363,7 +359,6 @@ pub fn apply_vertical_bias_to_cloud(
         converged: true,
         inlier_count: control_count,
         per_point_residuals,
-        disclaimer: ALIGN_DISCLAIMER.into(),
     })
 }
 
@@ -664,7 +659,6 @@ pub fn align_cloud_helmert(
         converged: true,
         inlier_count: correspondences.len(),
         per_point_residuals,
-        disclaimer: ALIGN_DISCLAIMER.into(),
     })
 }
 

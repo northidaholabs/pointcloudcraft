@@ -7,7 +7,6 @@ use eframe::egui;
 use pcc_core::{
     align_cloud_helmert, align_icp_point_to_plane, apply_vertical_bias_to_cloud,
     parse_correspondences_csv, sha256_file, AlignmentReport, IcpParams, PointCloud,
-    ALIGN_DISCLAIMER,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -429,13 +428,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(ALIGN_DISCLAIMER)
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         self.survey.align.show_window = open;

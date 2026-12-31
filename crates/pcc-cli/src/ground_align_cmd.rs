@@ -12,6 +12,17 @@ use pcc_core::{
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// ASPRS Ground (2) and Road Surface (11) bitmask used by `--ground-only`.
+const GROUND_AND_ROAD_CLASS_MASK: u32 = (1u32 << 2) | (1u32 << 11);
+
+pub(crate) fn gcp_align_class_mask(ground_only: bool, class_mask: Option<u32>) -> u32 {
+    if ground_only {
+        GROUND_AND_ROAD_CLASS_MASK
+    } else {
+        class_mask.unwrap_or(u32::MAX)
+    }
+}
+
 fn infer_cloud_export_format(out: &Path) -> SurveyExportFormat {
     if out
         .extension()
@@ -119,6 +130,12 @@ pub(crate) struct AlignArgs {
     /// GCP tolerance threshold
     #[arg(long, default_value_t = DEFAULT_GCP_TOLERANCE)]
     pub(crate) tolerance: f64,
+    /// Restrict GCP Z sampling to ASPRS Ground (2) and Road Surface (11)
+    #[arg(long, conflicts_with = "class_mask")]
+    pub(crate) ground_only: bool,
+    /// 32-bit ASPRS class bitmask for GCP Z sampling (default: all classes)
+    #[arg(long)]
+    pub(crate) class_mask: Option<u32>,
     /// 3D control correspondences CSV (id,sx,sy,sz,tx,ty,tz) for Helmert/rigid registration
     #[arg(long, conflicts_with_all = ["dz", "gcp", "reference"])]
     pub(crate) correspondences: Option<PathBuf>,
@@ -150,8 +167,9 @@ pub(crate) fn run_align_cmd(args: AlignArgs) -> Result<(), Box<dyn std::error::E
     } else if let Some(gcp_path) = &args.gcp {
         let order = GcpCoordOrder::parse_loose(&args.order)?;
         let gcps = parse_gcp_csv(gcp_path, order)?;
+        let class_mask = gcp_align_class_mask(args.ground_only, args.class_mask);
         let initial =
-            evaluate_gcps_with_tolerance(&cloud, &gcps, args.radius, u32::MAX, args.tolerance);
+            evaluate_gcps_with_tolerance(&cloud, &gcps, args.radius, class_mask, args.tolerance);
         if initial.summary.matched == 0 {
             return Err("No matched GCP check-shots found within search radius".into());
         }
@@ -161,11 +179,11 @@ pub(crate) fn run_align_cmd(args: AlignArgs) -> Result<(), Box<dyn std::error::E
             corr,
             Some(&gcps),
             args.radius,
-            u32::MAX,
+            class_mask,
             args.tolerance,
         )?;
         let mut after =
-            evaluate_gcps_with_tolerance(&cloud, &gcps, args.radius, u32::MAX, args.tolerance);
+            evaluate_gcps_with_tolerance(&cloud, &gcps, args.radius, class_mask, args.tolerance);
         after.set_source(
             Some(gcp_path.display().to_string()),
             sha256_file(gcp_path).ok(),

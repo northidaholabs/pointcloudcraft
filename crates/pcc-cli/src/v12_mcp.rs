@@ -46,6 +46,8 @@ pub(crate) fn v12_mcp_tool_defs() -> Vec<Value> {
                     "gcp": { "type": "string", "description": "Headless mode: GCP check-shot CSV path to compute and remove mean ΔZ bias" },
                     "order": { "type": "string", "description": "GCP coordinate order: auto|pnezd|penzd" },
                     "radius": { "type": "number", "description": "GCP horizontal search radius" },
+                    "ground_only": { "type": "boolean", "description": "Sample GCP Z from ASPRS Ground (2) and Road (11) only" },
+                    "class_mask": { "type": "integer", "description": "ASPRS class bitmask for GCP Z sampling (default: all classes)" },
                     "correspondences": { "type": "string", "description": "Control correspondences CSV (id,sx,sy,sz,tx,ty,tz) for Helmert/rigid registration" },
                     "allow_scale": { "type": "boolean", "description": "Enable 7-parameter Helmert similarity (uniform scale)" },
                     "reference": { "type": "string", "description": "Reference .las/.laz cloud path for point-to-plane ICP" },
@@ -289,12 +291,18 @@ pub(crate) fn try_handle_v12_mcp_tool(
                             .get("radius")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(DEFAULT_GCP_SEARCH_RADIUS);
+                        let class_mask = crate::ground_align_cmd::gcp_align_class_mask(
+                            args.get("ground_only").and_then(|v| v.as_bool()) == Some(true),
+                            args.get("class_mask")
+                                .and_then(|v| v.as_u64())
+                                .map(|v| v as u32),
+                        );
                         let gcps = parse_gcp_csv(&gcp_path, order).map_err(|e| e.to_string())?;
                         let initial = evaluate_gcps_with_tolerance(
                             &cloud,
                             &gcps,
                             radius,
-                            u32::MAX,
+                            class_mask,
                             DEFAULT_GCP_TOLERANCE,
                         );
                         if initial.summary.matched == 0 {
@@ -305,7 +313,7 @@ pub(crate) fn try_handle_v12_mcp_tool(
                             -initial.summary.mean_dz,
                             Some(&gcps),
                             radius,
-                            u32::MAX,
+                            class_mask,
                             DEFAULT_GCP_TOLERANCE,
                         )
                         .map_err(|e| e.to_string())?;
@@ -313,7 +321,7 @@ pub(crate) fn try_handle_v12_mcp_tool(
                             &cloud,
                             &gcps,
                             radius,
-                            u32::MAX,
+                            class_mask,
                             DEFAULT_GCP_TOLERANCE,
                         );
                         after.set_source(

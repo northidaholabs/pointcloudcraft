@@ -125,11 +125,12 @@ fn cli_classify_ground_and_align_end_to_end() {
     let rec_path = pcc_core::receipt_path_for_export(&gnd_laz);
     assert!(rec_path.is_file());
 
-    // Shift raw cloud by +0.22 m using `pcc align --gcp`.
+    // Ground check-shots sit on the sloped pavement, away from the +5 m roof block.
+    // z_ground = 600.0 + 0.04 * local_x, then a +0.22 m cloud bias.
     let gcp_csv = dir.join("gcps.csv");
     std::fs::write(
         &gcp_csv,
-        "id,easting,northing,z,desc\nCP1,500002.0,5200002.0,599.86,BM\nCP2,500005.0,5200004.0,599.98,BM\n",
+        "id,easting,northing,z,desc\nCP1,500001.0,5200001.0,599.82,BM\nCP2,500002.0,5200006.0,599.86,BM\n",
     )
     .unwrap();
     let aligned_laz = dir.join("aligned.laz");
@@ -141,6 +142,7 @@ fn cli_classify_ground_and_align_end_to_end() {
             &aligned_laz.to_string_lossy(),
             "--gcp",
             &gcp_csv.to_string_lossy(),
+            "--ground-only",
         ])
         .output()
         .unwrap();
@@ -161,11 +163,247 @@ fn cli_classify_ground_and_align_end_to_end() {
         .as_f64()
         .unwrap();
     assert!(after_rmse < before_rmse);
+    assert!(
+        after_rmse < 0.05,
+        "ground-only GCP align should remove the vertical bias, after_rmse_z={after_rmse}"
+    );
 
     let arec_raw =
         std::fs::read_to_string(pcc_core::receipt_path_for_export(&aligned_laz)).unwrap();
     let arec: Value = serde_json::from_str(&arec_raw).unwrap();
     assert_eq!(arec["registration"]["method"], "vertical_datum_shift");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_align_gcp_ground_only_ignores_roof_returns() {
+    let dir = temp_dir("gcp_roof");
+    let raw_laz = dir.join("raw.laz");
+    write_synthetic_unclassified_laz(&raw_laz);
+    let gnd_laz = dir.join("classified.laz");
+    let gout = Command::new(pcc_bin())
+        .args([
+            "classify-ground",
+            &raw_laz.to_string_lossy(),
+            "--out",
+            &gnd_laz.to_string_lossy(),
+            "--cloth-res",
+            "1.0",
+            "--threshold",
+            "0.4",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gout.status.success(),
+        "classify-ground failed: {}",
+        String::from_utf8_lossy(&gout.stderr)
+    );
+
+    // CP2 sits under the raised block. All-class median Z is pulled toward the roof.
+    let gcp_csv = dir.join("gcps.csv");
+    std::fs::write(
+        &gcp_csv,
+        "id,easting,northing,z,desc\nCP1,500001.0,5200001.0,599.82,BM\nCP2,500005.0,5200004.0,599.98,BM\n",
+    )
+    .unwrap();
+
+    let mixed = Command::new(pcc_bin())
+        .args([
+            "align",
+            &gnd_laz.to_string_lossy(),
+            "--out",
+            &dir.join("mixed.laz").to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(mixed.status.success());
+    let mixed_json: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    let mixed_after = mixed_json["report"]["provenance"]["after_rmse_z"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        mixed_after > 0.5,
+        "all-class GCP sampling should keep a large residual under the roof, got {mixed_after}"
+    );
+
+    let ground = Command::new(pcc_bin())
+        .args([
+            "align",
+            &gnd_laz.to_string_lossy(),
+            "--out",
+            &dir.join("ground.laz").to_string_lossy(),
+            "--gcp",
+            &gcp_csv.to_string_lossy(),
+            "--ground-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ground.status.success(),
+        "ground-only align failed: {}",
+        String::from_utf8_lossy(&ground.stderr)
+    );
+    let ground_json: Value = serde_json::from_slice(&ground.stdout).unwrap();
+    let ground_after = ground_json["report"]["provenance"]["after_rmse_z"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        ground_after < 0.08,
+        "ground-only GCP align should ignore roof returns, after_rmse_z={ground_after}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_helmert_icp_landxml_and_c2s_end_to_end() {
+    let dir = temp_dir("helmert_icp_c2s");
+    let raw_laz = dir.join("raw.laz");
+    write_synthetic_unclassified_laz(&raw_laz);
+
+    let pairs = dir.join("pairs.csv");
+    std::fs::write(
+        &pairs,
+        "id,sx,sy,sz,tx,ty,tz\n\
+         A,500000.0,5200000.0,600.0,500001.25,5200002.0,600.35\n\
+         B,500008.0,5200000.0,600.32,500009.25,5200002.0,600.67\n\
+         C,500000.0,5200006.0,600.0,500001.25,5200008.0,600.35\n\
+         D,500008.0,5200006.0,600.32,500009.25,5200008.0,600.67\n",
+    )
+    .unwrap();
+    let helmert_laz = dir.join("helmert.laz");
+    let hout = Command::new(pcc_bin())
+        .args([
+            "align",
+            &raw_laz.to_string_lossy(),
+            "--out",
+            &helmert_laz.to_string_lossy(),
+            "--correspondences",
+            &pairs.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hout.status.success(),
+        "Helmert align failed: {}",
+        String::from_utf8_lossy(&hout.stderr)
+    );
+    let hj: Value = serde_json::from_slice(&hout.stdout).unwrap();
+    assert_eq!(hj["report"]["provenance"]["method"], "rigid_3d_6param");
+    assert!(hj["report"]["provenance"]["after_rmse"].as_f64().unwrap() < 1e-6);
+
+    let shifted = dir.join("shifted.laz");
+    let sout = Command::new(pcc_bin())
+        .args([
+            "align",
+            &raw_laz.to_string_lossy(),
+            "--out",
+            &shifted.to_string_lossy(),
+            "--dz",
+            "0.18",
+        ])
+        .output()
+        .unwrap();
+    assert!(sout.status.success());
+    let icp_laz = dir.join("icp.laz");
+    let iout = Command::new(pcc_bin())
+        .args([
+            "align",
+            &shifted.to_string_lossy(),
+            "--out",
+            &icp_laz.to_string_lossy(),
+            "--reference",
+            &raw_laz.to_string_lossy(),
+            "--voxel-size",
+            "0.25",
+            "--max-dist",
+            "1.0",
+            "--max-iter",
+            "40",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        iout.status.success(),
+        "ICP align failed: {}",
+        String::from_utf8_lossy(&iout.stderr)
+    );
+    let ij: Value = serde_json::from_slice(&iout.stdout).unwrap();
+    assert_eq!(ij["report"]["provenance"]["method"], "icp_point_to_plane");
+    let before = ij["report"]["provenance"]["before_rmse"].as_f64().unwrap();
+    let after = ij["report"]["provenance"]["after_rmse"].as_f64().unwrap();
+    assert!(after < before, "ICP after_rmse {after} !< before {before}");
+    assert!(after < 0.05, "ICP after_rmse {after} too large");
+
+    let surf = dir.join("surface.xml");
+    std::fs::write(
+        &surf,
+        r#"<?xml version="1.0"?>
+<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2">
+  <Surfaces><Surface name="SMOKE"><Definition surfType="TIN"><Pnts>
+    <P id="1">5200000.000000 500000.000000 600.000000</P>
+    <P id="2">5200000.000000 500012.000000 600.000000</P>
+    <P id="3">5200008.000000 500012.000000 600.000000</P>
+    <P id="4">5200008.000000 500000.000000 600.000000</P>
+  </Pnts><Faces>
+    <F>1 2 3</F>
+    <F>1 3 4</F>
+  </Faces></Definition></Surface></Surfaces>
+</LandXML>
+"#,
+    )
+    .unwrap();
+    let c2s = Command::new(pcc_bin())
+        .args([
+            "diff",
+            &raw_laz.to_string_lossy(),
+            "--reference",
+            &surf.to_string_lossy(),
+            "--mode",
+            "c2s_dz",
+            "--tolerance",
+            "0.05",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c2s.status.success(),
+        "C2S diff failed: {}",
+        String::from_utf8_lossy(&c2s.stderr)
+    );
+    let cj: Value = serde_json::from_slice(&c2s.stdout).unwrap();
+    assert!(cj["summary"]["matched_count"].as_u64().unwrap() > 100);
+
+    let poly = dir.join("poly.json");
+    std::fs::write(
+        &poly,
+        "[[500001,5200001],[500008,5200001],[500008,5200006],[500001,5200006]]",
+    )
+    .unwrap();
+    let vout = Command::new(pcc_bin())
+        .args([
+            "volume",
+            &raw_laz.to_string_lossy(),
+            "--polygon",
+            &poly.to_string_lossy(),
+            "--reference",
+            &surf.to_string_lossy(),
+            "--cell-size",
+            "0.5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vout.status.success(),
+        "LandXML volume failed: {}",
+        String::from_utf8_lossy(&vout.stderr)
+    );
+    let vj: Value = serde_json::from_slice(&vout.stdout).unwrap();
+    assert!(vj["fill_m3"].as_f64().unwrap() > 1.0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

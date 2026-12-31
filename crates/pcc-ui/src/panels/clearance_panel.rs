@@ -5,7 +5,7 @@ use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
     analyze_clearance, clearance_to_qa_flags, write_clearance_csv, write_clearance_dxf,
-    ClearanceMode, ClearanceParams, ClearanceReport, PointCloud, CLEARANCE_DISCLAIMER,
+    ClearanceMode, ClearanceParams, ClearanceReport, PointCloud,
 };
 use pcc_render::LineVertexGpu;
 use std::path::PathBuf;
@@ -115,7 +115,7 @@ impl PccApp {
         let min_txt = rep
             .min_clearance
             .map(|m| format!("{m:.2}"))
-            .unwrap_or_else(|| "—".into());
+            .unwrap_or_else(|| "n/a".into());
         let msg = format!(
             "Checked {} bins · Min clearance {} {} · {} violation(s)",
             rep.total_bins_checked, min_txt, rep.units, rep.violation_count
@@ -339,12 +339,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                ui.label(
-                    egui::RichText::new(CLEARANCE_DISCLAIMER)
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         self.survey.clearance.show_window = open;

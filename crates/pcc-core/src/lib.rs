@@ -57,7 +57,7 @@ pub mod x9;
 pub use align::{
     align_cloud_helmert, align_icp_point_to_plane, apply_rigid_transform_to_cloud,
     apply_vertical_bias_to_cloud, parse_correspondences_csv, solve_helmert_3d, AlignmentReport,
-    ControlPointResidual, IcpParams, RegistrationProvenance, RigidTransform3d, ALIGN_DISCLAIMER,
+    ControlPointResidual, IcpParams, RegistrationProvenance, RigidTransform3d,
 };
 pub use alignment::{
     format_station, format_station_offset, parse_landxml_alignment, parse_landxml_alignment_str,
@@ -82,7 +82,7 @@ pub use bug_report::{
 };
 pub use clearance::{
     analyze_clearance, clearance_to_qa_flags, ClearanceFinding, ClearanceMode, ClearanceParams,
-    ClearanceReport, CLEARANCE_DISCLAIMER,
+    ClearanceReport,
 };
 pub use clearance_io::{write_clearance_csv, write_clearance_dxf};
 pub use cloud::{
@@ -110,7 +110,7 @@ pub use copilot::{
 pub use corridor_io::{write_cross_sections_dxf, write_station_offset_csv};
 pub use diff::{
     compute_cloud_diff, compute_cloud_to_surface_diff, diverging_delta_rgba, DiffHistogram,
-    DiffMode, DiffParams, DiffResult, DiffSummary, DIFF_DISCLAIMER, DIFF_HISTOGRAM_BINS,
+    DiffMode, DiffParams, DiffResult, DiffSummary, DIFF_HISTOGRAM_BINS,
 };
 pub use diff_io::{write_diff_report_csv, write_diff_report_json};
 pub use dxf::{
@@ -262,7 +262,7 @@ pub use units::{
 };
 pub use volume::{
     compute_earthwork_volume, VolumeBaseMode, VolumeCell, VolumeParams, VolumeResult,
-    MAX_VOLUME_CELLS, VOLUME_DISCLAIMER,
+    MAX_VOLUME_CELLS,
 };
 pub use volume_io::{
     parse_polygon_file, write_volume_boundary_dxf, write_volume_report_csv,

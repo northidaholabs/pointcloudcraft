@@ -6,7 +6,7 @@ use eframe::egui;
 use pcc_core::{
     compute_earthwork_volume, parse_landxml_surface, write_volume_boundary_dxf,
     write_volume_report_csv, write_volume_report_json, PointCloud, VolumeBaseMode, VolumeParams,
-    VolumeResult, VOLUME_DISCLAIMER,
+    VolumeResult,
 };
 use pcc_render::LineVertexGpu;
 use std::path::PathBuf;
@@ -499,12 +499,6 @@ impl PccApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
-                ui.label(
-                    egui::RichText::new(VOLUME_DISCLAIMER)
-                        .small()
-                        .italics()
-                        .color(theme::TEXT_MUTED),
-                );
             });
 
         self.survey.volume.show_window = open;
