@@ -1,6 +1,6 @@
 use crate::{
-    bim_cmd, bim_mesh_cmd, bug_report, clearance_raster_cmd, commands, corridor_cmd, crop_cmd,
-    gcp_cmd, ground_align_cmd, scene_cmd, subsample_cmd, volume_diff_cmd,
+    bim_audit_cmd, bim_cmd, bim_mesh_cmd, bug_report, clearance_raster_cmd, commands, corridor_cmd,
+    crop_cmd, gcp_cmd, ground_align_cmd, scene_cmd, subsample_cmd, volume_diff_cmd,
 };
 use clap::{Parser, Subcommand};
 use pcc_core::{
@@ -128,6 +128,10 @@ enum Commands {
     ExportIfc(bim_cmd::ExportIfcArgs),
     /// Export BCF 2.1/3.0 (.bcfzip) issues from a Cloud-to-Mesh diff or qa_flags.json
     ExportBcf(bim_mesh_cmd::ExportBcfArgs),
+    /// Audit an IFC2X3/IFC4/IFC4X3_ADD2 file for structural hygiene and buildingSMART IDS 1.0 compliance
+    IfcAudit(bim_audit_cmd::IfcAuditArgs),
+    /// Non-destructively repair IFC metadata (duplicate/malformed GUIDs, CRS, Pset fills)
+    IfcFix(bim_audit_cmd::IfcFixArgs),
     /// Crop a cloud by axis-aligned bounds or an oriented box and write a new LAS/LAZ
     Crop(crop_cmd::CropArgs),
     /// Segment a cloud by a polygon file and write a new LAS/LAZ
@@ -211,6 +215,8 @@ pub(crate) fn run(
         Commands::Export(args) => commands::run_export_cmd(args)?,
         Commands::ExportIfc(args) => bim_cmd::run_export_ifc_cmd(args)?,
         Commands::ExportBcf(args) => bim_mesh_cmd::run_export_bcf_cmd(args)?,
+        Commands::IfcAudit(args) => bim_audit_cmd::run_ifc_audit_cmd(args)?,
+        Commands::IfcFix(args) => bim_audit_cmd::run_ifc_fix_cmd(args)?,
         Commands::Crop(args) => crop_cmd::run_crop_cmd(args)?,
         Commands::Segment(args) => crop_cmd::run_segment_cmd(args)?,
         Commands::Merge(args) => scene_cmd::run_merge_cmd(args)?,

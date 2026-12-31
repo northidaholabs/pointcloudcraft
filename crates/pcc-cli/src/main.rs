@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod bim_audit_cmd;
 mod bim_cmd;
 mod bim_mcp;
 mod bim_mesh_cmd;
@@ -829,7 +830,7 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 51);
+        assert_eq!(tools.len(), 53);
         assert!(tools.iter().any(|t| t["name"] == "pcc_scene_list"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scene_select"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scene_mutate"));
@@ -841,6 +842,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_load_mesh"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_diff_mesh"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_bcf"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_ifc_audit"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_ifc_fix"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,

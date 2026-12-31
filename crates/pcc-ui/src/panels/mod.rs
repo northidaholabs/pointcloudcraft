@@ -1,4 +1,5 @@
 pub(crate) mod align_panel;
+pub(crate) mod bim_audit;
 pub(crate) mod bim_export;
 pub(crate) mod bim_mesh;
 mod chrome;

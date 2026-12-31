@@ -121,6 +121,16 @@ impl PccApp {
                     self.survey.bim_mesh.show_window = true;
                     ui.close_menu();
                 }
+                if ui
+                    .button("IFC / IDS Pre-Flight Audit…")
+                    .on_hover_text(
+                        "Fast pure-Rust IFC2X3/IFC4/IFC4X3 hygiene & buildingSMART IDS 1.0 audit with HTML/BCF export",
+                    )
+                    .clicked()
+                {
+                    self.survey.bim_audit.show_window = true;
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui
                     .button("GCP Check-Shots…")

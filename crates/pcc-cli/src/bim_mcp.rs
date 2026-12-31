@@ -1,5 +1,6 @@
 //! MCP tool schemas and headless/live dispatchers for PointCloudCraft v1.4 OpenBIM features.
 
+use crate::bim_audit_cmd::{run_ifc_audit_core, run_ifc_fix_core, IfcAuditArgs, IfcFixArgs};
 use crate::bim_cmd::{run_export_ifc_core, ExportIfcArgs};
 use crate::bim_mesh_cmd::{
     run_export_bcf_core, run_mesh_diff_core, ExportBcfArgs, MeshDiffRequest,
@@ -83,6 +84,44 @@ pub(crate) fn v14_mcp_tool_defs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "pcc_ifc_audit",
+            "description": "Audit an IFC2X3/IFC4/IFC4X3_ADD2 STEP file for structural hygiene (duplicate/malformed GUIDs, CRS, units, orphans, empty Pset_*) and optional buildingSMART IDS 1.0 XML compliance, emitting pcc.ifc_audit.v1 JSON, optional HTML report, and optional BCF issue deck. Pass live:true to open in the active PointCloudCraft window.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ifc"],
+                "properties": {
+                    "ifc": { "type": "string", "description": "Input .ifc file path" },
+                    "ids": { "type": "string", "description": "Optional IDS 1.0 XML file path" },
+                    "expected_unit": { "type": "string", "description": "Optional expected unit: m | mm | cm | us-ft | intl-ft" },
+                    "out_json": { "type": "string", "description": "Optional JSON report output path" },
+                    "out_html": { "type": "string", "description": "Optional HTML report output path" },
+                    "bcf_out": { "type": "string", "description": "Optional .bcfzip issue deck output path" },
+                    "bcf_version": { "type": "string", "enum": ["2.1", "3.0"], "description": "BCF version (default 2.1)" },
+                    "max_issues": { "type": "integer", "description": "Maximum failing GUIDs per rule (default 50)" },
+                    "live": { "type": "boolean", "description": "Route audit to running PointCloudCraft window" }
+                }
+            }
+        }),
+        json!({
+            "name": "pcc_ifc_fix",
+            "description": "Non-destructively repair IFC metadata (duplicate/malformed GlobalIds, IfcProjectedCRS + IfcMapConversion injection, JSON/CSV Pset_* fills). Refuses overwriting input, preserves geometry entities byte-identical, and emits pcc.ifc_fix_patch.v1 patch log + receipt.json.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ifc", "out"],
+                "properties": {
+                    "ifc": { "type": "string", "description": "Input .ifc file path" },
+                    "out": { "type": "string", "description": "Distinct output .ifc file path" },
+                    "fix_guids": { "type": "boolean", "description": "Deterministically repair duplicate or malformed GlobalIds" },
+                    "crs": { "type": "string", "description": "Optional CRS label to inject (e.g. EPSG:26911)" },
+                    "origin": { "type": "string", "description": "Optional E,N,H origin for IfcMapConversion" },
+                    "scale": { "type": "number", "description": "Optional scale factor (default 1.0)" },
+                    "pset_json": { "type": "string", "description": "Optional JSON file of Pset fills" },
+                    "pset_csv": { "type": "string", "description": "Optional CSV file of Pset fills" },
+                    "patch_log": { "type": "string", "description": "Optional JSON patch log output path" }
+                }
+            }
+        }),
     ]
 }
 
@@ -96,6 +135,8 @@ pub(crate) fn try_handle_v14_mcp_tool(
         "pcc_load_mesh" => Some(handle_load_mesh(args, port)),
         "pcc_diff_mesh" => Some(handle_diff_mesh(args, port)),
         "pcc_export_bcf" => Some(handle_export_bcf(args, port)),
+        "pcc_ifc_audit" => Some(handle_ifc_audit(args, port)),
+        "pcc_ifc_fix" => Some(handle_ifc_fix(args)),
         _ => None,
     }
 }
@@ -291,6 +332,87 @@ fn handle_export_bcf(args: &Value, port: u16) -> Result<Value, String> {
     let (summary, receipt_path) = run_export_bcf_core(&parsed).map_err(|e| e.to_string())?;
     Ok(json!({
         "bcf": summary,
+        "receipt_path": receipt_path.display().to_string(),
+    }))
+}
+
+fn handle_ifc_audit(args: &Value, port: u16) -> Result<Value, String> {
+    if args.get("live").and_then(|v| v.as_bool()) == Some(true) {
+        return send_control_request(port, "pcc.ifc_audit", args.clone())
+            .map_err(|e| e.to_string());
+    }
+    let Some(ifc) = args.get("ifc").and_then(|v| v.as_str()) else {
+        return Err("Invalid params: expected string 'ifc'".into());
+    };
+    let parsed = IfcAuditArgs {
+        ifc: PathBuf::from(ifc),
+        ids: args.get("ids").and_then(|v| v.as_str()).map(PathBuf::from),
+        expected_unit: args
+            .get("expected_unit")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        out_json: args
+            .get("out_json")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        out_html: args
+            .get("out_html")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        bcf_out: args
+            .get("bcf_out")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        bcf_version: args
+            .get("bcf_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("2.1")
+            .to_string(),
+        max_issues: args
+            .get("max_issues")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(50) as usize,
+    };
+    let rep = run_ifc_audit_core(&parsed).map_err(|e| e.to_string())?;
+    serde_json::to_value(rep).map_err(|e| e.to_string())
+}
+
+fn handle_ifc_fix(args: &Value) -> Result<Value, String> {
+    let Some(ifc) = args.get("ifc").and_then(|v| v.as_str()) else {
+        return Err("Invalid params: expected string 'ifc'".into());
+    };
+    let Some(out) = args.get("out").and_then(|v| v.as_str()) else {
+        return Err("Invalid params: expected string 'out'".into());
+    };
+    let parsed = IfcFixArgs {
+        ifc: PathBuf::from(ifc),
+        out: PathBuf::from(out),
+        fix_guids: args
+            .get("fix_guids")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        crs: args.get("crs").and_then(|v| v.as_str()).map(String::from),
+        origin: args
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        scale: args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        pset_json: args
+            .get("pset_json")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        pset_csv: args
+            .get("pset_csv")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        patch_log: args
+            .get("patch_log")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+    };
+    let (log, receipt_path) = run_ifc_fix_core(&parsed).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "patch_log": log,
         "receipt_path": receipt_path.display().to_string(),
     }))
 }
