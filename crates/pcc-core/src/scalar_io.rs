@@ -5,31 +5,18 @@ use crate::export::{
     validate_slice_bounds,
 };
 use crate::scalar_field::{
-    is_valid_at, set_valid_bit, OpaqueExtraBytes, ScalarColormap, ScalarField, ScalarValues,
-    MAX_LAS_EXTRA_NAME_BYTES,
+    is_valid_at, set_valid_bit, LasLayoutSlot, OpaqueExtraBytes, ScalarColormap, ScalarField,
+    ScalarValues, MAX_LAS_EXTRA_NAME_BYTES,
 };
 use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufWriter;
 use std::path::Path;
 use std::sync::Arc;
 
-const EXTRA_BYTES_REC_LEN: usize = 192;
-
-/// Parsed LAS 1.4 Extra Bytes VLR descriptor (192 bytes per dimension).
-#[derive(Debug, Clone)]
-pub struct LasExtraByteDesc {
-    pub data_type: u8,
-    pub options: u8,
-    pub name: String,
-    pub byte_offset: usize,
-    pub byte_len: usize,
-    pub no_data_raw: [u8; 8],
-    pub scale: Option<f64>,
-    pub offset: Option<f64>,
-    pub raw_record: Vec<u8>,
-}
+use crate::scalar_las_vlr::{can_reuse_scalar_slot, transforms_fit_kept, EXTRA_BYTES_REC_LEN};
+pub use crate::scalar_las_vlr::{parse_las_extra_bytes_vlr, LasExtraByteDesc};
 
 /// Options for scalar-aware LAS/LAZ/PLY/ASCII exports.
 #[derive(Debug, Clone, Default)]
@@ -46,183 +33,26 @@ pub struct ScalarExportReport {
     pub warnings: Vec<String>,
 }
 
-fn scalar_type_size(data_type: u8) -> usize {
-    match data_type {
-        1 | 2 => 1,
-        3 | 4 => 2,
-        5 | 6 | 9 => 4,
-        7 | 8 | 10 => 8,
-        _ => 0,
-    }
-}
+pub type ExtractedLasScalars = (
+    BTreeMap<String, ScalarField>,
+    Option<OpaqueExtraBytes>,
+    Vec<LasLayoutSlot>,
+);
 
-fn parse_c_str(buf: &[u8]) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).trim().to_string()
-}
-
-/// Parse `LASF_Spec` record_id 4 Extra Bytes descriptors from a LAS header.
-pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> {
-    let mut out = Vec::new();
-    let mut byte_offset = 0usize;
-    for vlr in header.vlrs().iter().chain(header.evlrs().iter()) {
-        if !(vlr.user_id.eq_ignore_ascii_case("LASF_Spec") && vlr.record_id == 4) {
-            continue;
-        }
-        let n_recs = vlr.data.len() / EXTRA_BYTES_REC_LEN;
-        for r in 0..n_recs {
-            let start = r * EXTRA_BYTES_REC_LEN;
-            let rec = &vlr.data[start..start + EXTRA_BYTES_REC_LEN];
-            let data_type = rec[2];
-            let options = rec[3];
-            let name = parse_c_str(&rec[4..36]);
-            if data_type == 0 {
-                let len = u16::from_le_bytes([rec[0], rec[1]]) as usize;
-                let byte_len = if len > 0 {
-                    len
-                } else {
-                    (options as usize).max(1)
-                };
-                out.push(LasExtraByteDesc {
-                    data_type: 0,
-                    options,
-                    name,
-                    byte_offset,
-                    byte_len,
-                    no_data_raw: [0; 8],
-                    scale: None,
-                    offset: None,
-                    raw_record: rec.to_vec(),
-                });
-                byte_offset += byte_len;
-                continue;
-            }
-            let elem_sz = scalar_type_size(data_type);
-            if elem_sz > 0 {
-                let no_data_raw: [u8; 8] = rec[40..48].try_into().unwrap_or([0; 8]);
-                let scale = if (options & 0x08) != 0 {
-                    Some(f64::from_le_bytes(
-                        rec[112..120].try_into().unwrap_or([0; 8]),
-                    ))
-                } else {
-                    None
-                };
-                let offset = if (options & 0x10) != 0 {
-                    Some(f64::from_le_bytes(
-                        rec[136..144].try_into().unwrap_or([0; 8]),
-                    ))
-                } else {
-                    None
-                };
-                out.push(LasExtraByteDesc {
-                    data_type,
-                    options,
-                    name,
-                    byte_offset,
-                    byte_len: elem_sz,
-                    no_data_raw,
-                    scale,
-                    offset,
-                    raw_record: rec.to_vec(),
-                });
-                byte_offset += elem_sz;
-            } else if (11..=30).contains(&data_type) {
-                let base_idx = (data_type - 11) % 10 + 1;
-                let channels = (data_type - 11) / 10 + 2;
-                let sz = scalar_type_size(base_idx);
-                for ch in 0..channels {
-                    let ch_name = format!("{name}_{ch}");
-                    let mut no_data_raw = [0u8; 8];
-                    let nd_off = 40 + (ch as usize) * 8;
-                    if nd_off + 8 <= rec.len() {
-                        no_data_raw.copy_from_slice(&rec[nd_off..nd_off + 8]);
-                    }
-                    let sc_off = 112 + (ch as usize) * 8;
-                    let scale = ((options & 0x08) != 0 && sc_off + 8 <= rec.len()).then(|| {
-                        f64::from_le_bytes(rec[sc_off..sc_off + 8].try_into().unwrap_or([0; 8]))
-                    });
-                    let of_off = 136 + (ch as usize) * 8;
-                    let offset = ((options & 0x10) != 0 && of_off + 8 <= rec.len()).then(|| {
-                        f64::from_le_bytes(rec[of_off..of_off + 8].try_into().unwrap_or([0; 8]))
-                    });
-                    out.push(LasExtraByteDesc {
-                        data_type: base_idx,
-                        options,
-                        name: ch_name,
-                        byte_offset,
-                        byte_len: sz,
-                        no_data_raw,
-                        scale,
-                        offset,
-                        raw_record: rec.to_vec(),
-                    });
-                    byte_offset += sz;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Re-attach companion `<name>_valid` (`U8`, values strictly in `{0, 1}`) columns as `valid_mask`.
-pub fn attach_paired_valid_masks(fields: &mut BTreeMap<String, ScalarField>) {
-    let candidates: Vec<(String, String)> = fields
-        .keys()
-        .filter_map(|k| {
-            let base = k.strip_suffix("_valid")?;
-            if fields.contains_key(base) {
-                if let Some(ScalarValues::U8(v)) = fields.get(k).map(|f| &f.values) {
-                    if v.iter().all(|&b| b <= 1) {
-                        return Some((base.to_string(), k.clone()));
-                    }
-                }
-            }
-            None
-        })
-        .collect();
-    for (base, vkey) in candidates {
-        let Some(vf) = fields.remove(&vkey) else {
-            continue;
-        };
-        let ScalarValues::U8(vbytes) = vf.values else {
-            continue;
-        };
-        let Some(bf) = fields.remove(&base) else {
-            continue;
-        };
-        let n = bf.values.len();
-        if vbytes.len() != n {
-            fields.insert(base, bf);
-            continue;
-        }
-        let mut mask = vec![0u8; n.div_ceil(8)];
-        let mut any_invalid = false;
-        for (i, &flag) in vbytes.iter().enumerate() {
-            if flag == 1 {
-                set_valid_bit(&mut mask, i, true);
-            } else {
-                any_invalid = true;
-            }
-        }
-        let vm = any_invalid.then(|| Arc::new(mask));
-        if let Ok(rebuilt) = ScalarField::new(bf.name, bf.values, vm, bf.scale, bf.offset, bf.unit)
-        {
-            fields.insert(base, rebuilt);
-        }
-    }
-}
-
-/// Decode raw LAS Extra Bytes point slices into lossless `ScalarField`s + `OpaqueExtraBytes`.
+/// Decode contiguous raw LAS Extra Bytes (`row_stride` bytes/pt) into lossless
+/// `ScalarField`s, `OpaqueExtraBytes`, and original descriptor layout for byte-identical export.
 pub fn extract_las_scalar_fields(
     descs: &[LasExtraByteDesc],
-    raw_rows: &[Vec<u8>],
+    raw_extra_bytes: &[u8],
+    row_stride: usize,
     auto_valid_mask: bool,
-) -> Result<(BTreeMap<String, ScalarField>, Option<OpaqueExtraBytes>)> {
-    let n = raw_rows.len();
+) -> Result<ExtractedLasScalars> {
+    let n = raw_extra_bytes.len().checked_div(row_stride).unwrap_or(0);
     let mut fields = BTreeMap::new();
     let mut opaque_data = Vec::new();
     let mut opaque_vlr = Vec::new();
     let mut opaque_bpp = 0usize;
+    let mut layout = Vec::with_capacity(descs.len());
 
     let opaque_descs: Vec<&LasExtraByteDesc> = descs.iter().filter(|d| d.data_type == 0).collect();
     if !opaque_descs.is_empty() {
@@ -231,7 +61,8 @@ pub fn extract_las_scalar_fields(
             opaque_vlr.extend_from_slice(&d.raw_record);
         }
         opaque_data.reserve(n * opaque_bpp);
-        for row in raw_rows {
+        for i in 0..n {
+            let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
             for d in &opaque_descs {
                 if d.byte_offset + d.byte_len <= row.len() {
                     opaque_data.extend_from_slice(&row[d.byte_offset..d.byte_offset + d.byte_len]);
@@ -242,9 +73,28 @@ pub fn extract_las_scalar_fields(
         }
     }
 
+    let mut next_opaque_off = 0usize;
     for d in descs {
-        if d.data_type == 0 || d.name.is_empty() {
+        let mut raw_rec = [0u8; EXTRA_BYTES_REC_LEN];
+        let copy_n = d.raw_record.len().min(EXTRA_BYTES_REC_LEN);
+        raw_rec[..copy_n].copy_from_slice(&d.raw_record[..copy_n]);
+        if d.data_type == 0 {
+            layout.push(LasLayoutSlot::Opaque {
+                raw_record: raw_rec,
+                opaque_offset: next_opaque_off,
+                byte_len: d.byte_len,
+            });
+            next_opaque_off += d.byte_len;
             continue;
+        }
+        if d.name.is_empty() {
+            continue;
+        }
+        if fields.contains_key(&d.name) {
+            return Err(PccError::InvalidData(format!(
+                "Duplicate LAS Extra Bytes field name '{}'",
+                d.name
+            )));
         }
         let has_nd = (d.options & 0x01) != 0;
         let off = d.byte_offset;
@@ -254,7 +104,8 @@ pub fn extract_las_scalar_fields(
             ($ty:ty, $variant:ident, $from_le:expr, $nd_val:expr) => {{
                 let mut col = Vec::with_capacity(n);
                 let sz = std::mem::size_of::<$ty>();
-                for (i, row) in raw_rows.iter().enumerate() {
+                for i in 0..n {
+                    let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
                     let v: $ty = if off + sz <= row.len() {
                         $from_le(&row[off..off + sz])
                     } else {
@@ -312,7 +163,8 @@ pub fn extract_las_scalar_fields(
             9 => {
                 let mut col = Vec::with_capacity(n);
                 let nd = f32::from_le_bytes(d.no_data_raw[0..4].try_into().unwrap_or([0; 4]));
-                for (i, row) in raw_rows.iter().enumerate() {
+                for i in 0..n {
+                    let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
                     let v = if off + 4 <= row.len() {
                         f32::from_le_bytes(row[off..off + 4].try_into().unwrap_or([0; 4]))
                     } else {
@@ -330,7 +182,8 @@ pub fn extract_las_scalar_fields(
             10 => {
                 let mut col = Vec::with_capacity(n);
                 let nd = f64::from_le_bytes(d.no_data_raw);
-                for (i, row) in raw_rows.iter().enumerate() {
+                for i in 0..n {
+                    let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
                     let v = if off + 8 <= row.len() {
                         f64::from_le_bytes(row[off..off + 8].try_into().unwrap_or([0; 8]))
                     } else {
@@ -350,6 +203,12 @@ pub fn extract_las_scalar_fields(
         let vm = any_invalid.then(|| Arc::new(mask));
         let sf = ScalarField::new(d.name.clone(), values, vm, d.scale, d.offset, None)?;
         fields.insert(d.name.clone(), sf);
+        layout.push(LasLayoutSlot::Scalar {
+            field_name: d.name.clone(),
+            raw_record: raw_rec,
+            byte_len: d.byte_len,
+            emit_vlr: d.emit_vlr,
+        });
     }
 
     if auto_valid_mask {
@@ -361,7 +220,7 @@ pub fn extract_las_scalar_fields(
         data: Arc::new(opaque_data),
         raw_vlr_record: opaque_vlr,
     });
-    Ok((fields, opaque))
+    Ok((fields, opaque, layout))
 }
 
 fn check_las_name(name: &str) -> Result<()> {
@@ -447,7 +306,11 @@ pub(crate) fn push_scalar_le(
     fill: Option<i128>,
 ) {
     if invalid {
-        if let Some(fv) = fill {
+        if matches!(sv, ScalarValues::F32(_)) {
+            dst.extend_from_slice(&f32::NAN.to_le_bytes());
+        } else if matches!(sv, ScalarValues::F64(_)) {
+            dst.extend_from_slice(&f64::NAN.to_le_bytes());
+        } else if let Some(fv) = fill {
             match sv {
                 ScalarValues::U8(_) => dst.push(fv as u8),
                 ScalarValues::I8(_) => dst.push((fv as i8) as u8),
@@ -457,8 +320,7 @@ pub(crate) fn push_scalar_le(
                 ScalarValues::I32(_) => dst.extend_from_slice(&(fv as i32).to_le_bytes()),
                 ScalarValues::U64(_) => dst.extend_from_slice(&(fv as u64).to_le_bytes()),
                 ScalarValues::I64(_) => dst.extend_from_slice(&(fv as i64).to_le_bytes()),
-                ScalarValues::F32(_) => dst.extend_from_slice(&f32::NAN.to_le_bytes()),
-                ScalarValues::F64(_) => dst.extend_from_slice(&f64::NAN.to_le_bytes()),
+                ScalarValues::F32(_) | ScalarValues::F64(_) => unreachable!(),
             }
         } else {
             let sz = sv.elem_size();
@@ -481,6 +343,13 @@ pub(crate) fn push_scalar_le(
 }
 
 enum LasFieldPlan<'a> {
+    Opaque {
+        opaque_offset: usize,
+        byte_len: usize,
+    },
+    RawScalar {
+        field: &'a ScalarField,
+    },
     Scalar {
         field: &'a ScalarField,
         nd_raw: [u8; 8],
@@ -541,13 +410,77 @@ pub fn export_cloud_las_laz_with_scalars(
     let mut warnings = Vec::new();
     let mut vlr_data = Vec::new();
     let mut extra_len = 0usize;
-    if let Some(op) = &cloud.opaque_extra_bytes {
-        vlr_data.extend_from_slice(&op.raw_vlr_record);
-        extra_len += op.bytes_per_point;
+    let mut plans = Vec::new();
+    let mut emitted_names = BTreeSet::new();
+
+    if let Some(m) = &cloud.las_roundtrip {
+        let layout_ok = m.extra_layout.iter().all(|slot| match slot {
+            LasLayoutSlot::Opaque {
+                opaque_offset,
+                byte_len,
+                ..
+            } => cloud
+                .opaque_extra_bytes
+                .as_ref()
+                .is_some_and(|op| opaque_offset + byte_len <= op.bytes_per_point),
+            LasLayoutSlot::Scalar {
+                field_name,
+                raw_record,
+                ..
+            } => cloud
+                .scalar_fields
+                .get(field_name)
+                .is_some_and(|f| can_reuse_scalar_slot(field_name, raw_record, f, &kept, opts)),
+        });
+        if layout_ok {
+            for slot in &m.extra_layout {
+                match slot {
+                    LasLayoutSlot::Opaque {
+                        raw_record,
+                        opaque_offset,
+                        byte_len,
+                    } => {
+                        vlr_data.extend_from_slice(raw_record);
+                        extra_len += byte_len;
+                        plans.push(LasFieldPlan::Opaque {
+                            opaque_offset: *opaque_offset,
+                            byte_len: *byte_len,
+                        });
+                    }
+                    LasLayoutSlot::Scalar {
+                        field_name,
+                        raw_record,
+                        byte_len,
+                        emit_vlr,
+                    } => {
+                        if *emit_vlr {
+                            vlr_data.extend_from_slice(raw_record);
+                        }
+                        extra_len += byte_len;
+                        emitted_names.insert(field_name.as_str());
+                        plans.push(LasFieldPlan::RawScalar {
+                            field: &cloud.scalar_fields[field_name],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if plans.is_empty() {
+        if let Some(op) = &cloud.opaque_extra_bytes {
+            vlr_data.extend_from_slice(&op.raw_vlr_record);
+            extra_len += op.bytes_per_point;
+            plans.push(LasFieldPlan::Opaque {
+                opaque_offset: 0,
+                byte_len: op.bytes_per_point,
+            });
+        }
     }
 
-    let mut plans = Vec::new();
     for field in cloud.scalar_fields.values() {
+        if emitted_names.contains(field.name.as_str()) {
+            continue;
+        }
         let out_name = opts
             .rename_scalars
             .get(&field.name)
@@ -607,10 +540,42 @@ pub fn export_cloud_las_laz_with_scalars(
         .bake_rgb
         .as_ref()
         .and_then(|(n, cm, lo, hi)| cloud.scalar_fields.get(n).map(|f| (f, *cm, *lo, *hi)));
-    let write_rgb = cloud.has_rgb || bake_field.is_some();
+    let need_rgb = cloud.has_rgb || bake_field.is_some();
+    let (ver, fmt_id, transforms, gps_src) = if let Some(m) = &cloud.las_roundtrip {
+        let orig_has_color = las::point::Format::new(m.point_format_id)
+            .map(|f| f.has_color)
+            .unwrap_or(false);
+        let (v, fid) = if bake_field.is_some() && !orig_has_color {
+            ((1, 4), 7)
+        } else {
+            (m.version, m.point_format_id)
+        };
+        let t = if transforms_fit_kept(cloud, &kept, &m.transforms) {
+            m.transforms
+        } else {
+            [(scale, offset[0]), (scale, offset[1]), (scale, offset[2])]
+        };
+        (
+            v,
+            fid,
+            t,
+            m.gps_time
+                .as_ref()
+                .filter(|g| g.len() == cloud.points.len()),
+        )
+    } else {
+        (
+            (1, 4),
+            if need_rgb { 7 } else { 6 },
+            [(scale, offset[0]), (scale, offset[1]), (scale, offset[2])],
+            None,
+        )
+    };
 
-    let mut builder = las::Builder::from((1, 4));
-    let mut pf = las::point::Format::new(if write_rgb { 7 } else { 6 })?;
+    let mut builder = las::Builder::from(ver);
+    let mut pf = las::point::Format::new(fmt_id)?;
+    let write_rgb = pf.has_color;
+    let write_gps = pf.has_gps_time;
     pf.is_compressed = is_laz;
     pf.extra_bytes = u16::try_from(extra_len).map_err(|_| {
         PccError::InvalidData("Combined Extra Bytes exceed LAS u16 record limit".into())
@@ -618,20 +583,21 @@ pub fn export_cloud_las_laz_with_scalars(
     builder.point_format = pf;
     builder.transforms = las::Vector {
         x: las::Transform {
-            scale,
-            offset: offset[0],
+            scale: transforms[0].0,
+            offset: transforms[0].1,
         },
         y: las::Transform {
-            scale,
-            offset: offset[1],
+            scale: transforms[1].0,
+            offset: transforms[1].1,
         },
         z: las::Transform {
-            scale,
-            offset: offset[2],
+            scale: transforms[2].0,
+            offset: transforms[2].1,
         },
     };
     builder.generating_software = "PointCloudCraft".into();
-    builder.has_wkt_crs = true;
+    let supports_evlr = ver >= (1, 4);
+    builder.has_wkt_crs = supports_evlr && fmt_id >= 6;
     if let Some(wkt) = cloud.crs.wkt.as_deref().filter(|w| !w.trim().is_empty()) {
         let mut data = wkt.as_bytes().to_vec();
         data.push(0);
@@ -642,6 +608,11 @@ pub fn export_cloud_las_laz_with_scalars(
             data,
         };
         if vlr.data.len() > u16::MAX as usize {
+            if !supports_evlr {
+                return Err(PccError::InvalidData(
+                    "OGC WKT VLR exceeds u16 limit on LAS < 1.4".into(),
+                ));
+            }
             builder.evlrs.push(vlr);
         } else {
             builder.vlrs.push(vlr);
@@ -655,6 +626,11 @@ pub fn export_cloud_las_laz_with_scalars(
             data: vlr_data,
         };
         if vlr.data.len() > u16::MAX as usize {
+            if !supports_evlr {
+                return Err(PccError::InvalidData(
+                    "Extra Bytes VLR exceeds u16 limit on LAS < 1.4".into(),
+                ));
+            }
             builder.evlrs.push(vlr);
         } else {
             builder.vlrs.push(vlr);
@@ -683,21 +659,33 @@ pub fn export_cloud_las_laz_with_scalars(
                 pt.rgba
             };
             let mut extra = Vec::with_capacity(extra_len);
-            if let Some(op) = &cloud.opaque_extra_bytes {
-                let s = i * op.bytes_per_point;
-                extra.extend_from_slice(&op.data[s..s + op.bytes_per_point]);
-            }
             for plan in &plans {
-                let LasFieldPlan::Scalar {
-                    field,
-                    nd_raw,
-                    fill,
-                    companion_valid,
-                } = plan;
-                let invalid = !is_valid_at(field.valid_mask.as_deref().map(Vec::as_slice), i);
-                push_scalar_le(&mut extra, &field.values, i, invalid, nd_raw, *fill);
-                if *companion_valid {
-                    extra.push(if invalid { 0 } else { 1 });
+                match plan {
+                    LasFieldPlan::Opaque {
+                        opaque_offset,
+                        byte_len,
+                    } => {
+                        if let Some(op) = &cloud.opaque_extra_bytes {
+                            let s = i * op.bytes_per_point + opaque_offset;
+                            extra.extend_from_slice(&op.data[s..s + byte_len]);
+                        }
+                    }
+                    LasFieldPlan::RawScalar { field } => {
+                        push_scalar_le(&mut extra, &field.values, i, false, &[0; 8], None);
+                    }
+                    LasFieldPlan::Scalar {
+                        field,
+                        nd_raw,
+                        fill,
+                        companion_valid,
+                    } => {
+                        let invalid =
+                            !is_valid_at(field.valid_mask.as_deref().map(Vec::as_slice), i);
+                        push_scalar_le(&mut extra, &field.values, i, invalid, nd_raw, *fill);
+                        if *companion_valid {
+                            extra.push(if invalid { 0 } else { 1 });
+                        }
+                    }
                 }
             }
             let lpt = las::Point {
@@ -714,7 +702,7 @@ pub fn export_cloud_las_laz_with_scalars(
                         (rgba[2] as u16) * 257,
                     )
                 }),
-                gps_time: Some(0.0),
+                gps_time: write_gps.then(|| gps_src.map_or(0.0, |g| g[i])),
                 extra_bytes: extra,
                 ..Default::default()
             };
@@ -736,5 +724,6 @@ pub fn export_cloud_las_laz_with_scalars(
 }
 
 pub use crate::scalar_text_io::{
-    export_cloud_ascii_with_scalars, export_cloud_ply_with_scalars, load_ascii_scalar_fields,
+    attach_paired_valid_masks, export_cloud_ascii_with_scalars, export_cloud_ply_with_scalars,
+    load_ascii_scalar_fields, load_ascii_scalar_fields_with_mapping,
 };

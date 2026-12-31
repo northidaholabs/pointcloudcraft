@@ -380,6 +380,10 @@ pub fn subsample_point_cloud(
         .opaque_extra_bytes
         .as_ref()
         .map(|op| op.slice_by_indices(&kept_indices));
+    out.las_roundtrip = cloud
+        .las_roundtrip
+        .as_ref()
+        .map(|m| Arc::new(m.slice_by_indices(&kept_indices)));
     Ok((out, stats))
 }
 
@@ -460,6 +464,7 @@ pub fn point_cloud_from_subsample_points(
         scalar_fields: Default::default(),
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     })
 }
 

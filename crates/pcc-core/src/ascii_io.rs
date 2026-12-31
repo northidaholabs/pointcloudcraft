@@ -203,15 +203,19 @@ pub fn load_ascii_path_with_mapping(
         ));
     };
     let scalar_fields = if mapping.has_header {
-        crate::load_ascii_scalar_fields(&source_path, true).unwrap_or_default()
-    } else {
-        Default::default()
-    };
-    let scalar_fields = if scalar_fields
-        .values()
-        .all(|f| f.values.len() == points.len())
-    {
-        scalar_fields
+        let (fields, _warnings) =
+            crate::load_ascii_scalar_fields_with_mapping(&source_path, Some(mapping), true)?;
+        for f in fields.values() {
+            if f.values.len() != points.len() {
+                return Err(PccError::InvalidData(format!(
+                    "ASCII scalar field '{}' row count {} != point count {}",
+                    f.name,
+                    f.values.len(),
+                    points.len()
+                )));
+            }
+        }
+        fields
     } else {
         Default::default()
     };
@@ -231,6 +235,7 @@ pub fn load_ascii_path_with_mapping(
         scalar_fields,
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     })
 }
 

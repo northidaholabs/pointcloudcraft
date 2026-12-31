@@ -57,6 +57,7 @@ pub mod qa;
 pub mod raster;
 pub mod scalar_field;
 pub mod scalar_io;
+mod scalar_las_vlr;
 mod scalar_merge;
 mod scalar_text_io;
 pub mod scene;
@@ -294,14 +295,15 @@ pub use raster::{
 };
 pub use scalar_field::{
     all_valid_bitset, apply_scalar_op, bake_scalar_rgb, is_valid_at, merge_scalar_fields,
-    set_valid_bit, slice_valid_mask_by_bools, slice_valid_mask_by_indices, OpaqueExtraBytes,
-    ScalarColormap, ScalarField, ScalarHistogram, ScalarMergeOptions, ScalarOp, ScalarValues,
-    MAX_LAS_EXTRA_NAME_BYTES, SCALAR_NODATA_U32,
+    set_valid_bit, slice_valid_mask_by_bools, slice_valid_mask_by_indices, LasLayoutSlot,
+    LasRoundtripMeta, OpaqueExtraBytes, ScalarColormap, ScalarField, ScalarHistogram,
+    ScalarMergeOptions, ScalarOp, ScalarValues, MAX_LAS_EXTRA_NAME_BYTES, SCALAR_NODATA_U32,
 };
 pub use scalar_io::{
     attach_paired_valid_masks, export_cloud_ascii_with_scalars, export_cloud_las_laz_with_scalars,
     export_cloud_ply_with_scalars, extract_las_scalar_fields, load_ascii_scalar_fields,
-    parse_las_extra_bytes_vlr, LasExtraByteDesc, ScalarExportOptions, ScalarExportReport,
+    load_ascii_scalar_fields_with_mapping, parse_las_extra_bytes_vlr, LasExtraByteDesc,
+    ScalarExportOptions, ScalarExportReport,
 };
 pub use scene::{
     f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_str,

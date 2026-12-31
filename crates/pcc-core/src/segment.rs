@@ -443,6 +443,7 @@ fn cloud_from_points(source: &PointCloud, points: Vec<CloudPointGpu>, name: Stri
         scalar_fields: Default::default(),
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     };
     recompute_cloud_bounds(&mut cloud);
     cloud
@@ -466,6 +467,10 @@ fn slice_cloud_from_mask(
         .opaque_extra_bytes
         .as_ref()
         .map(|op| op.slice_by_mask(mask, keep));
+    cloud.las_roundtrip = source
+        .las_roundtrip
+        .as_ref()
+        .map(|m| Arc::new(m.slice_by_mask(mask, keep)));
     Ok(cloud)
 }
 
@@ -592,6 +597,7 @@ mod tests {
             scalar_fields: Default::default(),
             active_scalar_field: None,
             opaque_extra_bytes: None,
+            las_roundtrip: None,
         };
         recompute_cloud_bounds(&mut cloud);
         cloud

@@ -252,6 +252,62 @@ impl OpaqueExtraBytes {
     }
 }
 
+/// Original LAS Extra Bytes VLR slot order for byte-identical LAS -> LAS round-trips.
+#[derive(Debug, Clone)]
+pub enum LasLayoutSlot {
+    /// Undocumented `data_type == 0` block stored at `opaque_offset` in `OpaqueExtraBytes::data`.
+    Opaque {
+        raw_record: [u8; 192],
+        opaque_offset: usize,
+        byte_len: usize,
+    },
+    /// Typed Extra Bytes dimension (`data_type 1..=10`, or one split channel of `11..=30`).
+    Scalar {
+        field_name: String,
+        raw_record: [u8; 192],
+        byte_len: usize,
+        /// Emit the 192-byte VLR record header before this slot (`false` for channels 1+ of 11..=30).
+        emit_vlr: bool,
+    },
+}
+
+/// Source LAS header and per-point metadata retained for byte-identical LAS -> LAS round-trips.
+#[derive(Debug, Clone)]
+pub struct LasRoundtripMeta {
+    pub version: (u8, u8),
+    pub point_format_id: u8,
+    /// Per-axis `(scale, offset)` for X, Y, Z.
+    pub transforms: [(f64, f64); 3],
+    /// Exact original Extra Bytes descriptor order and 192-byte VLR records.
+    pub extra_layout: Vec<LasLayoutSlot>,
+    /// Original per-point GPS time when the source point format carries GPS time.
+    pub gps_time: Option<Arc<Vec<f64>>>,
+}
+
+impl LasRoundtripMeta {
+    pub fn slice_by_indices(&self, indices: &[usize]) -> Self {
+        Self {
+            version: self.version,
+            point_format_id: self.point_format_id,
+            transforms: self.transforms,
+            extra_layout: self.extra_layout.clone(),
+            gps_time: self
+                .gps_time
+                .as_ref()
+                .map(|gt| Arc::new(indices.iter().map(|&i| gt[i]).collect())),
+        }
+    }
+
+    pub fn slice_by_mask(&self, mask: &[bool], keep: bool) -> Self {
+        let indices: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| (m == keep).then_some(i))
+            .collect();
+        self.slice_by_indices(&indices)
+    }
+}
+
 /// Single scalar field attached 1:1 to a `PointCloud`.
 #[derive(Debug, Clone)]
 pub struct ScalarField {

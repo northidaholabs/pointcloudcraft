@@ -197,6 +197,7 @@ pub fn build_point_cloud_from_world_points(
         scalar_fields: Default::default(),
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     })
 }
 

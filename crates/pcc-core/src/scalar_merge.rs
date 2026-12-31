@@ -204,6 +204,12 @@ pub fn merge_scalar_fields(
     }
     let mut merged = BTreeMap::new();
     let mut warnings = Vec::new();
+    if clouds.iter().any(|c| c.opaque_extra_bytes.is_some()) {
+        warnings.push(
+            "opaque_extra_bytes_dropped: merged clouds do not preserve LAS data_type 0 blocks"
+                .into(),
+        );
+    }
     for name in names.keys() {
         let present: Vec<&ScalarField> = clouds
             .iter()

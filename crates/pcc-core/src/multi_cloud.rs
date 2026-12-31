@@ -571,6 +571,7 @@ mod tests {
             scalar_fields: Default::default(),
             active_scalar_field: None,
             opaque_extra_bytes: None,
+            las_roundtrip: None,
         }
     }
 

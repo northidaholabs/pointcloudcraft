@@ -159,6 +159,8 @@ pub struct PointCloud {
     pub active_scalar_field: Option<String>,
     /// Undocumented LAS Extra Bytes (`data_type == 0`) preserved verbatim across LAS -> LAS.
     pub opaque_extra_bytes: Option<crate::OpaqueExtraBytes>,
+    /// Source LAS header and per-point metadata for byte-identical LAS -> LAS round-trips.
+    pub las_roundtrip: Option<Arc<crate::LasRoundtripMeta>>,
 }
 
 /// Incremental events emitted by `PointCloud::stream_from_las_path` so desktop UIs
@@ -331,12 +333,30 @@ impl PointCloud {
 
                 let crs = extract_crs_from_header(&header);
                 let extra_descs = crate::parse_las_extra_bytes_vlr(&header);
-                let has_extra = !extra_descs.is_empty();
+                let extra_stride = header.point_format().extra_bytes as usize;
+                let has_extra = !extra_descs.is_empty() && extra_stride > 0;
+                let src_has_gps = header.point_format().has_gps_time;
+                let src_version = (header.version().major, header.version().minor);
+                let src_fmt_id = header.point_format().to_u8().unwrap_or(7);
+                let src_tf = header.transforms();
+                let src_transforms = [
+                    (src_tf.x.scale, src_tf.x.offset),
+                    (src_tf.y.scale, src_tf.y.offset),
+                    (src_tf.z.scale, src_tf.z.offset),
+                ];
 
                 const CHUNK_SIZE: usize = 65_536;
                 let mut points: Vec<CloudPointGpu> = Vec::with_capacity(initial_cap);
                 let mut has_color_flags: Vec<bool> = Vec::with_capacity(initial_cap);
-                let mut raw_extra_rows: Vec<Vec<u8>> = if has_extra {
+                let mut raw_extra_bytes: Vec<u8> = if has_extra {
+                    let cap = initial_cap
+                        .saturating_mul(extra_stride)
+                        .min(256 * 1024 * 1024);
+                    Vec::with_capacity(cap)
+                } else {
+                    Vec::new()
+                };
+                let mut gps_times: Vec<f64> = if src_has_gps {
                     Vec::with_capacity(initial_cap)
                 } else {
                     Vec::new()
@@ -433,7 +453,17 @@ impl PointCloud {
                     }
                     if has_extra {
                         for p in &raw_chunk {
-                            raw_extra_rows.push(p.extra_bytes.clone());
+                            let take = p.extra_bytes.len().min(extra_stride);
+                            raw_extra_bytes.extend_from_slice(&p.extra_bytes[..take]);
+                            if take < extra_stride {
+                                raw_extra_bytes
+                                    .resize(raw_extra_bytes.len() + (extra_stride - take), 0);
+                            }
+                        }
+                    }
+                    if src_has_gps {
+                        for p in &raw_chunk {
+                            gps_times.push(p.gps_time.unwrap_or(0.0));
                         }
                     }
                 }
@@ -500,11 +530,23 @@ impl PointCloud {
                     .unwrap_or("pointcloud.laz")
                     .to_string();
 
-                let (scalar_fields, opaque_extra_bytes) = if has_extra {
-                    crate::extract_las_scalar_fields(&extra_descs, &raw_extra_rows, true)?
+                let (scalar_fields, opaque_extra_bytes, extra_layout) = if has_extra {
+                    crate::extract_las_scalar_fields(
+                        &extra_descs,
+                        &raw_extra_bytes,
+                        extra_stride,
+                        true,
+                    )?
                 } else {
-                    (Default::default(), None)
+                    (Default::default(), None, Vec::new())
                 };
+                let las_roundtrip = Some(Arc::new(crate::LasRoundtripMeta {
+                    version: src_version,
+                    point_format_id: src_fmt_id,
+                    transforms: src_transforms,
+                    extra_layout,
+                    gps_time: src_has_gps.then(|| Arc::new(gps_times)),
+                }));
 
                 Ok(Self {
                     id: next_cloud_id(),
@@ -522,6 +564,7 @@ impl PointCloud {
                     scalar_fields,
                     active_scalar_field: None,
                     opaque_extra_bytes,
+                    las_roundtrip,
                 })
             })();
 
@@ -1481,7 +1524,28 @@ impl PointCloud {
                 }
                 _ => crate::ScalarValues::F64(Arc::new(std::mem::take(&mut ply_extra_f64[slot]))),
             };
-            if let Ok(sf) = crate::ScalarField::new(name.clone(), sv, None, None, None, None) {
+            let vm = match &sv {
+                crate::ScalarValues::F32(v) if v.iter().any(|x| !x.is_finite()) => {
+                    let mut m = vec![0u8; v.len().div_ceil(8)];
+                    for (i, x) in v.iter().enumerate() {
+                        if x.is_finite() {
+                            crate::set_valid_bit(&mut m, i, true);
+                        }
+                    }
+                    Some(Arc::new(m))
+                }
+                crate::ScalarValues::F64(v) if v.iter().any(|x| !x.is_finite()) => {
+                    let mut m = vec![0u8; v.len().div_ceil(8)];
+                    for (i, x) in v.iter().enumerate() {
+                        if x.is_finite() {
+                            crate::set_valid_bit(&mut m, i, true);
+                        }
+                    }
+                    Some(Arc::new(m))
+                }
+                _ => None,
+            };
+            if let Ok(sf) = crate::ScalarField::new(name.clone(), sv, vm, None, None, None) {
                 scalar_fields.insert(name, sf);
             }
         }
@@ -1503,6 +1567,7 @@ impl PointCloud {
             scalar_fields,
             active_scalar_field: None,
             opaque_extra_bytes: None,
+            las_roundtrip: None,
         })
     }
 
@@ -1653,6 +1718,7 @@ impl PointCloud {
             scalar_fields: Default::default(),
             active_scalar_field: None,
             opaque_extra_bytes: None,
+            las_roundtrip: None,
         }
     }
 

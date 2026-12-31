@@ -1,15 +1,66 @@
 //! PLY and ASCII lossless scalar-field export/import helpers.
 
-use crate::export::{create_sibling_tmp, remove_tmp_best_effort, rename_or_cleanup};
-use crate::scalar_field::{is_valid_at, ScalarField, ScalarValues};
-use crate::scalar_io::{
-    attach_paired_valid_masks, push_scalar_le, ScalarExportOptions, ScalarExportReport,
+use crate::ascii_parse::{
+    is_comment_or_empty, parse_ascii_f64, split_ascii_line, AsciiColumnRole, AsciiDelimiter,
+    AsciiMapping,
 };
+use crate::export::{create_sibling_tmp, remove_tmp_best_effort, rename_or_cleanup};
+use crate::scalar_field::{is_valid_at, set_valid_bit, ScalarField, ScalarValues};
+use crate::scalar_io::{push_scalar_le, ScalarExportOptions, ScalarExportReport};
 use crate::{PointCloud, Result};
 use std::collections::BTreeMap;
-use std::io::{BufWriter, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Re-attach companion `<name>_valid` (`U8`, values strictly in `{0, 1}`) columns as `valid_mask`.
+pub fn attach_paired_valid_masks(fields: &mut BTreeMap<String, ScalarField>) {
+    let candidates: Vec<(String, String)> = fields
+        .keys()
+        .filter_map(|k| {
+            let base = k.strip_suffix("_valid")?;
+            if fields.contains_key(base) {
+                if let Some(ScalarValues::U8(v)) = fields.get(k).map(|f| &f.values) {
+                    if v.iter().all(|&b| b <= 1) {
+                        return Some((base.to_string(), k.clone()));
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+    for (base, vkey) in candidates {
+        let Some(vf) = fields.remove(&vkey) else {
+            continue;
+        };
+        let ScalarValues::U8(vbytes) = vf.values else {
+            continue;
+        };
+        let Some(bf) = fields.remove(&base) else {
+            continue;
+        };
+        let n = bf.values.len();
+        if vbytes.len() != n {
+            fields.insert(base, bf);
+            continue;
+        }
+        let mut mask = vec![0u8; n.div_ceil(8)];
+        let mut any_invalid = false;
+        for (i, &flag) in vbytes.iter().enumerate() {
+            if flag == 1 {
+                set_valid_bit(&mut mask, i, true);
+            } else {
+                any_invalid = true;
+            }
+        }
+        let vm = any_invalid.then(|| Arc::new(mask));
+        if let Ok(rebuilt) = ScalarField::new(bf.name, bf.values, vm, bf.scale, bf.offset, bf.unit)
+        {
+            fields.insert(base, rebuilt);
+        }
+    }
+}
 
 fn ply_type_name(sv: &ScalarValues) -> &'static str {
     match sv {
@@ -206,24 +257,140 @@ pub fn export_cloud_ascii_with_scalars(
     })
 }
 
-/// Parse an ASCII file exported with `export_cloud_ascii_with_scalars` (or any custom headered
-/// whitespace/comma table) into typed `ScalarField`s preserving full `u64`/`i64`/`f64` precision.
+enum ColAccum {
+    U64 { vals: Vec<u64>, all_zero_one: bool },
+    I64(Vec<i64>),
+    F64(Vec<f64>),
+}
+
+impl ColAccum {
+    fn new() -> Self {
+        Self::U64 {
+            vals: Vec::new(),
+            all_zero_one: true,
+        }
+    }
+
+    fn push_str(&mut self, s: &str, decimal_comma: bool) -> bool {
+        let trimmed = s.trim();
+        match self {
+            Self::U64 { vals, all_zero_one } => {
+                if let Ok(u) = trimmed.parse::<u64>() {
+                    if u > 1 {
+                        *all_zero_one = false;
+                    }
+                    vals.push(u);
+                    return true;
+                }
+                if let Ok(iv) = trimmed.parse::<i64>() {
+                    if vals.iter().all(|&u| u <= i64::MAX as u64) {
+                        let mut out: Vec<i64> = vals.iter().map(|&u| u as i64).collect();
+                        out.push(iv);
+                        *self = Self::I64(out);
+                        return true;
+                    }
+                }
+                let (fv, ok) = parse_opt_f64(trimmed, decimal_comma);
+                let mut out: Vec<f64> = vals.iter().map(|&u| u as f64).collect();
+                out.push(fv);
+                *self = Self::F64(out);
+                ok
+            }
+            Self::I64(vals) => {
+                if let Ok(iv) = trimmed.parse::<i64>() {
+                    vals.push(iv);
+                    return true;
+                }
+                let (fv, ok) = parse_opt_f64(trimmed, decimal_comma);
+                let mut out: Vec<f64> = vals.iter().map(|&i| i as f64).collect();
+                out.push(fv);
+                *self = Self::F64(out);
+                ok
+            }
+            Self::F64(vals) => {
+                let (fv, ok) = parse_opt_f64(trimmed, decimal_comma);
+                vals.push(fv);
+                ok
+            }
+        }
+    }
+
+    fn push_nan(&mut self) {
+        match self {
+            Self::U64 { vals, .. } => {
+                let mut out: Vec<f64> = vals.iter().map(|&u| u as f64).collect();
+                out.push(f64::NAN);
+                *self = Self::F64(out);
+            }
+            Self::I64(vals) => {
+                let mut out: Vec<f64> = vals.iter().map(|&i| i as f64).collect();
+                out.push(f64::NAN);
+                *self = Self::F64(out);
+            }
+            Self::F64(vals) => vals.push(f64::NAN),
+        }
+    }
+
+    fn into_values(self, name: &str) -> ScalarValues {
+        match self {
+            Self::U64 { vals, all_zero_one } => {
+                if name.ends_with("_valid") && all_zero_one {
+                    ScalarValues::U8(Arc::new(vals.into_iter().map(|u| u as u8).collect()))
+                } else {
+                    ScalarValues::U64(Arc::new(vals))
+                }
+            }
+            Self::I64(vals) => ScalarValues::I64(Arc::new(vals)),
+            Self::F64(vals) => ScalarValues::F64(Arc::new(vals)),
+        }
+    }
+}
+
+fn parse_opt_f64(token: &str, decimal_comma: bool) -> (f64, bool) {
+    if token.is_empty() {
+        return (f64::NAN, false);
+    }
+    if token.eq_ignore_ascii_case("nan") {
+        return (f64::NAN, true);
+    }
+    match parse_ascii_f64(token, decimal_comma) {
+        Ok(v) => (v, true),
+        Err(_) => (f64::NAN, false),
+    }
+}
+
+/// Stream an ASCII file exported with `export_cloud_ascii_with_scalars` (or any custom headered
+/// whitespace/comma table) into typed `ScalarField`s without buffering raw strings in memory.
 pub fn load_ascii_scalar_fields(
     path: &Path,
     auto_valid_mask: bool,
 ) -> Result<BTreeMap<String, ScalarField>> {
-    let raw = std::fs::read_to_string(path)?;
-    let mut lines = raw
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
-    let Some(hdr_line) = lines.next() else {
-        return Ok(BTreeMap::new());
-    };
-    let headers: Vec<String> = hdr_line
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
+    let (fields, _) = load_ascii_scalar_fields_with_mapping(path, None, auto_valid_mask)?;
+    Ok(fields)
+}
+
+/// Streaming headered ASCII scalar-field reader honoring an explicit `AsciiMapping`.
+/// Mapped coordinate/color/intensity/classification columns are excluded, and malformed rows or
+/// scalar cells produce structured warnings instead of dropping all scalar fields.
+pub fn load_ascii_scalar_fields_with_mapping(
+    path: &Path,
+    mapping: Option<&AsciiMapping>,
+    auto_valid_mask: bool,
+) -> Result<(BTreeMap<String, ScalarField>, Vec<String>)> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut warnings = Vec::new();
+    let delimiter = mapping.map(|m| m.delimiter);
+    let decimal_comma = mapping.is_some_and(|m| m.decimal_comma);
+    let skip_lines = mapping.map(|m| m.skip_lines).unwrap_or(0);
+
+    let mut headers: Vec<String> = Vec::new();
+    let mut extra_cols: Vec<(usize, String)> = Vec::new();
+    let mut accums: Vec<ColAccum> = Vec::new();
+    let mut bad_cells: Vec<usize> = Vec::new();
+    let mut skipped_rows = 0usize;
+    let mut line_no = 0usize;
+
     let skip_names = [
         "x",
         "y",
@@ -237,47 +404,129 @@ pub fn load_ascii_scalar_fields(
         "intensity",
         "classification",
     ];
-    let extra_cols: Vec<(usize, String)> = headers
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| !skip_names.contains(&h.to_ascii_lowercase().as_str()))
-        .map(|(i, h)| (i, h.clone()))
-        .collect();
-    if extra_cols.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let mut cols: Vec<Vec<String>> = vec![Vec::new(); extra_cols.len()];
-    for line in lines {
-        let toks: Vec<&str> = line
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .collect();
+    let split_line = |line: &str| -> Vec<String> {
+        match delimiter {
+            Some(d) => split_ascii_line(line, d),
+            None => line
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
+        }
+    };
+
+    for line_res in reader.lines() {
+        line_no += 1;
+        let line = line_res?;
+        if is_comment_or_empty(&line) {
+            continue;
+        }
+        if headers.is_empty() {
+            if mapping.is_some() && line_no < skip_lines {
+                continue;
+            }
+            headers = split_line(&line);
+            extra_cols = headers
+                .iter()
+                .enumerate()
+                .filter(|(i, h)| {
+                    if let Some(m) = mapping {
+                        if let Some(role) = m.columns.get(*i) {
+                            if *role != AsciiColumnRole::Ignore {
+                                return false;
+                            }
+                        }
+                        true
+                    } else {
+                        !skip_names.contains(&h.to_ascii_lowercase().as_str())
+                    }
+                })
+                .map(|(i, h)| (i, h.clone()))
+                .collect();
+            accums = (0..extra_cols.len()).map(|_| ColAccum::new()).collect();
+            bad_cells = vec![0; extra_cols.len()];
+            if extra_cols.is_empty() {
+                return Ok((BTreeMap::new(), warnings));
+            }
+            continue;
+        }
+        if mapping.is_some() && line_no <= skip_lines {
+            continue;
+        }
+        let toks = match delimiter {
+            Some(AsciiDelimiter::Comma) => line.split(',').map(str::trim).collect::<Vec<&str>>(),
+            Some(AsciiDelimiter::Semicolon) => {
+                line.split(';').map(str::trim).collect::<Vec<&str>>()
+            }
+            Some(AsciiDelimiter::Tab) => line.split('\t').map(str::trim).collect::<Vec<&str>>(),
+            Some(AsciiDelimiter::Whitespace) => line.split_whitespace().collect::<Vec<&str>>(),
+            None => line
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<&str>>(),
+        };
+        if let Some(m) = mapping {
+            let needed_xyz = m
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    matches!(
+                        r,
+                        AsciiColumnRole::X | AsciiColumnRole::Y | AsciiColumnRole::Z
+                    )
+                })
+                .map(|(i, _)| i)
+                .max()
+                .unwrap_or(2);
+            let xyz_ok = toks.len() > needed_xyz
+                && m.columns.iter().enumerate().all(|(i, r)| {
+                    if !matches!(
+                        r,
+                        AsciiColumnRole::X | AsciiColumnRole::Y | AsciiColumnRole::Z
+                    ) {
+                        return true;
+                    }
+                    toks.get(i).is_some_and(|t| {
+                        parse_ascii_f64(t, decimal_comma).is_ok_and(f64::is_finite)
+                    })
+                });
+            if !xyz_ok {
+                skipped_rows += 1;
+                continue;
+            }
+        }
         for (ci, &(col_idx, _)) in extra_cols.iter().enumerate() {
-            cols[ci].push(toks.get(col_idx).copied().unwrap_or("").to_string());
+            match toks.get(col_idx) {
+                Some(tok) => {
+                    if !accums[ci].push_str(tok, decimal_comma) {
+                        bad_cells[ci] += 1;
+                    }
+                }
+                None => {
+                    accums[ci].push_nan();
+                    bad_cells[ci] += 1;
+                }
+            }
         }
     }
+
+    if skipped_rows > 0 {
+        warnings.push(format!(
+            "malformed_ascii_row_skipped: {skipped_rows} row(s) skipped while loading scalar fields"
+        ));
+    }
     let mut out = BTreeMap::new();
-    for (ci, (_, name)) in extra_cols.into_iter().enumerate() {
-        let vals = &cols[ci];
-        let sv = if name.ends_with("_valid") && vals.iter().all(|s| s == "0" || s == "1") {
-            ScalarValues::U8(Arc::new(
-                vals.iter().map(|s| s.parse::<u8>().unwrap_or(0)).collect(),
-            ))
-        } else if vals.iter().all(|s| s.parse::<u64>().is_ok()) {
-            ScalarValues::U64(Arc::new(
-                vals.iter().map(|s| s.parse::<u64>().unwrap_or(0)).collect(),
-            ))
-        } else if vals.iter().all(|s| s.parse::<i64>().is_ok()) {
-            ScalarValues::I64(Arc::new(
-                vals.iter().map(|s| s.parse::<i64>().unwrap_or(0)).collect(),
-            ))
-        } else {
-            ScalarValues::F64(Arc::new(
-                vals.iter()
-                    .map(|s| s.parse::<f64>().unwrap_or(f64::NAN))
-                    .collect(),
-            ))
-        };
+    for ((_, name), (acc, bad)) in extra_cols
+        .into_iter()
+        .zip(accums.into_iter().zip(bad_cells))
+    {
+        if bad > 0 {
+            warnings.push(format!(
+                "malformed_scalar_value_masked: {name} ({bad} row(s))"
+            ));
+        }
+        let sv = acc.into_values(&name);
         out.insert(
             name.clone(),
             ScalarField::new(name, sv, None, None, None, None)?,
@@ -286,5 +535,5 @@ pub fn load_ascii_scalar_fields(
     if auto_valid_mask {
         attach_paired_valid_masks(&mut out);
     }
-    Ok(out)
+    Ok((out, warnings))
 }

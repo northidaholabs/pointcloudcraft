@@ -4,10 +4,12 @@ use glam::DVec3;
 use pcc_core::{
     apply_scalar_op, attach_diff_scalar_field, bake_scalar_rgb, compute_cloud_diff,
     export_cloud_ascii_with_scalars, export_cloud_las_laz_with_scalars,
-    export_cloud_ply_with_scalars, is_valid_at, load_ascii_scalar_fields, merge_clouds,
-    parse_las_extra_bytes_vlr, split_cloud, subsample_point_cloud, subset_cloud, CloudBounds,
-    CloudPointGpu, CrsInfo, DiffMode, DiffParams, MergeOptions, PointCloud, ScalarColormap,
-    ScalarExportOptions, ScalarField, ScalarOp, ScalarValues, SubsampleMethod, SCALAR_NODATA_U32,
+    export_cloud_ply_with_scalars, extract_las_scalar_fields, is_valid_at,
+    load_ascii_scalar_fields, load_ascii_scalar_fields_with_mapping, merge_clouds,
+    parse_las_extra_bytes_vlr, split_cloud, subsample_point_cloud, subset_cloud, AsciiColumnRole,
+    AsciiDelimiter, AsciiMapping, CloudBounds, CloudPointGpu, CrsInfo, DiffMode, DiffParams,
+    MergeOptions, PointCloud, ScalarColormap, ScalarExportOptions, ScalarField, ScalarOp,
+    ScalarValues, SubsampleMethod, SCALAR_NODATA_U32,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -82,6 +84,7 @@ fn simple_cloud(name: &str, xs: &[f32]) -> PointCloud {
         scalar_fields: BTreeMap::new(),
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     }
 }
 
@@ -487,4 +490,280 @@ fn widening_slicing_subsample_scalar_op_diff_and_bake_rgb() {
     let baked =
         bake_scalar_rgb(&target, "diff_delta", ScalarColormap::Diverging, -0.5, 0.5).unwrap();
     assert_ne!(baked.points[0].rgba, before_rgba[0]);
+}
+
+#[test]
+fn partial_float_merge_las_ply_roundtrip_keeps_rows_invalid() {
+    let dir = tmp_dir("partial_f32");
+    let mut a = simple_cloud("a", &[0.0, 1.0]);
+    let b = simple_cloud("b", &[2.0, 3.0]);
+    a.scalar_fields.insert(
+        "d".into(),
+        ScalarField::new(
+            "d",
+            ScalarValues::F32(Arc::new(vec![1.25, -2.5])),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let (merged, rep) = merge_clouds(&[&a, &b], MergeOptions::default()).unwrap();
+    assert!(rep
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("partial_scalar_field_masked:")));
+    assert_eq!(merged.scalar_fields["d"].valid_count, 2);
+
+    // LAS round-trip
+    let las_p = dir.join("partial_f32.las");
+    export_cloud_las_laz_with_scalars(
+        &merged,
+        &las_p,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+    let re_las = PointCloud::from_las_path(&las_p).unwrap();
+    let lf = &re_las.scalar_fields["d"];
+    assert_eq!(lf.valid_count, 2);
+    let ScalarValues::F32(ref lvals) = lf.values else {
+        panic!("expected F32 after LAS roundtrip");
+    };
+    assert_eq!(lvals[0], 1.25);
+    assert_eq!(lvals[1], -2.5);
+    assert!(lvals[2].is_nan(), "row 2 should be NaN, got {}", lvals[2]);
+    assert!(lvals[3].is_nan(), "row 3 should be NaN, got {}", lvals[3]);
+    assert!(!is_valid_at(lf.valid_mask.as_deref().map(Vec::as_slice), 2));
+    assert!(!is_valid_at(lf.valid_mask.as_deref().map(Vec::as_slice), 3));
+
+    // PLY round-trip
+    let ply_p = dir.join("partial_f32.ply");
+    export_cloud_ply_with_scalars(&merged, &ply_p, &ScalarExportOptions::default()).unwrap();
+    let re_ply = PointCloud::from_las_path(&ply_p).unwrap();
+    let pf = &re_ply.scalar_fields["d"];
+    assert_eq!(pf.valid_count, 2);
+    let ScalarValues::F32(ref pvals) = pf.values else {
+        panic!("expected F32 after PLY roundtrip");
+    };
+    assert_eq!(pvals[0], 1.25);
+    assert_eq!(pvals[1], -2.5);
+    assert!(pvals[2].is_nan(), "row 2 should be NaN, got {}", pvals[2]);
+    assert!(pvals[3].is_nan(), "row 3 should be NaN, got {}", pvals[3]);
+    assert!(!is_valid_at(pf.valid_mask.as_deref().map(Vec::as_slice), 2));
+    assert!(!is_valid_at(pf.valid_mask.as_deref().map(Vec::as_slice), 3));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn las_interleaved_extra_bytes_vlr_order_options_and_gps_time_roundtrip_byte_identical() {
+    let dir = tmp_dir("las_interleaved");
+    let src = dir.join("src.las");
+    let dst = dir.join("dst.las");
+
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 6; // 1 (z_u8) + 3 (opaque) + 2 (a_i16)
+    builder.point_format = pf;
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.0005,
+            offset: 1000.0,
+        },
+        y: las::Transform {
+            scale: 0.0005,
+            offset: 2000.0,
+        },
+        z: las::Transform {
+            scale: 0.0005,
+            offset: 50.0,
+        },
+    };
+    let mut z_rec = eb_record(0, 1, 0, "z_u8", None, None);
+    z_rec[160..169].copy_from_slice(b"z flag ds");
+    let op_rec = eb_record(3, 0, 0, "vendor_mid", None, None);
+    let mut a_rec = eb_record(0, 4, 0x02 | 0x04, "a_i16", None, None);
+    a_rec[64..72].copy_from_slice(&(-50i64).to_le_bytes()); // min
+    a_rec[88..96].copy_from_slice(&(120i64).to_le_bytes()); // max
+    a_rec[160..171].copy_from_slice(b"angle i16 d");
+
+    let mut vlr_data = Vec::new();
+    vlr_data.extend_from_slice(&z_rec);
+    vlr_data.extend_from_slice(&op_rec);
+    vlr_data.extend_from_slice(&a_rec);
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: vlr_data.clone(),
+    });
+
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    let expected_extra = vec![
+        vec![
+            9,
+            0xDE,
+            0xAD,
+            0xBE,
+            (-12i16).to_le_bytes()[0],
+            (-12i16).to_le_bytes()[1],
+        ],
+        vec![
+            200,
+            0xCA,
+            0xFE,
+            0xBA,
+            120i16.to_le_bytes()[0],
+            120i16.to_le_bytes()[1],
+        ],
+    ];
+    let expected_gps = [123456.789_f64, 123457.25_f64];
+    for (i, eb) in expected_extra.iter().enumerate() {
+        writer
+            .write_point(las::Point {
+                x: 1000.0 + i as f64 * 0.5,
+                y: 2000.0,
+                z: 50.0,
+                color: Some(las::Color::new(1000, 2000, 3000)),
+                gps_time: Some(expected_gps[i]),
+                extra_bytes: eb.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+
+    let mut reader = las::Reader::from_path(&dst).unwrap();
+    assert_eq!(reader.header().transforms().x.scale, 0.0005);
+    let out_descs = parse_las_extra_bytes_vlr(reader.header());
+    assert_eq!(out_descs.len(), 3);
+    assert_eq!(out_descs[0].raw_record, z_rec);
+    assert_eq!(out_descs[1].raw_record, op_rec);
+    assert_eq!(out_descs[2].raw_record, a_rec);
+    let pts: Vec<las::Point> = reader.points().map(|p| p.unwrap()).collect();
+    let got_extra: Vec<Vec<u8>> = pts.iter().map(|p| p.extra_bytes.clone()).collect();
+    let got_gps: Vec<f64> = pts.iter().map(|p| p.gps_time.unwrap()).collect();
+    assert_eq!(got_extra, expected_extra);
+    assert_eq!(got_gps, expected_gps);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ascii_scalar_fields_honor_mapping_and_warn_on_bad_line() {
+    let dir = tmp_dir("ascii_map_bad");
+    let p = dir.join("survey.txt");
+    std::fs::write(
+        &p,
+        "E N H dist\n10.0 20.0 30.0 1.5\nnot_a_valid_row\n11.0 21.0 31.0 2.5\n",
+    )
+    .unwrap();
+    let mapping = AsciiMapping {
+        delimiter: AsciiDelimiter::Whitespace,
+        skip_lines: 1,
+        has_header: true,
+        decimal_comma: false,
+        columns: vec![
+            AsciiColumnRole::X,
+            AsciiColumnRole::Y,
+            AsciiColumnRole::Z,
+            AsciiColumnRole::Ignore,
+        ],
+    };
+    let (fields, warnings) =
+        load_ascii_scalar_fields_with_mapping(&p, Some(&mapping), true).unwrap();
+    assert_eq!(
+        fields.len(),
+        1,
+        "expected only dist, got {:?}",
+        fields.keys()
+    );
+    let dist = fields.get("dist").unwrap();
+    assert_eq!(dist.values.len(), 2);
+    assert_eq!(dist.physical_value(0), Some(1.5));
+    assert_eq!(dist.physical_value(1), Some(2.5));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("malformed_ascii_row_skipped")),
+        "expected warning, got {warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_with_opaque_warns_and_duplicate_las_names_fail_closed() {
+    let dir = tmp_dir("opaque_dup");
+    let src = dir.join("op.las");
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 2;
+    builder.point_format = pf;
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: eb_record(2, 0, 0, "opaque_blob", None, None),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    writer
+        .write_point(las::Point {
+            x: 1000.0,
+            y: 2000.0,
+            z: 50.0,
+            color: Some(las::Color::new(1000, 2000, 3000)),
+            gps_time: Some(0.0),
+            extra_bytes: vec![0xAA, 0xBB],
+            ..Default::default()
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let a = PointCloud::from_las_path(&src).unwrap();
+    let mut b = simple_cloud("b", &[1.0]);
+    b.crs = a.crs.clone();
+    let (_merged, rep) = merge_clouds(&[&a, &b], MergeOptions::default()).unwrap();
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|w| w.starts_with("opaque_extra_bytes_dropped:")),
+        "expected opaque drop warning, got {:?}",
+        rep.warnings
+    );
+
+    // Duplicate Extra Bytes names fail closed
+    let mut dup_vlr = Vec::new();
+    dup_vlr.extend_from_slice(&eb_record(0, 1, 0, "dup", None, None));
+    dup_vlr.extend_from_slice(&eb_record(0, 1, 0, "dup", None, None));
+    let mut dup_builder = las::Builder::from((1, 4));
+    let mut dup_pf = las::point::Format::new(7).unwrap();
+    dup_pf.extra_bytes = 2;
+    dup_builder.point_format = dup_pf;
+    dup_builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: dup_vlr,
+    });
+    let dup_hdr = dup_builder.into_header().unwrap();
+    let descs = parse_las_extra_bytes_vlr(&dup_hdr);
+    let err = extract_las_scalar_fields(&descs, &[1, 2], 2, true).unwrap_err();
+    assert!(
+        err.to_string().contains("Duplicate"),
+        "expected duplicate name error, got {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

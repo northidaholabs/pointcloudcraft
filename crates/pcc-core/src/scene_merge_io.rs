@@ -494,6 +494,7 @@ pub fn stream_merge_las_files(
         scalar_fields: Default::default(),
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     };
     let qa = QaQueue::default();
     let meta = ExportReceiptMeta {

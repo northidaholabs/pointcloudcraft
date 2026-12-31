@@ -731,6 +731,7 @@ pub fn merge_clouds(
         scalar_fields,
         active_scalar_field: None,
         opaque_extra_bytes: None,
+        las_roundtrip: None,
     };
     let result = MergeResult {
         name,
@@ -798,6 +799,7 @@ mod tests {
             scalar_fields: Default::default(),
             active_scalar_field: None,
             opaque_extra_bytes: None,
+            las_roundtrip: None,
         }
     }
 

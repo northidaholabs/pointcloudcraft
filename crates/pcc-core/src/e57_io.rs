@@ -634,6 +634,7 @@ pub fn load_e57_path(path: &Path, cancel: &AtomicBool) -> Result<PointCloud> {
             scalar_fields: Default::default(),
             active_scalar_field: None,
             opaque_extra_bytes: None,
+            las_roundtrip: None,
         })
     })?;
     cloud.input_sha256 = Some(hash);
