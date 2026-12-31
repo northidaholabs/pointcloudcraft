@@ -223,7 +223,7 @@ impl TemplateStepSession {
                 let conf = (support as f32 / self.template.min_points_per_snap.max(1) as f32) * 0.4;
                 min_conf = min_conf.min(conf);
                 paused_reason = Some(format!(
-                    "Low support for {} at STA {:.1} ({support} pts — possible driveway/ramp)",
+                    "Low support for {} at STA {:.1} ({support} pts, possible driveway or ramp)",
                     def.name, sta
                 ));
                 let wx = frame.world_xy[0] + frame.right_unit[0] * expected_c;
@@ -263,7 +263,7 @@ impl TemplateStepSession {
 
             if conf < self.template.min_confidence && paused_reason.is_none() {
                 paused_reason = Some(format!(
-                    "Low confidence ({:.0}%) on {} at STA {:.1} — curb break / ramp?",
+                    "Low confidence ({:.0}%) on {} at STA {:.1}, possible curb break or ramp",
                     conf * 100.0,
                     def.name,
                     sta

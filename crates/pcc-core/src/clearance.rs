@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const CLEARANCE_DISCLAIMER: &str =
-    "Clearance analysis is a field-review triage aid for licensed PLS/PE inspection — verify critical structures before permitting.";
+    "Clearance results are for licensed PLS or PE field review of critical structures.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

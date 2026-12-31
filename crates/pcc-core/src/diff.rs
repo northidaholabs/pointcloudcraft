@@ -8,8 +8,7 @@ use crate::{BareEarthSurface, PccError, PointCloud, QaFlag, QaStatus, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const DIFF_DISCLAIMER: &str =
-    "Change detection / deviation analysis is a QA triage aid for licensed PLS/PE review — not a certified inspection.";
+pub const DIFF_DISCLAIMER: &str = "Change detection results are for licensed PLS or PE QA review.";
 pub const DIFF_HISTOGRAM_BINS: usize = 21;
 
 /// Comparison mode for epoch or design-vs-as-built change detection.

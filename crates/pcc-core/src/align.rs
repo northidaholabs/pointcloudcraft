@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ALIGN_DISCLAIMER: &str =
-    "Registration/datum shift is a drafting aid for licensed PLS review — verify against survey control before sealing.";
+    "Registration and datum shift results are for survey control review.";
 
 /// 3D similarity / rigid transform applied around `pivot_world` in full `f64` world coordinates:
 /// `p_out = pivot_world + scale * R * (p_in - pivot_world) + translation`.

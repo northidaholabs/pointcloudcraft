@@ -7,12 +7,12 @@
     "url": "https://github.com/northidaholabs/pointcloudcraft",
     "source": "github"
   },
-  "version": "1.1.0",
+  "version": "1.2.0",
   "websiteUrl": "https://cad.northidaholabs.com/pointcloudcraft/",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/northidaholabs/pointcloudcraft:1.1.0",
+      "identifier": "ghcr.io/northidaholabs/pointcloudcraft:1.2.0",
       "transport": {
         "type": "stdio"
       },

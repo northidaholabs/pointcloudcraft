@@ -108,7 +108,7 @@ impl PccApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Pure-Rust Cloth Simulation Filter (Zhang et al. 2016) — classifies raw scans into ASPRS Ground (2) vs Non-Ground without reordering points.",
+                        "Pure-Rust Cloth Simulation Filter (Zhang et al. 2016) classifies raw scans into ASPRS Ground (2) vs Non-Ground without reordering points.",
                     )
                     .small()
                     .color(theme::TEXT_SECONDARY),

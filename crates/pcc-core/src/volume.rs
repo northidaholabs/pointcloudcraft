@@ -11,8 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const VOLUME_DISCLAIMER: &str =
-    "Volume calculation is a drafting/estimating aid for licensed PLS/PE review — not a certified earthwork audit.";
+pub const VOLUME_DISCLAIMER: &str = "Volume results are for licensed PLS or PE earthwork review.";
 pub const MAX_VOLUME_CELLS: usize = 4_000_000;
 const M3_PER_YD3: f64 = 0.764_554_857_984;
 const M3_PER_FT3: f64 = 0.028_316_846_592;

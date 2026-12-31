@@ -115,7 +115,7 @@ impl PccApp {
         let min_txt = rep
             .min_clearance
             .map(|m| format!("{m:.2}"))
-            .unwrap_or_else(|| "—".into());
+            .unwrap_or_else(|| "n/a".into());
         let msg = format!(
             "Checked {} bins · Min clearance {} {} · {} violation(s)",
             rep.total_bins_checked, min_txt, rep.units, rep.violation_count
