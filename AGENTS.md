@@ -1,6 +1,6 @@
 # PointCloudCraft — Agent Rules
 
-- **Use a PR for every change.** Never commit directly to `main`.
+- **Use a PR for every change (auto-merge when green).** Never commit directly to `main`. Once local gates (below) and all GitHub CI checks pass, automatically merge via `gh pr merge --merge --delete-branch` and clean up the worktree. **Release tags, binary releases, and public site deploys remain Jim's call.**
 - **Proactive testing is always on (3 layers):**
   1. **Every PR (before merge):** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace -q` (including `real_laz_e2e` and `real_cli_e2e`). On any PR touching `crates/pcc-ui/**`, also run `python3 -m cad.harness ux-walkthrough` (from `~/Projects/northidaholabs`) and visually inspect the captured screenshots before merge.
   2. **Every release tag or site deploy:** Full `python3 -m cad.harness run` (`pkg_sync`, `dist_live`, `rust_quality`, `eval_quality`) + `persona --live` + full 3-journey `ux-walkthrough`.
@@ -17,5 +17,5 @@
     1. Claim atomically first: `~/Projects/agent-bus/bin/pcc_bug_bridge.py triage <bug_id> --status in_progress --actor <slug>` (abort immediately if it exits 2 / already claimed).
     2. Branch cleanly: `wt new fix/<bug_id> --repo ~/Projects/pointcloudcraft`.
     3. Write a failing regression test first (plus wire/integration test for cross-repo/API bugs), implement the minimal fix, and pass `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace -q` (plus `python3 -m cad.harness ux-walkthrough` if touching `crates/pcc-ui/**`).
-    4. Push and open a PR on `northidaholabs/pointcloudcraft` (never commit to `main`; merging and releasing remain Jim's call).
+    4. Push and open a PR on `northidaholabs/pointcloudcraft` (never commit to `main`; once CI and local gates pass, auto-merge via `gh pr merge --merge --delete-branch`; releasing remains Jim's call).
     5. Update ledger: `pcc_bug_bridge.py triage <bug_id> --status fixed --pr <PR_URL> --actor <slug>` (or `--status triaged --note "<blocker>"` if blocked or needing a product decision).
