@@ -321,3 +321,12 @@ features:
     required_terms:
       - "Scene Tree|multi-cloud"
       - "merge|transform"
+
+  - id: "ifc_ids_audit_and_fix"
+    since: "unreleased"
+    marketing_surfaces:
+      - "bim/index.html"
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "IDS 1\\.0|ids-audit|ifc-audit"
+      - "ifc-fix|metadata fixer"
