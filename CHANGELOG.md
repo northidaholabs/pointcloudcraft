@@ -9,6 +9,8 @@ Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair
 ### Changed
 - JSON and DXF exports no longer include drafting or survey disclaimer fields.
 - Changelog performance notes describe public LiDAR datasets in plain words and keep the original numbers.
+- README copy now says File handling and shortcuts, QA Review Queue, and SHA-256 `receipt.json` provenance.
+- The `pcc audit` CLI help and `pcc_audit_scan` MCP description now list 1-unit grid density, P10 density, and CRS warnings.
 
 ## [1.2.0] - 2026-12-30
 

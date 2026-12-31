@@ -27,7 +27,7 @@ enum Commands {
         /// Path to a .las or .laz file (omit to inspect the built-in demo corridor)
         path: Option<PathBuf>,
     },
-    /// Run a deterministic pre-drafting quality audit (density, CRS, spec readiness)
+    /// Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density and CRS warnings)
     Audit {
         /// Path to a .las or .laz file (omit to audit the built-in demo corridor)
         path: Option<PathBuf>,
