@@ -99,6 +99,10 @@ impl PccApp {
             self.export_ifc_dialog();
             ui.close_menu();
         }
+        if ui.button("BCF Issues (.bcfzip)…").clicked() {
+            self.export_bcf_dialog();
+            ui.close_menu();
+        }
     }
 
     pub(crate) fn build_export_dxf_document(

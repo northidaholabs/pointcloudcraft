@@ -305,6 +305,15 @@ features:
       - "IFC4X3_ADD2|IFC 4\\.3"
       - "IfcMapConversion|IfcAlignment|IfcTriangulatedFaceSet"
 
+  - id: "mesh_diff_and_bcf_export"
+    since: "unreleased"
+    marketing_surfaces:
+      - "bim/index.html"
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "BCF|\\.bcfzip"
+      - "cloud-to-mesh|Cloud-to-Mesh|reference mesh"
+
   - id: "scene_tree_merge_transform"
     since: "unreleased"
     marketing_surfaces:

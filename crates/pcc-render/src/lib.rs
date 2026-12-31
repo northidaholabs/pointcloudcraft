@@ -6,6 +6,7 @@ pub mod copc_chunks;
 pub mod frustum;
 pub mod lines;
 pub mod lod;
+pub mod mesh_overlay;
 pub mod metrics;
 pub mod quantized;
 pub mod renderer;
@@ -19,6 +20,7 @@ pub use lines::{
     LineVertexGpu,
 };
 pub use lod::compute_sse_draw_count;
+pub use mesh_overlay::build_reference_mesh_wireframe;
 pub use metrics::{GpuTimer, RenderMetrics, TimerSlot};
 pub use renderer::PointCloudRenderer;
 pub use types::{

@@ -65,6 +65,8 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "fit",
     "export dxf",
     "export:ifc",
+    "export:bcf",
+    "bim:mesh",
     "open dxf",
     "save workspace",
     "load workspace",
@@ -511,6 +513,10 @@ impl PccApp {
             self.export_dxf_dialog();
         } else if c == "export:ifc" || c == "export ifc" {
             self.export_ifc_dialog();
+        } else if c == "export:bcf" || c == "export bcf" {
+            self.export_bcf_dialog();
+        } else if c == "bim:mesh" || c == "reference mesh" {
+            self.survey.bim_mesh.show_window = true;
         } else if !c.is_empty() {
             self.status_msg = format!("Unknown command: '{}'", c);
         }
