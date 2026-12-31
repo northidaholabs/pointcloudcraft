@@ -542,6 +542,54 @@ class TestGenerateWingetManifests(unittest.TestCase):
             )
             self.assertEqual(pkg_readme.read_text(encoding="utf-8"), dup)
 
+    def test_locale_copy_matches_reviewed_winget_text(self) -> None:
+        short = (
+            "Free, open-source desktop editor for 3D point clouds, "
+            "with a command-line tool and an MCP server."
+        )
+        description = (
+            "PointCloudCraft is a free, open-source (Apache-2.0) desktop editor "
+            "for 3D point clouds. It runs on Windows, Linux and macOS on Apple Silicon.\n"
+            "It shows 80.5M points at 60 FPS, cuts 2D cross-sections and lets you "
+            "review DXF layers against the cloud. Exports carry SHA-256 receipts. "
+            "You can script it with the pcc command-line tool or the pcc mcp server."
+        )
+        banned = (
+            "Glass-Box QA",
+            "Rust + wgpu",
+            "workbench",
+            "f64 State Plane precision",
+        )
+        rendered = winget_gen.render_manifests("1.2.0", "A" * 64)
+        locale = rendered["NorthIdahoLabs.PointCloudCraft.locale.en-US.yaml"]
+        self.assertIn(f"ShortDescription: {short}\n", locale)
+        self.assertIn(
+            "Description: |-\n"
+            "  PointCloudCraft is a free, open-source (Apache-2.0) desktop editor "
+            "for 3D point clouds. It runs on Windows, Linux and macOS on Apple Silicon.\n"
+            "  It shows 80.5M points at 60 FPS, cuts 2D cross-sections and lets you "
+            "review DXF layers against the cloud. Exports carry SHA-256 receipts. "
+            "You can script it with the pcc command-line tool or the pcc mcp server.\n",
+            locale,
+        )
+        for phrase in banned:
+            self.assertNotIn(phrase, locale)
+            for content in rendered.values():
+                self.assertNotIn(phrase, content)
+
+        committed = (
+            Path(__file__).resolve().parents[2]
+            / winget_gen.MANIFEST_BASE
+            / "1.2.0"
+            / "NorthIdahoLabs.PointCloudCraft.locale.en-US.yaml"
+        )
+        text = committed.read_text(encoding="utf-8")
+        self.assertIn(f"ShortDescription: {short}\n", text)
+        self.assertIn(description.split("\n", 1)[0], text)
+        self.assertIn(description.split("\n", 1)[1], text)
+        for phrase in banned:
+            self.assertNotIn(phrase, text)
+
 
 if __name__ == "__main__":
     unittest.main()
