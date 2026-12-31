@@ -41,6 +41,7 @@ pub mod nilm;
 pub mod qa;
 pub mod raster;
 pub mod section;
+pub mod segment;
 pub mod sensor_profile;
 pub mod sor;
 pub mod spatial_index;
@@ -215,6 +216,13 @@ pub use raster::{
     export_geotiff_raster, RasterParams, RasterProduct, RasterSummary, MAX_RASTER_PIXELS,
 };
 pub use section::{normalize_azimuth_deg, SectionAlignment};
+pub use segment::{
+    crop_cloud_by_aabb, crop_cloud_by_box, mask_oriented_box, mask_screen_polygon,
+    mask_visible_points, mask_world_xy_polygon, recompute_cloud_bounds, segment_cloud_by_polygon,
+    split_cloud, subset_cloud, OrientedCropBox, SegmentKeep, ERR_CROP_BOX_AABB, ERR_CROP_BOX_SIZE,
+    ERR_SEGMENT_EMPTY, ERR_SEGMENT_KEEP, ERR_SEGMENT_MASK_LEN, ERR_SEGMENT_NON_FINITE,
+    ERR_SEGMENT_TOO_FEW_VERTICES, ERR_SEGMENT_TOO_MANY_VERTICES,
+};
 pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
     detect_sensor_profile_scene, inspect_intensity_continuity, ResolvedProfile, SensorProfile,

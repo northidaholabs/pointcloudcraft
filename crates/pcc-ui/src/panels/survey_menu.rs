@@ -109,6 +109,40 @@ impl PccApp {
                     ui.close_menu();
                 }
                 if ui
+                    .button("Segment to New Cloud…")
+                    .on_hover_text(
+                        "Draw a screen polygon or use the current selection, then keep inside or outside as a new cloud",
+                    )
+                    .clicked()
+                {
+                    if !self.crop.segment_active {
+                        self.toggle_segment_mode();
+                    }
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Crop Box…")
+                    .on_hover_text(
+                        "Oriented 3D box with drag handles and numeric center, size, and rotation",
+                    )
+                    .clicked()
+                {
+                    if !self.crop.crop_box_active {
+                        self.toggle_crop_box_mode();
+                    } else {
+                        self.crop.show_crop_window = true;
+                    }
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Scene Clouds…")
+                    .on_hover_text("Switch the active cloud among extracted scene clouds")
+                    .clicked()
+                {
+                    self.crop.show_scene_window = true;
+                    ui.close_menu();
+                }
+                if ui
                     .button("TIN Surface & Contours…")
                     .on_hover_text("Build bare-earth TIN DTM and export LandXML 1.2 / contours DXF")
                     .clicked()

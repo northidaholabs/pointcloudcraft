@@ -82,6 +82,7 @@ struct PccApp {
     custom_layer_input: String,
     added_points: Vec<DxfPoint3d>,
     fence: panels::fence_tool::FenceState,
+    crop: panels::crop_segment::CropSegmentState,
     feature_reviews: BTreeMap<String, FeatureReviewStatus>,
     review_tab: ReviewTab,
     active_feature_id: Option<String>,
@@ -267,6 +268,7 @@ impl PccApp {
             custom_layer_input: String::new(),
             added_points: Vec::new(),
             fence: Default::default(),
+            crop: Default::default(),
             feature_reviews: BTreeMap::new(),
             review_tab: ReviewTab::QaFlags,
             active_feature_id: None,
@@ -384,6 +386,7 @@ impl PccApp {
     }
 
     pub(crate) fn init_startup_lines(&mut self, has_initial: bool) {
+        self.reset_crop_scene_for_cloud();
         if has_initial {
             self.pending_lines_upload = Some(Arc::from(Vec::new()));
         } else {
@@ -635,6 +638,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         custom_layer_input: String::new(),
         added_points: Vec::new(),
         fence: Default::default(),
+        crop: Default::default(),
         feature_reviews: BTreeMap::new(),
         review_tab: ReviewTab::QaFlags,
         active_feature_id: None,

@@ -55,6 +55,7 @@ pub(crate) struct UndoSnapshot {
     pub(crate) active_feature_id: Option<String>,
     pub(crate) fence_undo: Option<FenceUndoEntry>,
     pub(crate) cloud_restore: Option<pcc_core::PointCloud>,
+    pub(crate) cloud_edit_undo: Option<crate::panels::crop_segment::CloudEditUndo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +138,8 @@ impl PccApp {
         let with_fence =
             build_scene_lines_with_fence(base, &self.fence.polygon_xy, z, self.cloud.origin_world);
         let with_contours = self.with_surface_contours(with_fence);
-        self.pending_lines_upload = Some(self.with_survey_overlays(with_contours));
+        let with_survey = self.with_survey_overlays(with_contours);
+        self.pending_lines_upload = Some(self.append_crop_overlay_lines(with_survey));
     }
 
     pub(crate) fn all_review_features(&self) -> Vec<ReviewFeatureItem> {
@@ -586,7 +588,11 @@ impl PccApp {
             return false;
         };
         let redo_fence = prev.fence_undo.map(|entry| self.swap_fence_undo(entry));
+        let redo_cloud = prev
+            .cloud_edit_undo
+            .map(|entry| self.restore_cloud_edit(entry));
         let mut redo_snap = self.capture_undo_snapshot(redo_fence);
+        redo_snap.cloud_edit_undo = redo_cloud;
         if prev.cloud_restore.is_some() {
             redo_snap.cloud_restore = Some(self.cloud.clone());
         }
@@ -614,7 +620,11 @@ impl PccApp {
             return false;
         };
         let undo_fence = next.fence_undo.map(|entry| self.swap_fence_undo(entry));
+        let undo_cloud = next
+            .cloud_edit_undo
+            .map(|entry| self.restore_cloud_edit(entry));
         let mut undo_snap = self.capture_undo_snapshot(undo_fence);
+        undo_snap.cloud_edit_undo = undo_cloud;
         if next.cloud_restore.is_some() {
             undo_snap.cloud_restore = Some(self.cloud.clone());
         }

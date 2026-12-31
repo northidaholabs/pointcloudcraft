@@ -28,7 +28,13 @@ impl PccApp {
                 let mut camera_moved = false;
                 let vertex_drag_consumed =
                     !modal_open && self.handle_vertex_drag_input(ui, rect, &response);
-                if !vertex_drag_consumed && response.dragged_by(egui::PointerButton::Primary) {
+                let crop_drag_consumed = !modal_open
+                    && !vertex_drag_consumed
+                    && self.handle_crop_box_pointer(ui, rect, &response);
+                if !vertex_drag_consumed
+                    && !crop_drag_consumed
+                    && response.dragged_by(egui::PointerButton::Primary)
+                {
                     let d = response.drag_delta();
                     if d.length_sq() > 1e-6 {
                         if ui.input(|i| i.modifiers.shift) {
@@ -135,11 +141,15 @@ impl PccApp {
                         || self.drop_point_mode
                         || self.inline_edit.pick_move_target.is_some()
                         || self.section.pick_active
-                        || self.fence.active)
+                        || self.fence.active
+                        || self.crop.segment_active)
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let sx = pos.x - rect.left();
                         let sy = pos.y - rect.top();
+                        if self.crop.segment_active {
+                            self.handle_segment_click(sx, sy);
+                        } else {
                         let (orig, dir) =
                             self.camera.screen_ray(sx, sy, rect.width(), rect.height());
                         let slice_bounds = self
@@ -286,6 +296,7 @@ impl PccApp {
                         } else {
                             self.status_msg = "No visible point under cursor".into();
                         }
+                        }
                     }
                 }
 
@@ -376,6 +387,8 @@ impl PccApp {
                 self.draw_measure_hud(ctx, rect);
                 self.draw_draft_hud(ctx, rect);
                 self.draw_fence_hud(ctx, rect);
+                self.draw_segment_hud(ctx, rect);
+                self.draw_crop_box_handles(ctx, rect);
                 if self.loading.is_none()
                     && !self.cloud.points.is_empty()
                     && visible_points_for_mask(&self.class_counts, self.class_mask) == 0

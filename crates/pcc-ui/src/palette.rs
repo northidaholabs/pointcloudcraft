@@ -32,6 +32,9 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "grid",
     "profile",
     "slice",
+    "segment",
+    "crop box",
+    "scene clouds",
     "qa",
     "extract",
     "gcp",
@@ -248,6 +251,13 @@ impl PccApp {
                     self.status_msg = "Cancelled 2-Pt baseline pick".into();
                 } else if self.inline_edit.clear_active_tools() {
                     self.status_msg = "Cancelled inline edit tool".into();
+                } else if self.crop.segment_active && !self.crop.polygon_screen.is_empty() {
+                    self.crop.polygon_screen.clear();
+                    self.status_msg = "Cleared segment polygon".into();
+                } else if self.crop.segment_active {
+                    self.toggle_segment_mode();
+                } else if self.crop.crop_box_active {
+                    self.toggle_crop_box_mode();
                 } else if self.fence.active && !self.fence.polygon_xy.is_empty() {
                     self.fence.clear_polygon();
                     self.refresh_lines();
@@ -404,6 +414,12 @@ impl PccApp {
             self.status_msg = "Closed polygon mode ON (requires >= 3 vertices)".into();
         } else if c == "fence" {
             self.toggle_fence_mode();
+        } else if c == "segment" {
+            self.toggle_segment_mode();
+        } else if c == "crop box" || c == "crop" {
+            self.toggle_crop_box_mode();
+        } else if c == "scene clouds" {
+            self.crop.show_scene_window = true;
         } else if c == "undo" {
             self.undo();
         } else if c == "redo" {

@@ -4,7 +4,7 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
-Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair picking.
+Follow-on tools in review: XYZ/ASCII import and point-pair picking.
 
 ## [1.2.0] - 2026-12-31
 
@@ -18,6 +18,7 @@ Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair
 - **GeoTIFF raster export (`pcc raster` / `pcc_export_raster` / `Export -> GeoTIFF Raster`)**: writes georeferenced DSM, DTM, canopy height, hillshade, ortho RGB, and ortho intensity GeoTIFFs with a `.tfw` worldfile and SHA-256 `receipt.json`.
 - **Point cloud subsampling (`pcc subsample` / `pcc_subsample` / `Survey -> Subsample Cloud…`)**: writes a new LAS/LAZ cloud and leaves the source unchanged. Methods are random by target count or percent, spatial by minimum point spacing in cloud units, and voxel grid. Classification, intensity, RGB, and GPS time are kept. LAS/LAZ/COPC inputs stream without loading the full source. The desktop action is undoable.
 - **8-way D4 test-time augmentation in Stage-2 `TopoPatchNet` (`topo_head.rs`)**: evaluates all 8 dihedral rotations/flips (`apply_d4_patch`) and averages raw logits (`average_d4_logits`) before softmax & confidence gating, matching `scripts/train_topo_head.py --d4-tta` (`+0.51 pp` Top-1 / `+0.50 pp` Macro-F1 on 5-city holdout with `TopoPatchNet v4b`).
+- **Segment and crop to a new cloud (`pcc segment` / `pcc crop` / `pcc_segment` / `pcc_crop_box` / `Survey -> Segment to New Cloud` / `Survey -> Crop Box`)**: screen-space polygon segment, fence or current-selection segment, keep inside or outside, optional undoable cut, and an oriented 3D crop box with drag handles plus numeric center, size, and rotation. Extracted clouds keep XYZ, RGB, intensity, and ASPRS class and export through the existing LAS/LAZ path. With COPC streaming you can load a crop region in full. Cut stays unavailable until that region is loaded.
 - Licensed AI model bundles (`.nilm`) now include the optional topography and airborne models. PointCloudCraft checks each bundle and loads it in memory, so decrypted model files never touch your disk.
 
 ### Changed

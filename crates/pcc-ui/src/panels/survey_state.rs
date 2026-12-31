@@ -67,6 +67,7 @@ impl PccApp {
         self.draw_clearance_window(ctx);
         self.draw_raster_window(ctx);
         self.draw_subsample_window(ctx);
+        self.draw_crop_segment_windows(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {
