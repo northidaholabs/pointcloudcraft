@@ -7,7 +7,7 @@ All notable changes to PointCloudCraft are documented in this file.
 Follow-on tools in review: XYZ/ASCII import, crop to a new cloud, and point-pair picking.
 
 ### Added
-- **Segment and crop to a new cloud (`pcc segment` / `pcc crop` / `pcc_segment` / `pcc_crop_box` / `Survey -> Segment to New Cloud` / `Survey -> Crop Box`)**: screen-space polygon segment, fence or current-selection segment, keep inside or outside, optional undoable cut, and an oriented 3D crop box with drag handles plus numeric center, size, and rotation. Extracted clouds keep XYZ, RGB, intensity, and ASPRS class and export through the existing LAS/LAZ path. COPC streaming can materialize a crop region; cut stays unavailable until the region is loaded.
+- **Segment and crop to a new cloud (`pcc segment` / `pcc crop` / `pcc_segment` / `pcc_crop_box` / `Survey -> Segment to New Cloud` / `Survey -> Crop Box`)**: screen-space polygon segment, fence or current-selection segment, keep inside or outside, optional undoable cut, and an oriented 3D crop box with drag handles plus numeric center, size, and rotation. Extracted clouds keep XYZ, RGB, intensity, and ASPRS class and export through the existing LAS/LAZ path. With COPC streaming you can load a crop region in full. Cut stays unavailable until that region is loaded.
 
 ## [1.2.0] - 2026-12-31
 

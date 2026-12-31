@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 const MAX_SCENE_CLOUDS: usize = 32;
 const COPC_MATERIALIZE_CAP: usize = 8_000_000;
+const COPC_CROP_NOTE_CAPPED: &str = "COPC crop loaded up to 8 million points for this region.";
+const COPC_CROP_NOTE_FULL: &str = "Loaded the full COPC data for this region before cropping.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CropHandle {
@@ -127,9 +129,9 @@ impl PccApp {
             match src.materialize_region(lo, hi, COPC_MATERIALIZE_CAP) {
                 Ok(region) if !region.points.is_empty() => {
                     self.crop.copc_note = Some(if region.truncated {
-                        "COPC crop used a materialized region capped at 8 million points.".into()
+                        COPC_CROP_NOTE_CAPPED.into()
                     } else {
-                        "COPC crop materialized matching octree nodes for this region.".into()
+                        COPC_CROP_NOTE_FULL.into()
                     });
                     let mut cloud = self.cloud.clone();
                     cloud.points = Arc::new(region.points);
@@ -793,5 +795,36 @@ mod tests {
             .unwrap();
         assert!(crop.get("error").is_none(), "{crop}");
         assert!(crop["result"]["point_count"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn copc_crop_notes_use_load_wording() {
+        assert_eq!(
+            COPC_CROP_NOTE_FULL,
+            "Loaded the full COPC data for this region before cropping."
+        );
+        assert_eq!(
+            COPC_CROP_NOTE_CAPPED,
+            "COPC crop loaded up to 8 million points for this region."
+        );
+        assert!(!COPC_CROP_NOTE_FULL.contains("materializ"));
+        assert!(!COPC_CROP_NOTE_CAPPED.contains("materializ"));
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let practitioner = readme
+            .lines()
+            .find(|line| line.contains("Practitioner planimetric"))
+            .expect("practitioner bullet");
+        assert!(practitioner
+            .contains("and released in `v1.0.0` (PRs #55 to #57, #62 to #66, #68 to #73)"));
+        assert!(!practitioner.contains('\u{2013}'));
+        assert!(!practitioner.contains('\u{2014}'));
+
+        let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        assert!(changelog.contains(
+            "With COPC streaming you can load a crop region in full. Cut stays unavailable until that region is loaded."
+        ));
+        assert!(!changelog.contains("COPC streaming can materialize a crop region"));
     }
 }
