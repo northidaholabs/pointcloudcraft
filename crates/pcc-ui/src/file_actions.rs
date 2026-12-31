@@ -4,6 +4,9 @@ use pcc_core::DxfDocument;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+#[path = "ascii_dialog.rs"]
+pub(crate) mod ascii_dialog;
+
 const CLOUD_LOADING_BLOCK_MSG: &str =
     "Wait for point cloud load to finish before loading DXF/workspace";
 
@@ -32,7 +35,7 @@ pub(crate) struct FileDialogState {
     pub(crate) load_workspace_rx: Option<Receiver<Option<PathBuf>>>,
     pub(crate) open_dxf_rx: Option<Receiver<Option<PathBuf>>>,
     pub(crate) dialog_opener: Option<DialogOpener>,
-    pub(crate) ascii_dialog: Option<crate::ascii_dialog::AsciiImportDialog>,
+    pub(crate) ascii_dialog: Option<ascii_dialog::AsciiImportDialog>,
     pub(crate) skip_ascii_mapping_dialog: bool,
 }
 

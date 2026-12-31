@@ -1,6 +1,5 @@
 mod adapt_bridge;
 mod ai_bridge;
-mod ascii_dialog;
 mod cli_args;
 mod control_server;
 mod copc_bridge;
@@ -27,7 +26,6 @@ mod theme;
 mod viewport;
 mod workspace;
 mod x9_bridge;
-
 use adapt_bridge::LocalAdaptState;
 use ai_bridge::{CloudOtpEvent, ExternalAgentActivity, NarrowAiWorkerEvent};
 use control_server::{spawn_control_server, ControlEnvelope};
@@ -561,7 +559,6 @@ impl eframe::App for PccApp {
         self.draw_mcp_connect_window(ctx);
         self.draw_x9_scanner_window(ctx);
         self.draw_gcp_window(ctx);
-        self.draw_ascii_mapping_dialog(ctx);
         self.draw_surface_window(ctx);
         self.draw_survey_engineering_windows(ctx);
 
