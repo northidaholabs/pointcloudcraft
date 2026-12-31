@@ -335,9 +335,9 @@ impl PointCloud {
                 let extra_descs = crate::parse_las_extra_bytes_vlr(&header);
                 let extra_stride = header.point_format().extra_bytes as usize;
                 let has_extra = !extra_descs.is_empty() && extra_stride > 0;
-                let src_has_gps = header.point_format().has_gps_time;
+                let src_pf = *header.point_format();
                 let src_version = (header.version().major, header.version().minor);
-                let src_fmt_id = header.point_format().to_u8().unwrap_or(7);
+                let src_fmt_id = src_pf.to_u8().unwrap_or(7);
                 let src_tf = header.transforms();
                 let src_transforms = [
                     (src_tf.x.scale, src_tf.x.offset),
@@ -348,19 +348,19 @@ impl PointCloud {
                 const CHUNK_SIZE: usize = 65_536;
                 let mut points: Vec<CloudPointGpu> = Vec::with_capacity(initial_cap);
                 let mut has_color_flags: Vec<bool> = Vec::with_capacity(initial_cap);
-                let mut raw_extra_bytes: Vec<u8> = if has_extra {
-                    let cap = initial_cap
-                        .saturating_mul(extra_stride)
-                        .min(256 * 1024 * 1024);
-                    Vec::with_capacity(cap)
+                let mut extra_decoder = if has_extra {
+                    Some(crate::LasExtraChunkDecoder::new(&extra_descs, initial_cap)?)
                 } else {
-                    Vec::new()
+                    None
                 };
-                let mut gps_times: Vec<f64> = if src_has_gps {
-                    Vec::with_capacity(initial_cap)
-                } else {
-                    Vec::new()
-                };
+                let mut point_attrs = has_extra.then(|| {
+                    crate::LasPointAttrs::with_capacity(
+                        initial_cap,
+                        src_pf.has_gps_time,
+                        src_pf.has_nir,
+                        src_pf.has_color,
+                    )
+                });
                 let mut raw_chunk: Vec<las::Point> = Vec::with_capacity(CHUNK_SIZE);
                 let mut is_16bit_color = false;
                 let mut max_intensity: u16 = 0;
@@ -451,19 +451,12 @@ impl PointCloud {
                         points.push(pt);
                         has_color_flags.push(had_color);
                     }
-                    if has_extra {
-                        for p in &raw_chunk {
-                            let take = p.extra_bytes.len().min(extra_stride);
-                            raw_extra_bytes.extend_from_slice(&p.extra_bytes[..take]);
-                            if take < extra_stride {
-                                raw_extra_bytes
-                                    .resize(raw_extra_bytes.len() + (extra_stride - take), 0);
-                            }
-                        }
+                    if let Some(dec) = &mut extra_decoder {
+                        dec.push_rows(raw_chunk.iter().map(|p| p.extra_bytes.as_slice()));
                     }
-                    if src_has_gps {
+                    if let Some(attrs) = &mut point_attrs {
                         for p in &raw_chunk {
-                            gps_times.push(p.gps_time.unwrap_or(0.0));
+                            attrs.push_from_point(p);
                         }
                     }
                 }
@@ -530,22 +523,16 @@ impl PointCloud {
                     .unwrap_or("pointcloud.laz")
                     .to_string();
 
-                let (scalar_fields, opaque_extra_bytes, extra_layout) = if has_extra {
-                    crate::extract_las_scalar_fields(
-                        &extra_descs,
-                        &raw_extra_bytes,
-                        extra_stride,
-                        true,
-                    )?
-                } else {
-                    (Default::default(), None, Vec::new())
+                let (scalar_fields, opaque_extra_bytes, extra_layout) = match extra_decoder {
+                    Some(dec) => dec.finish(true)?,
+                    None => (Default::default(), None, Vec::new()),
                 };
                 let las_roundtrip = Some(Arc::new(crate::LasRoundtripMeta {
                     version: src_version,
                     point_format_id: src_fmt_id,
                     transforms: src_transforms,
                     extra_layout,
-                    gps_time: src_has_gps.then(|| Arc::new(gps_times)),
+                    point_attrs: point_attrs.map(Arc::new),
                 }));
 
                 Ok(Self {

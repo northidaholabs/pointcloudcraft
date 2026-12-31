@@ -1,8 +1,14 @@
-//! LAS 1.4 Extra Bytes VLR descriptor parsing and byte-identical round-trip checks.
+//! LAS 1.4 Extra Bytes VLR descriptor parsing, streaming chunk decoder, name validation,
+//! and per-point attribute preservation for Extra Bytes LAS -> LAS round-trips.
 
-use crate::scalar_field::{is_valid_at, ScalarField};
+use crate::scalar_field::{
+    is_valid_at, set_valid_bit, LasLayoutSlot, OpaqueExtraBytes, ScalarField, ScalarValues,
+    MAX_LAS_EXTRA_NAME_BYTES,
+};
 use crate::scalar_io::{push_scalar_le, ScalarExportOptions};
-use crate::PointCloud;
+use crate::{PccError, PointCloud, Result};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub(crate) const EXTRA_BYTES_REC_LEN: usize = 192;
 
@@ -19,6 +25,165 @@ pub struct LasExtraByteDesc {
     pub offset: Option<f64>,
     pub raw_record: Vec<u8>,
     pub emit_vlr: bool,
+}
+
+/// Per-point LAS record attributes preserved for byte-identical Extra Bytes LAS -> LAS round-trips.
+/// Allocated only when a source LAS/LAZ file carries Extra Bytes descriptors (0 B/pt otherwise).
+#[derive(Debug, Clone)]
+pub struct LasPointAttrs {
+    /// Packed `(return_number & 0x0F) | ((number_of_returns & 0x0F) << 4)`.
+    pub returns: Vec<u8>,
+    /// Packed flags: bit0=LeftToRight, bit1=edge, bit2=synthetic, bit3=key_point,
+    /// bit4=withheld, bit5=overlap, bits6..8=scanner_channel.
+    pub flags: Vec<u8>,
+    pub intensity: Vec<u16>,
+    pub scan_angle: Vec<f32>,
+    pub user_data: Vec<u8>,
+    pub point_source_id: Vec<u16>,
+    pub gps_time: Option<Vec<f64>>,
+    pub nir: Option<Vec<u16>>,
+    pub color16: Option<Vec<[u16; 3]>>,
+}
+
+impl LasPointAttrs {
+    pub fn with_capacity(cap: usize, has_gps: bool, has_nir: bool, has_color: bool) -> Self {
+        Self {
+            returns: Vec::with_capacity(cap),
+            flags: Vec::with_capacity(cap),
+            intensity: Vec::with_capacity(cap),
+            scan_angle: Vec::with_capacity(cap),
+            user_data: Vec::with_capacity(cap),
+            point_source_id: Vec::with_capacity(cap),
+            gps_time: has_gps.then(|| Vec::with_capacity(cap)),
+            nir: has_nir.then(|| Vec::with_capacity(cap)),
+            color16: has_color.then(|| Vec::with_capacity(cap)),
+        }
+    }
+
+    pub fn push_from_point(&mut self, p: &las::Point) {
+        self.returns
+            .push((p.return_number & 0x0F) | ((p.number_of_returns & 0x0F) << 4));
+        let mut fl = 0u8;
+        if p.scan_direction == las::point::ScanDirection::LeftToRight {
+            fl |= 0x01;
+        }
+        if p.is_edge_of_flight_line {
+            fl |= 0x02;
+        }
+        if p.is_synthetic {
+            fl |= 0x04;
+        }
+        if p.is_key_point {
+            fl |= 0x08;
+        }
+        if p.is_withheld {
+            fl |= 0x10;
+        }
+        if p.is_overlap {
+            fl |= 0x20;
+        }
+        fl |= (p.scanner_channel & 0x03) << 6;
+        self.flags.push(fl);
+        self.intensity.push(p.intensity);
+        self.scan_angle.push(p.scan_angle);
+        self.user_data.push(p.user_data);
+        self.point_source_id.push(p.point_source_id);
+        if let Some(gt) = &mut self.gps_time {
+            gt.push(p.gps_time.unwrap_or(0.0));
+        }
+        if let Some(nir) = &mut self.nir {
+            nir.push(p.nir.unwrap_or(0));
+        }
+        if let Some(c16) = &mut self.color16 {
+            let c = p.color.unwrap_or(las::Color::new(0, 0, 0));
+            c16.push([c.red, c.green, c.blue]);
+        }
+    }
+
+    pub fn apply_to_point(&self, i: usize, lpt: &mut las::Point, restore_color: bool) {
+        let ret = self.returns[i];
+        lpt.return_number = ret & 0x0F;
+        lpt.number_of_returns = (ret >> 4) & 0x0F;
+        let fl = self.flags[i];
+        lpt.scan_direction = if (fl & 0x01) != 0 {
+            las::point::ScanDirection::LeftToRight
+        } else {
+            las::point::ScanDirection::RightToLeft
+        };
+        lpt.is_edge_of_flight_line = (fl & 0x02) != 0;
+        lpt.is_synthetic = (fl & 0x04) != 0;
+        lpt.is_key_point = (fl & 0x08) != 0;
+        lpt.is_withheld = (fl & 0x10) != 0;
+        lpt.is_overlap = (fl & 0x20) != 0;
+        lpt.scanner_channel = (fl >> 6) & 0x03;
+        lpt.intensity = self.intensity[i];
+        lpt.scan_angle = self.scan_angle[i];
+        lpt.user_data = self.user_data[i];
+        lpt.point_source_id = self.point_source_id[i];
+        if let Some(gt) = &self.gps_time {
+            lpt.gps_time = Some(gt[i]);
+        }
+        if let Some(nir) = &self.nir {
+            lpt.nir = Some(nir[i]);
+        }
+        if restore_color {
+            if let Some(c16) = &self.color16 {
+                let c = c16[i];
+                lpt.color = Some(las::Color::new(c[0], c[1], c[2]));
+            }
+        }
+    }
+
+    pub fn slice_by_indices(&self, indices: &[usize]) -> Self {
+        Self {
+            returns: indices.iter().map(|&i| self.returns[i]).collect(),
+            flags: indices.iter().map(|&i| self.flags[i]).collect(),
+            intensity: indices.iter().map(|&i| self.intensity[i]).collect(),
+            scan_angle: indices.iter().map(|&i| self.scan_angle[i]).collect(),
+            user_data: indices.iter().map(|&i| self.user_data[i]).collect(),
+            point_source_id: indices.iter().map(|&i| self.point_source_id[i]).collect(),
+            gps_time: self
+                .gps_time
+                .as_ref()
+                .map(|v| indices.iter().map(|&i| v[i]).collect()),
+            nir: self
+                .nir
+                .as_ref()
+                .map(|v| indices.iter().map(|&i| v[i]).collect()),
+            color16: self
+                .color16
+                .as_ref()
+                .map(|v| indices.iter().map(|&i| v[i]).collect()),
+        }
+    }
+}
+
+pub(crate) fn validate_las_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(PccError::InvalidData(
+            "Scalar field name for LAS/LAZ export cannot be empty or contain NUL bytes".into(),
+        ));
+    }
+    if name.len() > MAX_LAS_EXTRA_NAME_BYTES {
+        return Err(PccError::InvalidData(format!(
+            "Scalar field name '{name}' ({} bytes) exceeds LAS 1.4 Extra Bytes 32-byte limit. Pass --rename-scalar <old>=<new> or --mask-fill <int>.",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_text_scalar_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b',' && b != b';')
+    {
+        return Err(PccError::InvalidData(format!(
+            "Scalar field name '{name}' contains whitespace, control, or delimiter characters unsafe for PLY/ASCII headers"
+        )));
+    }
+    Ok(())
 }
 
 fn scalar_type_size(data_type: u8) -> usize {
@@ -76,20 +241,10 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
             let elem_sz = scalar_type_size(data_type);
             if elem_sz > 0 {
                 let no_data_raw: [u8; 8] = rec[40..48].try_into().unwrap_or([0; 8]);
-                let scale = if (options & 0x08) != 0 {
-                    Some(f64::from_le_bytes(
-                        rec[112..120].try_into().unwrap_or([0; 8]),
-                    ))
-                } else {
-                    None
-                };
-                let offset = if (options & 0x10) != 0 {
-                    Some(f64::from_le_bytes(
-                        rec[136..144].try_into().unwrap_or([0; 8]),
-                    ))
-                } else {
-                    None
-                };
+                let scale = ((options & 0x08) != 0)
+                    .then(|| f64::from_le_bytes(rec[112..120].try_into().unwrap_or([0; 8])));
+                let offset = ((options & 0x10) != 0)
+                    .then(|| f64::from_le_bytes(rec[136..144].try_into().unwrap_or([0; 8])));
                 out.push(LasExtraByteDesc {
                     data_type,
                     options,
@@ -142,6 +297,261 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
     out
 }
 
+enum TypedColBuf {
+    U8(Vec<u8>),
+    I8(Vec<i8>),
+    U16(Vec<u16>),
+    I16(Vec<i16>),
+    U32(Vec<u32>),
+    I32(Vec<i32>),
+    U64(Vec<u64>),
+    I64(Vec<i64>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
+impl TypedColBuf {
+    fn new(dt: u8, cap: usize) -> Option<Self> {
+        Some(match dt {
+            1 => Self::U8(Vec::with_capacity(cap)),
+            2 => Self::I8(Vec::with_capacity(cap)),
+            3 => Self::U16(Vec::with_capacity(cap)),
+            4 => Self::I16(Vec::with_capacity(cap)),
+            5 => Self::U32(Vec::with_capacity(cap)),
+            6 => Self::I32(Vec::with_capacity(cap)),
+            7 => Self::U64(Vec::with_capacity(cap)),
+            8 => Self::I64(Vec::with_capacity(cap)),
+            9 => Self::F32(Vec::with_capacity(cap)),
+            10 => Self::F64(Vec::with_capacity(cap)),
+            _ => return None,
+        })
+    }
+
+    fn push_from_row(&mut self, row: &[u8], off: usize, has_nd: bool, nd: &[u8; 8]) -> bool {
+        macro_rules! p_int {
+            ($vec:expr, $ty:ty, $fn:expr, $nd_val:expr) => {{
+                let sz = std::mem::size_of::<$ty>();
+                let v: $ty = if off + sz <= row.len() {
+                    $fn(&row[off..off + sz])
+                } else {
+                    Default::default()
+                };
+                $vec.push(v);
+                !(has_nd && v == $nd_val)
+            }};
+        }
+        match self {
+            Self::U8(vec) => p_int!(vec, u8, |b: &[u8]| b[0], nd[0]),
+            Self::I8(vec) => p_int!(vec, i8, |b: &[u8]| b[0] as i8, nd[0] as i8),
+            Self::U16(vec) => p_int!(
+                vec,
+                u16,
+                |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
+                u16::from_le_bytes(nd[0..2].try_into().unwrap_or([0; 2]))
+            ),
+            Self::I16(vec) => p_int!(
+                vec,
+                i16,
+                |b: &[u8]| i16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
+                i16::from_le_bytes(nd[0..2].try_into().unwrap_or([0; 2]))
+            ),
+            Self::U32(vec) => p_int!(
+                vec,
+                u32,
+                |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
+                u32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]))
+            ),
+            Self::I32(vec) => p_int!(
+                vec,
+                i32,
+                |b: &[u8]| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
+                i32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]))
+            ),
+            Self::U64(vec) => p_int!(
+                vec,
+                u64,
+                |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
+                u64::from_le_bytes(*nd)
+            ),
+            Self::I64(vec) => p_int!(
+                vec,
+                i64,
+                |b: &[u8]| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
+                i64::from_le_bytes(*nd)
+            ),
+            Self::F32(vec) => {
+                let nd_v = f32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]));
+                let v = if off + 4 <= row.len() {
+                    f32::from_le_bytes(row[off..off + 4].try_into().unwrap_or([0; 4]))
+                } else {
+                    f32::NAN
+                };
+                vec.push(v);
+                v.is_finite() && !(has_nd && v.to_bits() == nd_v.to_bits())
+            }
+            Self::F64(vec) => {
+                let nd_v = f64::from_le_bytes(*nd);
+                let v = if off + 8 <= row.len() {
+                    f64::from_le_bytes(row[off..off + 8].try_into().unwrap_or([0; 8]))
+                } else {
+                    f64::NAN
+                };
+                vec.push(v);
+                v.is_finite() && !(has_nd && v.to_bits() == nd_v.to_bits())
+            }
+        }
+    }
+
+    fn into_values(self) -> ScalarValues {
+        match self {
+            Self::U8(v) => ScalarValues::U8(Arc::new(v)),
+            Self::I8(v) => ScalarValues::I8(Arc::new(v)),
+            Self::U16(v) => ScalarValues::U16(Arc::new(v)),
+            Self::I16(v) => ScalarValues::I16(Arc::new(v)),
+            Self::U32(v) => ScalarValues::U32(Arc::new(v)),
+            Self::I32(v) => ScalarValues::I32(Arc::new(v)),
+            Self::U64(v) => ScalarValues::U64(Arc::new(v)),
+            Self::I64(v) => ScalarValues::I64(Arc::new(v)),
+            Self::F32(v) => ScalarValues::F32(Arc::new(v)),
+            Self::F64(v) => ScalarValues::F64(Arc::new(v)),
+        }
+    }
+}
+
+struct ScalarColState {
+    desc: LasExtraByteDesc,
+    buf: TypedColBuf,
+    mask: Vec<u8>,
+    any_invalid: bool,
+}
+
+/// Streaming per-chunk LAS Extra Bytes decoder (avoids buffering raw extra bytes for the whole file).
+pub struct LasExtraChunkDecoder {
+    opaque_descs: Vec<(usize, usize)>,
+    opaque_vlr: Vec<u8>,
+    opaque_bpp: usize,
+    opaque_data: Vec<u8>,
+    cols: Vec<ScalarColState>,
+    layout: Vec<LasLayoutSlot>,
+    count: usize,
+}
+
+impl LasExtraChunkDecoder {
+    pub fn new(descs: &[LasExtraByteDesc], initial_cap: usize) -> Result<Self> {
+        let mut opaque_descs = Vec::new();
+        let mut opaque_vlr = Vec::new();
+        let mut opaque_bpp = 0usize;
+        let mut cols = Vec::new();
+        let mut layout = Vec::with_capacity(descs.len());
+        let mut seen_names = std::collections::BTreeSet::new();
+
+        for d in descs {
+            let mut raw_rec = [0u8; EXTRA_BYTES_REC_LEN];
+            let copy_n = d.raw_record.len().min(EXTRA_BYTES_REC_LEN);
+            raw_rec[..copy_n].copy_from_slice(&d.raw_record[..copy_n]);
+            if d.data_type == 0 {
+                opaque_descs.push((d.byte_offset, d.byte_len));
+                opaque_vlr.extend_from_slice(&d.raw_record);
+                layout.push(LasLayoutSlot::Opaque {
+                    raw_record: raw_rec,
+                    opaque_offset: opaque_bpp,
+                    byte_len: d.byte_len,
+                });
+                opaque_bpp += d.byte_len;
+                continue;
+            }
+            if d.name.is_empty() {
+                continue;
+            }
+            if !seen_names.insert(d.name.as_str()) {
+                return Err(PccError::InvalidData(format!(
+                    "Duplicate LAS Extra Bytes field name '{}'",
+                    d.name
+                )));
+            }
+            let Some(buf) = TypedColBuf::new(d.data_type, initial_cap) else {
+                continue;
+            };
+            layout.push(LasLayoutSlot::Scalar {
+                field_name: d.name.clone(),
+                raw_record: raw_rec,
+                byte_len: d.byte_len,
+                emit_vlr: d.emit_vlr,
+            });
+            cols.push(ScalarColState {
+                desc: d.clone(),
+                buf,
+                mask: Vec::with_capacity(initial_cap.div_ceil(8)),
+                any_invalid: false,
+            });
+        }
+        Ok(Self {
+            opaque_descs,
+            opaque_vlr,
+            opaque_bpp,
+            opaque_data: Vec::with_capacity(initial_cap.saturating_mul(opaque_bpp)),
+            cols,
+            layout,
+            count: 0,
+        })
+    }
+
+    pub fn push_rows(&mut self, rows: impl Iterator<Item = impl AsRef<[u8]>>) {
+        for r in rows {
+            let row = r.as_ref();
+            let idx = self.count;
+            self.count += 1;
+            if idx.is_multiple_of(8) {
+                for c in &mut self.cols {
+                    c.mask.push(0);
+                }
+            }
+            for &(off, len) in &self.opaque_descs {
+                if off + len <= row.len() {
+                    self.opaque_data.extend_from_slice(&row[off..off + len]);
+                } else {
+                    self.opaque_data.extend(std::iter::repeat_n(0u8, len));
+                }
+            }
+            for c in &mut self.cols {
+                let has_nd = (c.desc.options & 0x01) != 0;
+                if c.buf
+                    .push_from_row(row, c.desc.byte_offset, has_nd, &c.desc.no_data_raw)
+                {
+                    set_valid_bit(&mut c.mask, idx, true);
+                } else {
+                    c.any_invalid = true;
+                }
+            }
+        }
+    }
+
+    pub fn finish(self, auto_valid_mask: bool) -> Result<crate::scalar_io::ExtractedLasScalars> {
+        let mut fields = BTreeMap::new();
+        for c in self.cols {
+            let vm = c.any_invalid.then(|| Arc::new(c.mask));
+            let sf = ScalarField::new(
+                c.desc.name.clone(),
+                c.buf.into_values(),
+                vm,
+                c.desc.scale,
+                c.desc.offset,
+                None,
+            )?;
+            fields.insert(c.desc.name, sf);
+        }
+        if auto_valid_mask {
+            crate::scalar_text_io::attach_paired_valid_masks(&mut fields);
+        }
+        let opaque = (self.opaque_bpp > 0).then(|| OpaqueExtraBytes {
+            bytes_per_point: self.opaque_bpp,
+            data: Arc::new(self.opaque_data),
+            raw_vlr_record: self.opaque_vlr,
+        });
+        Ok((fields, opaque, self.layout))
+    }
+}
+
 pub(crate) fn can_reuse_scalar_slot(
     field_name: &str,
     raw_rec: &[u8; EXTRA_BYTES_REC_LEN],
@@ -177,10 +587,10 @@ pub(crate) fn can_reuse_scalar_slot(
                 return true;
             }
             match &field.values {
-                crate::scalar_field::ScalarValues::F32(v) => {
+                ScalarValues::F32(v) => {
                     !v[i].is_finite() || (has_nd && v[i].to_le_bytes() == nd_raw[0..4])
                 }
-                crate::scalar_field::ScalarValues::F64(v) => {
+                ScalarValues::F64(v) => {
                     !v[i].is_finite() || (has_nd && v[i].to_le_bytes() == nd_raw)
                 }
                 _ => false,

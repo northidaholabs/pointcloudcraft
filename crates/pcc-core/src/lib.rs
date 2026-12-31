@@ -303,7 +303,7 @@ pub use scalar_io::{
     attach_paired_valid_masks, export_cloud_ascii_with_scalars, export_cloud_las_laz_with_scalars,
     export_cloud_ply_with_scalars, extract_las_scalar_fields, load_ascii_scalar_fields,
     load_ascii_scalar_fields_with_mapping, parse_las_extra_bytes_vlr, LasExtraByteDesc,
-    ScalarExportOptions, ScalarExportReport,
+    LasExtraChunkDecoder, LasPointAttrs, ScalarExportOptions, ScalarExportReport,
 };
 pub use scene::{
     f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_str,

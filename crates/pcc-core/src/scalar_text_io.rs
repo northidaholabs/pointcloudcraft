@@ -7,8 +7,9 @@ use crate::ascii_parse::{
 use crate::export::{create_sibling_tmp, remove_tmp_best_effort, rename_or_cleanup};
 use crate::scalar_field::{is_valid_at, set_valid_bit, ScalarField, ScalarValues};
 use crate::scalar_io::{push_scalar_le, ScalarExportOptions, ScalarExportReport};
-use crate::{PointCloud, Result};
-use std::collections::BTreeMap;
+use crate::scalar_las_vlr::validate_text_scalar_name;
+use crate::{PccError, PointCloud, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -93,8 +94,12 @@ pub fn export_cloud_ply_with_scalars(
     let mut header = format!(
         "ply\nformat binary_little_endian 1.0\nelement vertex {n}\nproperty double x\nproperty double y\nproperty double z\n"
     );
+    let mut used_names: BTreeSet<String> = ["x", "y", "z"].into_iter().map(String::from).collect();
     if cloud.has_rgb {
         header.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\n");
+        for k in ["red", "green", "blue"] {
+            used_names.insert(k.into());
+        }
     }
     let mut cols: Vec<(&ScalarField, bool)> = Vec::new();
     for f in cloud.scalar_fields.values() {
@@ -103,6 +108,12 @@ pub fn export_cloud_ply_with_scalars(
             .get(&f.name)
             .map(String::as_str)
             .unwrap_or(&f.name);
+        validate_text_scalar_name(oname)?;
+        if !used_names.insert(oname.to_string()) {
+            return Err(PccError::InvalidData(format!(
+                "Duplicate or reserved PLY scalar field name '{oname}'"
+            )));
+        }
         let need_valid = !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_none();
         if !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_some() {
             warnings.push(format!("mask_flattened: {oname}"));
@@ -114,7 +125,14 @@ pub fn export_cloud_ply_with_scalars(
         };
         header.push_str(&format!("property {ty} {oname}\n"));
         if need_valid {
-            header.push_str(&format!("property uint8 {oname}_valid\n"));
+            let vname = format!("{oname}_valid");
+            validate_text_scalar_name(&vname)?;
+            if !used_names.insert(vname.clone()) {
+                return Err(PccError::InvalidData(format!(
+                    "Generated companion field '{vname}' collides with an existing PLY property"
+                )));
+            }
+            header.push_str(&format!("property uint8 {vname}\n"));
         }
         cols.push((f, need_valid));
     }
@@ -174,6 +192,7 @@ pub fn export_cloud_ascii_with_scalars(
     let n = cloud.points.len();
     let (tmp_path, file) = create_sibling_tmp(out_path)?;
     let mut w = BufWriter::new(file);
+    let mut used_names: BTreeSet<String> = ["x", "y", "z"].into_iter().map(String::from).collect();
     let mut cols: Vec<(&ScalarField, bool)> = Vec::new();
     let mut hdr = String::from("x y z");
     for f in cloud.scalar_fields.values() {
@@ -182,6 +201,12 @@ pub fn export_cloud_ascii_with_scalars(
             .get(&f.name)
             .map(String::as_str)
             .unwrap_or(&f.name);
+        validate_text_scalar_name(oname)?;
+        if !used_names.insert(oname.to_string()) {
+            return Err(PccError::InvalidData(format!(
+                "Duplicate or reserved ASCII scalar field name '{oname}'"
+            )));
+        }
         let need_valid = !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_none();
         if !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_some() {
             warnings.push(format!("mask_flattened: {oname}"));
@@ -189,9 +214,15 @@ pub fn export_cloud_ascii_with_scalars(
         hdr.push(' ');
         hdr.push_str(oname);
         if need_valid {
+            let vname = format!("{oname}_valid");
+            validate_text_scalar_name(&vname)?;
+            if !used_names.insert(vname.clone()) {
+                return Err(PccError::InvalidData(format!(
+                    "Generated companion field '{vname}' collides with an existing ASCII column"
+                )));
+            }
             hdr.push(' ');
-            hdr.push_str(oname);
-            hdr.push_str("_valid");
+            hdr.push_str(&vname);
         }
         cols.push((f, need_valid));
     }
@@ -415,16 +446,17 @@ pub fn load_ascii_scalar_fields_with_mapping(
         }
     };
 
+    let hdr_is_explicit = mapping.is_some_and(|m| m.has_header && m.skip_lines > 0);
     for line_res in reader.lines() {
         line_no += 1;
         let line = line_res?;
+        if hdr_is_explicit && line_no < skip_lines {
+            continue;
+        }
         if is_comment_or_empty(&line) {
             continue;
         }
         if headers.is_empty() {
-            if mapping.is_some() && line_no < skip_lines {
-                continue;
-            }
             headers = split_line(&line);
             extra_cols = headers
                 .iter()

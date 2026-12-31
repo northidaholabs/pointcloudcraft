@@ -5,18 +5,20 @@ use crate::export::{
     validate_slice_bounds,
 };
 use crate::scalar_field::{
-    is_valid_at, set_valid_bit, LasLayoutSlot, OpaqueExtraBytes, ScalarColormap, ScalarField,
-    ScalarValues, MAX_LAS_EXTRA_NAME_BYTES,
+    is_valid_at, LasLayoutSlot, OpaqueExtraBytes, ScalarColormap, ScalarField, ScalarValues,
 };
 use crate::{PccError, PointCloud, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::Arc;
 
-use crate::scalar_las_vlr::{can_reuse_scalar_slot, transforms_fit_kept, EXTRA_BYTES_REC_LEN};
-pub use crate::scalar_las_vlr::{parse_las_extra_bytes_vlr, LasExtraByteDesc};
+use crate::scalar_las_vlr::{
+    can_reuse_scalar_slot, transforms_fit_kept, validate_las_name, EXTRA_BYTES_REC_LEN,
+};
+pub use crate::scalar_las_vlr::{
+    parse_las_extra_bytes_vlr, LasExtraByteDesc, LasExtraChunkDecoder, LasPointAttrs,
+};
 
 /// Options for scalar-aware LAS/LAZ/PLY/ASCII exports.
 #[derive(Debug, Clone, Default)]
@@ -40,7 +42,7 @@ pub type ExtractedLasScalars = (
 );
 
 /// Decode contiguous raw LAS Extra Bytes (`row_stride` bytes/pt) into lossless
-/// `ScalarField`s, `OpaqueExtraBytes`, and original descriptor layout for byte-identical export.
+/// `ScalarField`s, `OpaqueExtraBytes`, and original descriptor layout via `LasExtraChunkDecoder`.
 pub fn extract_las_scalar_fields(
     descs: &[LasExtraByteDesc],
     raw_extra_bytes: &[u8],
@@ -48,189 +50,13 @@ pub fn extract_las_scalar_fields(
     auto_valid_mask: bool,
 ) -> Result<ExtractedLasScalars> {
     let n = raw_extra_bytes.len().checked_div(row_stride).unwrap_or(0);
-    let mut fields = BTreeMap::new();
-    let mut opaque_data = Vec::new();
-    let mut opaque_vlr = Vec::new();
-    let mut opaque_bpp = 0usize;
-    let mut layout = Vec::with_capacity(descs.len());
-
-    let opaque_descs: Vec<&LasExtraByteDesc> = descs.iter().filter(|d| d.data_type == 0).collect();
-    if !opaque_descs.is_empty() {
-        for d in &opaque_descs {
-            opaque_bpp += d.byte_len;
-            opaque_vlr.extend_from_slice(&d.raw_record);
-        }
-        opaque_data.reserve(n * opaque_bpp);
-        for i in 0..n {
-            let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
-            for d in &opaque_descs {
-                if d.byte_offset + d.byte_len <= row.len() {
-                    opaque_data.extend_from_slice(&row[d.byte_offset..d.byte_offset + d.byte_len]);
-                } else {
-                    opaque_data.extend(std::iter::repeat_n(0u8, d.byte_len));
-                }
-            }
-        }
-    }
-
-    let mut next_opaque_off = 0usize;
-    for d in descs {
-        let mut raw_rec = [0u8; EXTRA_BYTES_REC_LEN];
-        let copy_n = d.raw_record.len().min(EXTRA_BYTES_REC_LEN);
-        raw_rec[..copy_n].copy_from_slice(&d.raw_record[..copy_n]);
-        if d.data_type == 0 {
-            layout.push(LasLayoutSlot::Opaque {
-                raw_record: raw_rec,
-                opaque_offset: next_opaque_off,
-                byte_len: d.byte_len,
-            });
-            next_opaque_off += d.byte_len;
-            continue;
-        }
-        if d.name.is_empty() {
-            continue;
-        }
-        if fields.contains_key(&d.name) {
-            return Err(PccError::InvalidData(format!(
-                "Duplicate LAS Extra Bytes field name '{}'",
-                d.name
-            )));
-        }
-        let has_nd = (d.options & 0x01) != 0;
-        let off = d.byte_offset;
-        let mut mask = vec![0u8; n.div_ceil(8)];
-        let mut any_invalid = false;
-        macro_rules! read_col {
-            ($ty:ty, $variant:ident, $from_le:expr, $nd_val:expr) => {{
-                let mut col = Vec::with_capacity(n);
-                let sz = std::mem::size_of::<$ty>();
-                for i in 0..n {
-                    let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
-                    let v: $ty = if off + sz <= row.len() {
-                        $from_le(&row[off..off + sz])
-                    } else {
-                        Default::default()
-                    };
-                    if has_nd && v == $nd_val {
-                        any_invalid = true;
-                    } else {
-                        set_valid_bit(&mut mask, i, true);
-                    }
-                    col.push(v);
-                }
-                ScalarValues::$variant(Arc::new(col))
-            }};
-        }
-        let values = match d.data_type {
-            1 => read_col!(u8, U8, |b: &[u8]| b[0], d.no_data_raw[0]),
-            2 => read_col!(i8, I8, |b: &[u8]| b[0] as i8, d.no_data_raw[0] as i8),
-            3 => read_col!(
-                u16,
-                U16,
-                |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
-                u16::from_le_bytes(d.no_data_raw[0..2].try_into().unwrap_or([0; 2]))
-            ),
-            4 => read_col!(
-                i16,
-                I16,
-                |b: &[u8]| i16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
-                i16::from_le_bytes(d.no_data_raw[0..2].try_into().unwrap_or([0; 2]))
-            ),
-            5 => read_col!(
-                u32,
-                U32,
-                |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
-                u32::from_le_bytes(d.no_data_raw[0..4].try_into().unwrap_or([0; 4]))
-            ),
-            6 => read_col!(
-                i32,
-                I32,
-                |b: &[u8]| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
-                i32::from_le_bytes(d.no_data_raw[0..4].try_into().unwrap_or([0; 4]))
-            ),
-            7 => read_col!(
-                u64,
-                U64,
-                |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
-                u64::from_le_bytes(d.no_data_raw)
-            ),
-            8 => read_col!(
-                i64,
-                I64,
-                |b: &[u8]| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
-                i64::from_le_bytes(d.no_data_raw)
-            ),
-            9 => {
-                let mut col = Vec::with_capacity(n);
-                let nd = f32::from_le_bytes(d.no_data_raw[0..4].try_into().unwrap_or([0; 4]));
-                for i in 0..n {
-                    let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
-                    let v = if off + 4 <= row.len() {
-                        f32::from_le_bytes(row[off..off + 4].try_into().unwrap_or([0; 4]))
-                    } else {
-                        f32::NAN
-                    };
-                    if !v.is_finite() || (has_nd && v.to_bits() == nd.to_bits()) {
-                        any_invalid = true;
-                    } else {
-                        set_valid_bit(&mut mask, i, true);
-                    }
-                    col.push(v);
-                }
-                ScalarValues::F32(Arc::new(col))
-            }
-            10 => {
-                let mut col = Vec::with_capacity(n);
-                let nd = f64::from_le_bytes(d.no_data_raw);
-                for i in 0..n {
-                    let row = &raw_extra_bytes[i * row_stride..(i + 1) * row_stride];
-                    let v = if off + 8 <= row.len() {
-                        f64::from_le_bytes(row[off..off + 8].try_into().unwrap_or([0; 8]))
-                    } else {
-                        f64::NAN
-                    };
-                    if !v.is_finite() || (has_nd && v.to_bits() == nd.to_bits()) {
-                        any_invalid = true;
-                    } else {
-                        set_valid_bit(&mut mask, i, true);
-                    }
-                    col.push(v);
-                }
-                ScalarValues::F64(Arc::new(col))
-            }
-            _ => continue,
-        };
-        let vm = any_invalid.then(|| Arc::new(mask));
-        let sf = ScalarField::new(d.name.clone(), values, vm, d.scale, d.offset, None)?;
-        fields.insert(d.name.clone(), sf);
-        layout.push(LasLayoutSlot::Scalar {
-            field_name: d.name.clone(),
-            raw_record: raw_rec,
-            byte_len: d.byte_len,
-            emit_vlr: d.emit_vlr,
-        });
-    }
-
-    if auto_valid_mask {
-        attach_paired_valid_masks(&mut fields);
-    }
-
-    let opaque = (opaque_bpp > 0).then(|| OpaqueExtraBytes {
-        bytes_per_point: opaque_bpp,
-        data: Arc::new(opaque_data),
-        raw_vlr_record: opaque_vlr,
-    });
-    Ok((fields, opaque, layout))
+    let mut dec = LasExtraChunkDecoder::new(descs, n)?;
+    dec.push_rows((0..n).map(|i| &raw_extra_bytes[i * row_stride..(i + 1) * row_stride]));
+    dec.finish(auto_valid_mask)
 }
 
 fn check_las_name(name: &str) -> Result<()> {
-    if name.len() > MAX_LAS_EXTRA_NAME_BYTES {
-        return Err(PccError::InvalidData(format!(
-            "Scalar field name '{name}' ({} bytes) exceeds LAS 1.4 Extra Bytes 32-byte limit. Pass --rename-scalar <old>=<new> or --mask-fill <int>.",
-            name.len()
-        )));
-    }
-    Ok(())
+    validate_las_name(name)
 }
 
 fn build_eb_record(
@@ -412,6 +238,7 @@ pub fn export_cloud_las_laz_with_scalars(
     let mut extra_len = 0usize;
     let mut plans = Vec::new();
     let mut emitted_names = BTreeSet::new();
+    let mut used_out_names = BTreeSet::new();
 
     if let Some(m) = &cloud.las_roundtrip {
         let layout_ok = m.extra_layout.iter().all(|slot| match slot {
@@ -458,6 +285,7 @@ pub fn export_cloud_las_laz_with_scalars(
                         }
                         extra_len += byte_len;
                         emitted_names.insert(field_name.as_str());
+                        used_out_names.insert(field_name.clone());
                         plans.push(LasFieldPlan::RawScalar {
                             field: &cloud.scalar_fields[field_name],
                         });
@@ -487,6 +315,11 @@ pub fn export_cloud_las_laz_with_scalars(
             .map(String::as_str)
             .unwrap_or(&field.name);
         check_las_name(out_name)?;
+        if !used_out_names.insert(out_name.to_string()) {
+            return Err(PccError::InvalidData(format!(
+                "Duplicate exported scalar field name '{out_name}'"
+            )));
+        }
         let vm = field.valid_mask.as_deref().map(Vec::as_slice);
         let has_invalid = vm.is_some() && kept.iter().any(|&i| !is_valid_at(vm, i));
         let (options, nd_raw, fill, companion_valid) = if !has_invalid || field.values.is_float() {
@@ -499,6 +332,11 @@ pub fn export_cloud_las_laz_with_scalars(
         } else {
             let vname = format!("{out_name}_valid");
             check_las_name(&vname)?;
+            if !used_out_names.insert(vname.clone()) {
+                return Err(PccError::InvalidData(format!(
+                    "Generated companion field '{vname}' collides with an existing exported scalar field"
+                )));
+            }
             (0u8, [0u8; 8], Some(0), true)
         };
         vlr_data.extend_from_slice(&build_eb_record(
@@ -536,12 +374,19 @@ pub fn export_cloud_las_laz_with_scalars(
     } else {
         (max_half / 2_000_000_000.0).max(0.001)
     };
-    let bake_field = opts
-        .bake_rgb
-        .as_ref()
-        .and_then(|(n, cm, lo, hi)| cloud.scalar_fields.get(n).map(|f| (f, *cm, *lo, *hi)));
+    let bake_field = match &opts.bake_rgb {
+        Some((n, cm, lo, hi)) => {
+            let f = cloud.scalar_fields.get(n).ok_or_else(|| {
+                PccError::InvalidData(format!(
+                    "Cannot bake RGB: scalar field '{n}' not found on cloud"
+                ))
+            })?;
+            Some((f, *cm, *lo, *hi))
+        }
+        None => None,
+    };
     let need_rgb = cloud.has_rgb || bake_field.is_some();
-    let (ver, fmt_id, transforms, gps_src) = if let Some(m) = &cloud.las_roundtrip {
+    let (ver, fmt_id, transforms, attrs_src) = if let Some(m) = &cloud.las_roundtrip {
         let orig_has_color = las::point::Format::new(m.point_format_id)
             .map(|f| f.has_color)
             .unwrap_or(false);
@@ -559,9 +404,9 @@ pub fn export_cloud_las_laz_with_scalars(
             v,
             fid,
             t,
-            m.gps_time
+            m.point_attrs
                 .as_ref()
-                .filter(|g| g.len() == cloud.points.len()),
+                .filter(|a| a.returns.len() == cloud.points.len()),
         )
     } else {
         (
@@ -688,7 +533,7 @@ pub fn export_cloud_las_laz_with_scalars(
                     }
                 }
             }
-            let lpt = las::Point {
+            let mut lpt = las::Point {
                 x: origin.x + pt.pos[0] as f64,
                 y: origin.y + pt.pos[1] as f64,
                 z: origin.z + pt.pos[2] as f64,
@@ -702,10 +547,14 @@ pub fn export_cloud_las_laz_with_scalars(
                         (rgba[2] as u16) * 257,
                     )
                 }),
-                gps_time: write_gps.then(|| gps_src.map_or(0.0, |g| g[i])),
+                gps_time: write_gps.then_some(0.0),
+                nir: pf.has_nir.then_some(0),
                 extra_bytes: extra,
                 ..Default::default()
             };
+            if let Some(a) = attrs_src {
+                a.apply_to_point(i, &mut lpt, write_rgb && bake_field.is_none());
+            }
             writer.write_point(lpt)?;
         }
         writer.close()?;

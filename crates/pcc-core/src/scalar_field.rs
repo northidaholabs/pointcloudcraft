@@ -271,7 +271,8 @@ pub enum LasLayoutSlot {
     },
 }
 
-/// Source LAS header and per-point metadata retained for byte-identical LAS -> LAS round-trips.
+/// Source LAS header and per-point metadata retained for Extra Bytes LAS -> LAS round-trips.
+/// `point_attrs` is allocated only when the source file carries Extra Bytes VLRs (0 B/pt otherwise).
 #[derive(Debug, Clone)]
 pub struct LasRoundtripMeta {
     pub version: (u8, u8),
@@ -280,8 +281,8 @@ pub struct LasRoundtripMeta {
     pub transforms: [(f64, f64); 3],
     /// Exact original Extra Bytes descriptor order and 192-byte VLR records.
     pub extra_layout: Vec<LasLayoutSlot>,
-    /// Original per-point GPS time when the source point format carries GPS time.
-    pub gps_time: Option<Arc<Vec<f64>>>,
+    /// Original per-point LAS attributes when source had Extra Bytes descriptors.
+    pub point_attrs: Option<Arc<crate::LasPointAttrs>>,
 }
 
 impl LasRoundtripMeta {
@@ -291,10 +292,10 @@ impl LasRoundtripMeta {
             point_format_id: self.point_format_id,
             transforms: self.transforms,
             extra_layout: self.extra_layout.clone(),
-            gps_time: self
-                .gps_time
+            point_attrs: self
+                .point_attrs
                 .as_ref()
-                .map(|gt| Arc::new(indices.iter().map(|&i| gt[i]).collect())),
+                .map(|a| Arc::new(a.slice_by_indices(indices))),
         }
     }
 
