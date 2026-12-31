@@ -30,7 +30,7 @@ pub(crate) fn decode_landxml_bytes(bytes: &[u8]) -> Result<String> {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
-    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
         return Err(PccError::InvalidData(
             "LandXML UTF-16 payload has an odd byte length".into(),
         ));

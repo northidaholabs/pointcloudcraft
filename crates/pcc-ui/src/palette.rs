@@ -64,6 +64,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "filter:sor",
     "fit",
     "export dxf",
+    "export:ifc",
     "open dxf",
     "save workspace",
     "load workspace",
@@ -508,6 +509,8 @@ impl PccApp {
                 .fit_bounds(self.cloud.bounds.min_local, self.cloud.bounds.max_local);
         } else if c == "export dxf" {
             self.export_dxf_dialog();
+        } else if c == "export:ifc" || c == "export ifc" {
+            self.export_ifc_dialog();
         } else if !c.is_empty() {
             self.status_msg = format!("Unknown command: '{}'", c);
         }

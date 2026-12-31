@@ -4,6 +4,7 @@
 //! under the 600-line non-test ratchet across all v1.2 stacked PRs.
 
 use crate::panels::align_panel::AlignPanelState;
+use crate::panels::bim_export::BimExportState;
 use crate::panels::clearance_panel::{append_clearance_overlay_lines, ClearancePanelState};
 use crate::panels::corridor_panel::{append_corridor_overlay_lines, CorridorPanelState};
 use crate::panels::diff_panel::DiffPanelState;
@@ -26,6 +27,7 @@ pub(crate) struct SurveyEngineeringState {
     pub(crate) clearance: ClearancePanelState,
     pub(crate) raster: RasterPanelState,
     pub(crate) subsample: SubsamplePanelState,
+    pub(crate) bim_export: BimExportState,
 }
 
 impl SurveyEngineeringState {
@@ -36,6 +38,7 @@ impl SurveyEngineeringState {
             || self.corridor.has_bg_work()
             || self.clearance.has_bg_work()
             || self.raster.has_bg_work()
+            || self.bim_export.has_bg_work()
     }
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
@@ -63,6 +66,7 @@ impl PccApp {
         self.poll_corridor_bg();
         self.poll_clearance_bg();
         self.poll_raster_bg();
+        self.poll_bim_export_bg();
     }
 
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {

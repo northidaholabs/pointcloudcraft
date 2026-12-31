@@ -202,7 +202,7 @@ pub fn comma_delimiter_looks_like_decimal_comma(line: &str) -> bool {
         return false;
     }
     let tokens = split_ascii_line(line, AsciiDelimiter::Comma);
-    if tokens.len() < 6 || tokens.len() % 2 != 0 {
+    if tokens.len() < 6 || !tokens.len().is_multiple_of(2) {
         return false;
     }
     let mut large_even = false;

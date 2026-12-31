@@ -295,3 +295,12 @@ features:
     required_terms:
       - "\\.xyz|ASCII"
       - "column mapping|\\.pts|\\.csv"
+
+  - id: "ifc43_corridor_surface_export"
+    since: "unreleased"
+    marketing_surfaces:
+      - "bim/index.html"
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "IFC4X3_ADD2|IFC 4\\.3"
+      - "IfcMapConversion|IfcAlignment|IfcTriangulatedFaceSet"

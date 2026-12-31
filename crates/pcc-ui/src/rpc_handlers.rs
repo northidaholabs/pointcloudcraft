@@ -400,6 +400,7 @@ impl PccApp {
             "pcc.save_workspace" => self.handle_rpc_save_workspace(id, params),
             "pcc.load_workspace" => self.handle_rpc_load_workspace(id, params),
             "pcc.export_survey" => self.handle_rpc_export_survey(id, params),
+            "pcc.export_ifc" => self.handle_rpc_export_ifc(id, params),
             "pcc.load_gcp" => self.handle_rpc_load_gcp(id, params),
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),
