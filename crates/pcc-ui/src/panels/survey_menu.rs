@@ -111,6 +111,16 @@ impl PccApp {
                     self.survey.raster.show_window = true;
                     ui.close_menu();
                 }
+                if ui
+                    .button("BIM Reference Mesh / Deviation…")
+                    .on_hover_text(
+                        "Load .obj/.glb/.gltf or explicit-mesh .ifc, run Cloud-to-Mesh deviation, and export BCF 2.1/3.0 (.bcfzip)",
+                    )
+                    .clicked()
+                {
+                    self.survey.bim_mesh.show_window = true;
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui
                     .button("GCP Check-Shots…")

@@ -1,11 +1,12 @@
 //! Headless CLI subcommands for PR 2: `pcc volume` and `pcc diff`.
 
+use crate::bim_mesh_cmd::{run_mesh_diff_core, MeshDiffRequest};
 use clap::Args;
 use pcc_core::{
     compute_cloud_diff, compute_cloud_to_surface_diff, compute_earthwork_volume,
     parse_landxml_surface, parse_polygon_file, write_diff_report_csv, write_diff_report_json,
-    write_volume_boundary_dxf, write_volume_report_csv, write_volume_report_json, DiffMode,
-    DiffParams, PointCloud, VolumeBaseMode, VolumeParams,
+    write_volume_boundary_dxf, write_volume_report_csv, write_volume_report_json, BcfVersion,
+    DiffMode, DiffParams, PointCloud, VolumeBaseMode, VolumeParams,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -94,8 +95,17 @@ pub(crate) struct DiffArgs {
     /// Subject / Epoch 2 / as-built .las or .laz cloud
     pub(crate) cloud: PathBuf,
     /// Reference Epoch 1 (.las/.laz) or LandXML 1.2 design surface (.xml)
+    #[arg(long, conflicts_with = "mesh")]
+    pub(crate) reference: Option<PathBuf>,
+    /// Reference 3D mesh (.obj/.glb/.gltf or explicit-mesh .ifc) for signed Cloud-to-Mesh diff
+    #[arg(long, conflicts_with = "reference")]
+    pub(crate) mesh: Option<PathBuf>,
+    /// Optional BCF 2.1/3.0 (.bcfzip) output path when diffing against --mesh
     #[arg(long)]
-    pub(crate) reference: PathBuf,
+    pub(crate) bcf_out: Option<PathBuf>,
+    /// BCF version when --bcf-out is specified (2.1 or 3.0)
+    #[arg(long, default_value = "2.1")]
+    pub(crate) bcf_version: String,
     /// Deviation mode: c2c_dz (default), c2c_3d, or c2s_dz
     #[arg(long, default_value = "c2c_dz")]
     pub(crate) mode: String,
@@ -117,6 +127,34 @@ pub(crate) struct DiffArgs {
 }
 
 pub(crate) fn run_diff_cmd(args: DiffArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(mesh_path) = args.mesh.as_deref() {
+        let ver = BcfVersion::parse_loose(&args.bcf_version);
+        let (res, bcf_summary, receipt_path) = run_mesh_diff_core(&MeshDiffRequest {
+            cloud_path: &args.cloud,
+            mesh_path,
+            tolerance: args.tolerance,
+            max_dist: args.max_dist,
+            bcf_out: args.bcf_out.as_deref(),
+            bcf_version: ver,
+            out_json: args.out_json.as_deref(),
+            author: "PointCloudCraft",
+            max_topics: 50,
+        })?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "summary": res.summary,
+                "qa_flag_count": res.qa_flags.len(),
+                "bcf": bcf_summary,
+                "receipt_path": receipt_path.display().to_string(),
+            }))?
+        );
+        return Ok(());
+    }
+    let ref_path = args
+        .reference
+        .as_deref()
+        .ok_or("pcc diff requires either --reference <path> or --mesh <path>")?;
     let cloud = PointCloud::from_las_path(&args.cloud)?;
     let mode = match args.mode.to_ascii_lowercase().as_str() {
         "c2c_3d" | "3d" => DiffMode::CloudToCloud3d,
@@ -130,17 +168,16 @@ pub(crate) fn run_diff_cmd(args: DiffArgs) -> Result<(), Box<dyn std::error::Err
         max_distance: args.max_dist,
         ..Default::default()
     };
-    let ext = args
-        .reference
+    let ext = ref_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let res = if ext == "xml" {
-        let surf = parse_landxml_surface(&args.reference)?;
+        let surf = parse_landxml_surface(ref_path)?;
         compute_cloud_to_surface_diff(&cloud, &surf, &params)?
     } else {
-        let ref_cloud = PointCloud::from_las_path(&args.reference)?;
+        let ref_cloud = PointCloud::from_las_path(ref_path)?;
         compute_cloud_diff(&cloud, &ref_cloud, &params)?
     };
     if let Some(p) = &args.out_csv {

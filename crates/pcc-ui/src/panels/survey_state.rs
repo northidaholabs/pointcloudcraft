@@ -5,6 +5,7 @@
 
 use crate::panels::align_panel::AlignPanelState;
 use crate::panels::bim_export::BimExportState;
+use crate::panels::bim_mesh::{append_bim_mesh_overlay_lines, BimMeshState};
 use crate::panels::clearance_panel::{append_clearance_overlay_lines, ClearancePanelState};
 use crate::panels::corridor_panel::{append_corridor_overlay_lines, CorridorPanelState};
 use crate::panels::diff_panel::DiffPanelState;
@@ -28,6 +29,7 @@ pub(crate) struct SurveyEngineeringState {
     pub(crate) raster: RasterPanelState,
     pub(crate) subsample: SubsamplePanelState,
     pub(crate) bim_export: BimExportState,
+    pub(crate) bim_mesh: BimMeshState,
 }
 
 impl SurveyEngineeringState {
@@ -39,6 +41,7 @@ impl SurveyEngineeringState {
             || self.clearance.has_bg_work()
             || self.raster.has_bg_work()
             || self.bim_export.has_bg_work()
+            || self.bim_mesh.has_bg_work()
     }
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
@@ -48,6 +51,7 @@ impl SurveyEngineeringState {
         self.diff.reset_for_new_cloud();
         self.corridor.reset_for_new_cloud();
         self.clearance.reset_for_new_cloud();
+        self.bim_mesh.reset_for_new_cloud();
     }
 
     pub(crate) fn refresh_pair_pick_after_cloud_change(&mut self) {
@@ -67,6 +71,7 @@ impl PccApp {
         self.poll_clearance_bg();
         self.poll_raster_bg();
         self.poll_bim_export_bg();
+        self.poll_bim_mesh_bg();
     }
 
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {
@@ -81,6 +86,7 @@ impl PccApp {
         self.draw_raster_window(ctx);
         self.draw_subsample_window(ctx);
         self.draw_crop_segment_windows(ctx);
+        self.draw_bim_mesh_window(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {
@@ -98,11 +104,17 @@ impl PccApp {
             self.survey.corridor.active_station,
             self.survey.corridor.show_overlay,
         );
-        append_clearance_overlay_lines(
+        let with_clr = append_clearance_overlay_lines(
             with_corr,
             &self.cloud,
             self.survey.clearance.report.as_ref(),
             self.survey.clearance.show_overlay,
+        );
+        append_bim_mesh_overlay_lines(
+            with_clr,
+            &self.cloud,
+            self.survey.bim_mesh.mesh.as_ref(),
+            self.survey.bim_mesh.show_mesh_overlay,
         )
     }
 

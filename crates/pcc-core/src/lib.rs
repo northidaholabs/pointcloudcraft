@@ -6,6 +6,7 @@ pub mod ascii_io;
 pub mod ascii_parse;
 pub mod asprs_grid;
 pub mod audit;
+pub mod bcf_export;
 pub mod bev;
 pub mod bev_features;
 pub mod bug_redact;
@@ -36,6 +37,10 @@ pub mod inventory;
 pub mod landxml_read;
 pub mod license;
 pub mod measure;
+pub mod mesh;
+pub mod mesh_diff;
+pub mod mesh_io;
+mod mesh_io_ifc;
 pub mod multi_cloud;
 pub mod native_extract;
 pub mod native_vectorize;
@@ -88,6 +93,10 @@ pub use ascii_parse::{
 };
 pub use asprs_grid::{apply_asprs_grid_to_cloud, AsprsGrid};
 pub use audit::{audit_scan, ScanAudit};
+pub use bcf_export::{
+    bcf_topics_from_mesh_diff, bcf_topics_from_qa_queue, deterministic_uuid, export_bcfzip,
+    BcfCameraPose, BcfExportSummary, BcfTopicInput, BcfVersion,
+};
 pub use bev::{
     build_bev_scene, build_bev_scene_from_cloud, build_bev_scene_from_las_path,
     build_bev_scene_from_las_path_scaled, build_channels, build_channels_with_intensity_mask,
@@ -203,6 +212,16 @@ pub use measure::{
     pick_nearest_point_to_ray, pick_nearest_point_to_ray_ex, polygon_area_2d, DistanceMeasurement,
     DxfRayHit, PointMeasurement,
 };
+pub use mesh::{ClosestTriangleHit, MeshBvh, MeshElementMeta, MeshImportWarning, ReferenceMesh};
+pub use mesh_diff::{
+    compute_cloud_to_mesh_diff, MeshDiffParams, MeshDiffResult, MeshDiffSummary,
+    MeshElementDiffStats,
+};
+pub use mesh_io::{
+    load_glb_mesh, load_gltf_mesh, load_obj_mesh, load_reference_mesh, parse_glb_bytes,
+    parse_obj_str,
+};
+pub use mesh_io_ifc::{load_explicit_ifc_mesh, parse_explicit_ifc_str};
 pub use multi_cloud::{
     append_cloud_to_composite, ensure_first_tile_record, receipt_tile_inputs,
     supported_tile_extension, validate_append_cloud_paths, write_bytes_atomic, ReceiptTileInput,

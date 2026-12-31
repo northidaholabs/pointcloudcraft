@@ -1,5 +1,6 @@
 pub(crate) mod align_panel;
 pub(crate) mod bim_export;
+pub(crate) mod bim_mesh;
 mod chrome;
 pub(crate) mod clearance_panel;
 pub(crate) mod corridor_panel;

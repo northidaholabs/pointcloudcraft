@@ -2,6 +2,7 @@
 
 mod bim_cmd;
 mod bim_mcp;
+mod bim_mesh_cmd;
 mod bug_report;
 mod clearance_raster_cmd;
 mod cli;
@@ -824,10 +825,13 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 43);
+        assert_eq!(tools.len(), 46);
         assert!(tools.iter().any(|t| t["name"] == "pcc_crop_box"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_segment"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_ifc"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_load_mesh"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_diff_mesh"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_export_bcf"));
 
         let bad_path = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcc_inspect_cloud","arguments":{"path":123}}}"#,
