@@ -43,7 +43,7 @@ impl PccApp {
                     ui.close_menu();
                 }
                 if ui
-                    .button("Align (point pairs picking)...")
+                    .button("Align by Point Pairs...")
                     .on_hover_text(
                         "Pick matching points on a reference cloud and an aligned cloud, then apply Helmert registration",
                     )

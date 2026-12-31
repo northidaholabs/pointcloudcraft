@@ -47,7 +47,7 @@ impl PccApp {
         let status = self.survey.align.pair.status.clone();
         let complete = self.survey.align.pair.complete_pair_count();
 
-        egui::Window::new("Align (point pairs picking)")
+        egui::Window::new("Align by Point Pairs")
             .order(theme::DIALOG_ORDER)
             .open(&mut open)
             .collapsible(false)

@@ -7,7 +7,7 @@ All notable changes to PointCloudCraft are documented in this file.
 Follow-on tools in review: XYZ/ASCII import and point-pair picking.
 
 ### Added
-- **On-screen point-pair picking for registration (`Survey -> Align (point pairs picking)...`)**: choose an aligned cloud and a reference cloud, click matching points in the 3D view with snap to the nearest real point, edit or delete numbered pairs, watch live per-pair residuals and RMS, fix or allow scale, optionally lock Z rotation, apply the Helmert transform with undo, optionally refine with the existing point-to-plane ICP, save or load the same correspondences CSV the CLI uses, and export the 4x4 matrix.
+- **On-screen point-pair picking for registration (`Survey -> Align by Point Pairs...`)**: choose an aligned cloud and a reference cloud, click matching points in the 3D view with snap to the nearest real point, edit or delete numbered pairs, watch live per-pair residuals and RMS, fix or allow scale, optionally lock Z rotation, apply the Helmert transform with undo, optionally refine with the existing point-to-plane ICP, save or load the same correspondences CSV the CLI uses, and export the 4x4 matrix.
 
 ## [1.2.0] - 2026-12-31
 
