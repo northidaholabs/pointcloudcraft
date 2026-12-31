@@ -27,7 +27,7 @@ features:
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
-      - "Glass-Box QA"
+      - "QA Review Queue|Review queue"
       - "receipt\\.json"
       - "R12 DXF"
 

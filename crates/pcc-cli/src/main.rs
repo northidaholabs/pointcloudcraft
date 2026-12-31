@@ -82,7 +82,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 },
                 {
                     "name": "pcc_audit_scan",
-                    "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density, CRS warnings, UAV/mobile-LiDAR spec readiness) on a local .las/.laz file.",
+                    "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density and CRS warnings) on a local .las/.laz file.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -751,6 +751,18 @@ mod tests {
                 .as_str()
                 .unwrap_or("")
                 .contains("local-only by default")));
+        assert!(tools.iter().any(|t| {
+            t["name"] == "pcc_audit_scan"
+                && t["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("1-unit grid density, P10 density and CRS warnings")
+                && !t["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("spec readiness")
+        }));
         assert!(tools.iter().any(|t| t["name"] == "pcc_run_narrow_ai"
             && t["inputSchema"]["properties"]["force"]["type"] == "boolean"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_batch_submit"));

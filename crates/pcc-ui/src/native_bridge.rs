@@ -257,8 +257,7 @@ impl PccApp {
             "async": true,
             "out_dxf": out_dxf,
             "profile": profile.as_str(),
-            "loaded_in_viewport_on_complete": matches_open_cloud,
-            "disclaimer": "Drafting aid for licensed QA review — not a sealed survey."
+            "loaded_in_viewport_on_complete": matches_open_cloud
         }))
     }
 
@@ -585,6 +584,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(resp["result"]["ok"], true);
+        assert!(resp["result"].get("disclaimer").is_none());
         assert_eq!(resp["result"]["started"], true);
         assert_eq!(resp["result"]["async"], true);
         assert!(app.narrow_ai_rx.is_some());

@@ -1,7 +1,7 @@
 use crate::PccApp;
 use pcc_core::{
     validate_surface_output_path, write_contours_dxf, write_landxml_1_2, SurfaceParams,
-    SURFACE_DISCLAIMER, SURFACE_ERR_INVALID_CELL_SIZE, SURFACE_ERR_INVALID_CONTOUR_INTERVAL,
+    SURFACE_ERR_INVALID_CELL_SIZE, SURFACE_ERR_INVALID_CONTOUR_INTERVAL,
     SURFACE_ERR_INVALID_MAJOR_EVERY, SURFACE_ERR_INVALID_PERCENTILE,
 };
 use serde_json::{json, Value};
@@ -152,7 +152,6 @@ impl PccApp {
             "show_overlay": self.surface.show_overlay,
             "out_landxml": written_xml,
             "out_dxf": written_dxf,
-            "disclaimer": SURFACE_DISCLAIMER,
         }))
     }
 }
@@ -186,6 +185,7 @@ mod tests {
             .unwrap();
         assert!(resp.get("error").is_none(), "unexpected error: {}", resp);
         let res = &resp["result"];
+        assert!(res.get("disclaimer").is_none());
         assert!(res["node_count"].as_u64().unwrap() > 0);
         assert!(res["face_count"].as_u64().unwrap() > 0);
         assert!(res["contour_count"].as_u64().unwrap() > 0);
@@ -193,6 +193,12 @@ mod tests {
         assert!(app.surface.show_overlay);
         assert!(xml_path.is_file());
         assert!(dxf_path.is_file());
+        let xml = std::fs::read_to_string(&xml_path).unwrap();
+        let dxf = std::fs::read_to_string(&dxf_path).unwrap();
+        assert!(!xml.to_ascii_lowercase().contains("sealed survey"));
+        assert!(!dxf.to_ascii_lowercase().contains("sealed survey"));
+        assert!(!xml.to_ascii_lowercase().contains("drafting aid"));
+        assert!(!dxf.to_ascii_lowercase().contains("drafting aid"));
 
         drop(std::fs::remove_dir_all(&dir));
     }

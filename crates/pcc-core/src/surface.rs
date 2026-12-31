@@ -34,8 +34,6 @@ pub const SURFACE_ERR_EMPTY_SURFACE: &str =
 pub const SURFACE_ERR_EMPTY_CONTOURS: &str =
     "Cannot export contours DXF: surface contains no contour polylines";
 pub const SURFACE_ERR_INVALID_OUT_PATH: &str = "Invalid surface output path";
-pub const SURFACE_DISCLAIMER: &str =
-    "Drafting aid for licensed PLS review — not a sealed survey or certified DTM.";
 
 fn default_class_mask() -> u32 {
     u32::MAX
@@ -131,10 +129,7 @@ impl BareEarthSurface {
         if self.contours.is_empty() {
             return Err(PccError::InvalidData(SURFACE_ERR_EMPTY_CONTOURS.into()));
         }
-        let mut doc = DxfDocument {
-            header_comment: Some(SURFACE_DISCLAIMER.to_string()),
-            ..DxfDocument::default()
-        };
+        let mut doc = DxfDocument::default();
         for pl in &self.contours {
             if pl.vertices.len() < 2 {
                 continue;
@@ -839,6 +834,8 @@ mod tests {
 
         assert!(xml.contains("<LandXML"));
         assert!(xml.contains("version=\"1.2\""));
+        assert!(!xml.to_ascii_lowercase().contains("sealed survey"));
+        assert!(!xml.to_ascii_lowercase().contains("drafting aid"));
         let header_end = xml.find('>').unwrap();
         let landxml_start = xml.find("<LandXML").unwrap();
         let landxml_end = xml[landxml_start..].find('>').unwrap() + landxml_start;
@@ -1044,9 +1041,13 @@ mod tests {
         let out_dxf =
             std::env::temp_dir().join(format!("pcc_contours_rt_{}.dxf", std::process::id()));
         write_contours_dxf(&surface, &out_dxf).unwrap();
+        let dxf_raw = std::fs::read_to_string(&out_dxf).unwrap();
         let loaded = DxfDocument::from_dxf_path(&out_dxf).unwrap();
         drop(std::fs::remove_file(&out_dxf));
 
+        assert!(loaded.header_comment.is_none());
+        assert!(!dxf_raw.to_ascii_lowercase().contains("sealed survey"));
+        assert!(!dxf_raw.to_ascii_lowercase().contains("drafting aid"));
         assert_eq!(loaded.polylines.len(), surface.contours.len());
         assert!(loaded
             .polylines

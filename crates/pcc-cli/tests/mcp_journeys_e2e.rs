@@ -939,6 +939,7 @@ fn cli_export_laz_csv_geojson_and_mcp_export_survey_e2e() {
     );
     let summary: Value = serde_json::from_slice(&out.stdout).expect("laz summary json");
     assert_eq!(summary["exported"], true);
+    assert!(summary.get("disclaimer").is_none());
     assert_eq!(summary["format"], "laz");
     assert_eq!(summary["count"].as_u64(), Some(expected_pts as u64));
     let laz_receipt = pcc_core::receipt_path_for_export(&laz_out);
@@ -1360,6 +1361,7 @@ fn cli_gcp_check_computes_residuals_exports_reports_and_rejects_bad_paths() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: Value = serde_json::from_slice(&out.stdout).expect("parse gcp-check JSON");
+    assert!(report.get("disclaimer").is_none());
     assert_eq!(report["summary"]["count"], 2);
     assert_eq!(report["summary"]["matched"], 2);
     let mean_dz = report["summary"]["mean_dz"].as_f64().unwrap();
@@ -2075,6 +2077,7 @@ fn cli_surface_exports_landxml_and_dxf_and_rejects_bad_params() {
         String::from_utf8_lossy(&out.stderr)
     );
     let summary: Value = serde_json::from_slice(&out.stdout).expect("surface summary JSON");
+    assert!(summary.get("disclaimer").is_none());
     assert_eq!(summary["node_count"], 200);
     assert_eq!(summary["face_count"], 19 * 9 * 2);
     assert_eq!(summary["contour_count"], 3);
@@ -2084,9 +2087,13 @@ fn cli_surface_exports_landxml_and_dxf_and_rejects_bad_params() {
     assert!(xml.contains("<Surface name=\"PCC_DTM\">"));
     assert!(xml.contains("<P id=\"1\">"));
     assert!(xml.contains("<F>"));
+    assert!(!xml.to_ascii_lowercase().contains("sealed survey"));
+    assert!(!xml.to_ascii_lowercase().contains("drafting aid"));
     let dxf = std::fs::read_to_string(&out_dxf).expect("read DXF");
     assert!(dxf.contains("CONTOUR_MAJOR"));
     assert!(dxf.contains("CONTOUR_MINOR"));
+    assert!(!dxf.to_ascii_lowercase().contains("sealed survey"));
+    assert!(!dxf.to_ascii_lowercase().contains("drafting aid"));
 
     // Invalid cell_size / zero contour_interval / mismatched extension must fail cleanly.
     let bad_cell = Command::new(pcc_bin())

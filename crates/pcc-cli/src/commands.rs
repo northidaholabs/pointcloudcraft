@@ -6,7 +6,7 @@ use pcc_core::{
     write_contours_dxf, write_export_receipt_with_meta, write_landxml_1_2, AdaptOutcome,
     AdaptRequest, BatchItemState, CsvCoordOrder, DxfDocument, ExportReceiptMeta, NarrowAiConfig,
     NarrowAiTarget, NarrowAiWorkflow, PointCloud, ProcessedInventory, QaQueue, SensorProfile,
-    SurfaceParams, SurveyExportFormat, DEFAULT_INCLUDE_POLYLINE_VERTICES, SURFACE_DISCLAIMER,
+    SurfaceParams, SurveyExportFormat, DEFAULT_INCLUDE_POLYLINE_VERTICES,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -245,8 +245,7 @@ pub(crate) fn run_headless_extract_native_mcp(
         "polyline_count": res.summary.polyline_count,
         "point_count": res.summary.point_count,
         "qa_flag_count": res.summary.qa_flag_count,
-        "classified_points": res.summary.classified_points,
-        "disclaimer": "Drafting aid for licensed QA review — not a sealed survey."
+        "classified_points": res.summary.classified_points
     }))
 }
 
@@ -465,8 +464,7 @@ pub(crate) fn run_export_cmd(args: ExportArgs) -> Result<(), Box<dyn std::error:
             "path": out_path,
             "receipt_path": receipt_path,
             "output_sha256": receipt.output_sha256,
-            "count": count,
-            "disclaimer": "Drafting aid for licensed PLS review — not a sealed survey."
+            "count": count
         }))?
     );
     Ok(())
@@ -539,7 +537,6 @@ pub(crate) fn run_surface_cmd(args: SurfaceArgs) -> Result<(), Box<dyn std::erro
             "z_max": summary.z_max,
             "out_landxml": out_xml.map(|p| p.display().to_string()),
             "out_dxf": out_dxf.map(|p| p.display().to_string()),
-            "disclaimer": SURFACE_DISCLAIMER,
         }))?
     );
     Ok(())
