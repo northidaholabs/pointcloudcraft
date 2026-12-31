@@ -615,6 +615,7 @@ impl PccApp {
         self.qa_queue.flags = prev.qa_flags;
         self.feature_reviews = prev.feature_reviews;
         self.active_feature_id = prev.active_feature_id;
+        self.enforce_app_undo_budget();
         self.refresh_lines();
         self.status_msg = "Undo applied".into();
         true
@@ -651,6 +652,7 @@ impl PccApp {
         self.qa_queue.flags = next.qa_flags;
         self.feature_reviews = next.feature_reviews;
         self.active_feature_id = next.active_feature_id;
+        self.enforce_app_undo_budget();
         self.refresh_lines();
         self.status_msg = "Redo applied".into();
         true

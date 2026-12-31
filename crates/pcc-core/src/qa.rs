@@ -224,6 +224,16 @@ pub struct Receipt {
     pub gcp_summary: Option<crate::GcpSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<crate::RegistrationProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_scale: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_offset: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_grid_preserved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_case_f32_error_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Stream a file into SHA-256 without loading multi-GB point clouds into RAM.
@@ -422,6 +432,11 @@ impl Receipt {
             overlay_sha256: None,
             gcp_summary: None,
             registration: cloud.registration.clone(),
+            merge_scale: None,
+            merge_offset: None,
+            exact_grid_preserved: None,
+            worst_case_f32_error_m: None,
+            warnings: Vec::new(),
         })
     }
 

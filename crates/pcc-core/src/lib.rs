@@ -51,6 +51,8 @@ pub mod nilabs_extract;
 pub mod nilm;
 pub mod qa;
 pub mod raster;
+pub mod scene;
+pub mod scene_merge_io;
 pub mod section;
 pub mod segment;
 pub mod sensor_profile;
@@ -63,6 +65,7 @@ pub mod surface_io;
 pub mod template_step;
 pub mod topo_head;
 pub mod tzf;
+pub mod undo_budget;
 pub mod units;
 pub mod volume;
 mod volume_io;
@@ -261,6 +264,16 @@ pub use qa::{sha256_file, ExportParameters, QaDecision, QaFlag, QaQueue, QaStatu
 pub use raster::{
     export_geotiff_raster, RasterParams, RasterProduct, RasterSummary, MAX_RASTER_PIXELS,
 };
+pub use scene::{
+    f32_worst_case_error_m, merge_clouds, parse_matrix4x4_file, parse_matrix4x4_json,
+    parse_matrix4x4_str, transform_cloud, validate_affine_matrix4x4, validate_cloud_name,
+    MergeOptions, MergeResult, SceneCloud, SceneCloudSummary, SceneTree, TransformOptions,
+    TransformResult, AFFINE_EPS, MAX_MERGE_HALF_EXTENT_M, MAX_SCENE_CLOUDS,
+};
+pub use scene_merge_io::{
+    stream_merge_las_files, write_transformed_las_laz, StreamMergeOptions, StreamMergeReport,
+    MAX_STREAM_LAS_SCALE_M,
+};
 pub use section::{normalize_azimuth_deg, SectionAlignment};
 pub use segment::{
     crop_cloud_by_aabb, crop_cloud_by_box, mask_oriented_box, mask_screen_polygon,
@@ -310,6 +323,11 @@ pub use topo_head::{
 pub use tzf::{
     build_point_cloud_from_world_points, decode_tzf_points_world, load_tzf_bytes, load_tzf_path,
     tzf_crs_info, TZF_CRS_LABEL,
+};
+pub use undo_budget::{
+    default_undo_budget_bytes, detect_host_ram_bytes, enforce_tier2_undo_budget,
+    point_buffer_bytes, unique_retained_bytes, UndoBudgetReport, ENV_UNDO_BUDGET_MB,
+    UNDO_BUDGET_MAX_BYTES, UNDO_BUDGET_MIN_BYTES,
 };
 pub use units::{
     convert_scale_factor, parse_linear_unit, try_scale_dxf_document, validate_crs_label,

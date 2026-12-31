@@ -1,6 +1,6 @@
 use crate::{
     bim_cmd, bim_mesh_cmd, bug_report, clearance_raster_cmd, commands, corridor_cmd, crop_cmd,
-    gcp_cmd, ground_align_cmd, subsample_cmd, volume_diff_cmd,
+    gcp_cmd, ground_align_cmd, scene_cmd, subsample_cmd, volume_diff_cmd,
 };
 use clap::{Parser, Subcommand};
 use pcc_core::{
@@ -132,6 +132,10 @@ enum Commands {
     Crop(crop_cmd::CropArgs),
     /// Segment a cloud by a polygon file and write a new LAS/LAZ
     Segment(crop_cmd::SegmentArgs),
+    /// Stream-merge two or more LAS/LAZ files directly in f64 world space
+    Merge(scene_cmd::MergeArgs),
+    /// Apply a validated 4x4 f64 affine transform matrix and write a new LAS/LAZ
+    Transform(scene_cmd::TransformArgs),
     /// Build a redacted pcc.bug_report.v1 bundle (local-only by default; --submit opts in to HTTPS intake)
     #[command(visible_alias = "bug-report")]
     ReportBug(bug_report::ReportBugArgs),
@@ -209,6 +213,8 @@ pub(crate) fn run(
         Commands::ExportBcf(args) => bim_mesh_cmd::run_export_bcf_cmd(args)?,
         Commands::Crop(args) => crop_cmd::run_crop_cmd(args)?,
         Commands::Segment(args) => crop_cmd::run_segment_cmd(args)?,
+        Commands::Merge(args) => scene_cmd::run_merge_cmd(args)?,
+        Commands::Transform(args) => scene_cmd::run_transform_cmd(args)?,
         Commands::ReportBug(args) => bug_report::run_report_bug_cmd(args)?,
         Commands::Mcp => run_mcp_stdio()?,
     }

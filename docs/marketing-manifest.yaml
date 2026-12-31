@@ -313,3 +313,11 @@ features:
     required_terms:
       - "BCF|\\.bcfzip"
       - "cloud-to-mesh|Cloud-to-Mesh|reference mesh"
+
+  - id: "scene_tree_merge_transform"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Scene Tree|multi-cloud"
+      - "merge|transform"
