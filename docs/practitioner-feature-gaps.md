@@ -18,6 +18,7 @@ Observations logged while running, reviewing, and filming real surveyor workflow
 | 1-click `Ground+Road` (`2, 11`) class isolation preset in top bar & palette | Isolate pavement markings and curb lines without opening the `Classes` menu | Merged (PR #56) |
 | DXF overlay + click-to-measure inside 2D Cross-Section pane | Snap directly to DXF curb/breakline piercings or cloud points inside the vertical slice for instant ΔZ / grade% checks | Merged (PR #57) |
 | Segment and crop box extract to a new scene cloud | Isolate a fence, screen polygon, selection, or oriented box as its own cloud, then export LAS/LAZ with attributes preserved | Merged (PR #95) |
+| XYZ / ASCII text import (`.xyz`, `.txt`, `.csv`, `.asc`, `.pts`) with column mapping | Open survey XYZ, PTS, and CSV clouds without converting to LAS first | Unreleased |
 
 ## Open Ranked Gaps
 

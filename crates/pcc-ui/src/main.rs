@@ -26,7 +26,6 @@ mod theme;
 mod viewport;
 mod workspace;
 mod x9_bridge;
-
 use adapt_bridge::LocalAdaptState;
 use ai_bridge::{CloudOtpEvent, ExternalAgentActivity, NarrowAiWorkerEvent};
 use control_server::{spawn_control_server, ControlEnvelope};
@@ -752,6 +751,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         last_camera_interaction: None,
         fps_ema: 60.0,
     };
+    app.file_dialogs.skip_ascii_mapping_dialog = true;
     app.init_startup_lines(startup_pending);
     app
 }

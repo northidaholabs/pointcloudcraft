@@ -66,6 +66,7 @@ impl PccApp {
     }
 
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {
+        self.draw_ascii_mapping_dialog(ctx);
         self.draw_ground_classify_window(ctx);
         self.draw_align_window(ctx);
         self.draw_pair_pick_window(ctx);

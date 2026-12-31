@@ -74,21 +74,21 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                     "tools": [
                 {
                     "name": "pcc_inspect_cloud",
-                    "description": "Headlessly inspect a local .las/.laz point cloud (or synthetic demo corridor if path omitted) and return CRS, f64 bounds, point count, and ASPRS class counts.",
+                    "description": "Headlessly inspect a local point cloud (.las/.laz/.e57/.xyz/.txt/.csv/.asc/.pts, or synthetic demo corridor if path omitted) and return CRS, f64 bounds, point count, and ASPRS class counts.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
+                            "path": { "type": "string", "description": "Optional path to local .las/.laz/.e57/.xyz/.txt/.csv/.asc/.pts file" }
                         }
                     }
                 },
                 {
                     "name": "pcc_audit_scan",
-                    "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density and CRS warnings) on a local .las/.laz file.",
+                    "description": "Run a deterministic pre-drafting quality audit (1-unit grid density, P10 density and CRS warnings) on a local .las/.laz/.e57/.xyz/.txt/.csv/.asc/.pts file.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Optional path to local .las/.laz file" }
+                            "path": { "type": "string", "description": "Optional path to local .las/.laz/.e57/.xyz/.txt/.csv/.asc/.pts file" }
                         }
                     }
                 },
@@ -104,7 +104,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 },
                 {
                     "name": "pcc_live_open",
-                    "description": "Open a local .las/.laz file (or demo:true) in the live PointCloudCraft desktop window.",
+                    "description": "Open a local .las/.laz/.e57/.xyz/.txt/.csv/.asc/.pts file (or demo:true) in the live PointCloudCraft desktop window.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -115,7 +115,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 },
                 {
                     "name": "pcc_append_clouds",
-                    "description": "Append one or more .las/.laz/.ply/.tzf point cloud tiles into the live composite cloud in shared f64 origin_world coordinates.",
+                    "description": "Append one or more .las/.laz/.ply/.tzf/.xyz/.txt/.csv/.asc/.pts point cloud tiles into the live composite cloud in shared f64 origin_world coordinates.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["paths"],

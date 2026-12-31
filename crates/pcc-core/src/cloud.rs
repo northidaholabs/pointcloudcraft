@@ -267,6 +267,9 @@ impl PointCloud {
         {
             return crate::e57_io::load_e57_path(path, cancel);
         }
+        if crate::ascii_parse::is_ascii_cloud_path(path) {
+            return crate::ascii_io::load_ascii_path(path, cancel);
+        }
         let meta_before = std::fs::metadata(path)?;
         if !meta_before.is_file() {
             return Err(PccError::InvalidData(format!(
@@ -626,6 +629,10 @@ impl PointCloud {
             .is_some_and(|e| e.eq_ignore_ascii_case("e57"))
         {
             crate::e57_io::stream_from_e57_path(path, cancel, tx);
+            return;
+        }
+        if crate::ascii_parse::is_ascii_cloud_path(path) {
+            crate::ascii_io::stream_from_ascii_path(path, cancel, tx);
             return;
         }
         let meta_before = match std::fs::metadata(path) {

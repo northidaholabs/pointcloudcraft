@@ -75,6 +75,10 @@ impl PccApp {
         if self.try_open_copc_streaming(&path) {
             return;
         }
+        if pcc_core::is_ascii_cloud_path(&path) && !self.file_dialogs.skip_ascii_mapping_dialog {
+            self.open_ascii_mapping_dialog(path);
+            return;
+        }
         let label = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -433,10 +437,11 @@ impl PccApp {
                 std::thread::spawn(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter(
-                            "Point Cloud (.laz, .las, .tzf, .ply, .e57)",
+                            "Point Cloud (.las, .laz, .ply, .tzf, .e57, .xyz, .txt, .csv, .asc, .pts)",
                             &[
-                                "laz", "las", "tzf", "ply", "e57", "LAZ", "LAS", "TZF", "PLY",
-                                "E57",
+                                "las", "laz", "ply", "tzf", "e57", "xyz", "txt", "csv", "asc",
+                                "pts", "LAS", "LAZ", "PLY", "TZF", "E57", "XYZ", "TXT", "CSV",
+                                "ASC", "PTS",
                             ],
                         )
                         .pick_file();
@@ -460,9 +465,10 @@ impl PccApp {
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
                 .add_filter(
-                    "Point Clouds (.laz, .las, .tzf, .ply, .e57)",
+                    "Point Clouds (.las, .laz, .ply, .tzf, .e57, .xyz, .txt, .csv, .asc, .pts)",
                     &[
-                        "las", "laz", "tzf", "ply", "e57", "LAS", "LAZ", "TZF", "PLY", "E57",
+                        "las", "laz", "ply", "tzf", "e57", "xyz", "txt", "csv", "asc", "pts",
+                        "LAS", "LAZ", "PLY", "TZF", "E57", "XYZ", "TXT", "CSV", "ASC", "PTS",
                     ],
                 )
                 .pick_files();
@@ -789,7 +795,7 @@ mod tests {
 
         let first = dir.join("first.ply");
         let tile_b = dir.join("tile_b.ply");
-        let bad_ext = dir.join("notes.txt");
+        let bad_ext = dir.join("notes.md");
         write_ply(&first, 500_000.0, 5);
         write_ply(&tile_b, 500_100.0, 7);
         std::fs::write(&bad_ext, "not a cloud").expect("write txt");

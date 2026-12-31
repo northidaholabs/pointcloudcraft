@@ -15,7 +15,7 @@ pub const ERR_APPEND_CONTROL_CHAR: &str = "Invalid tile path: control characters
 pub const ERR_APPEND_SYMLINK: &str = "Refusing to append point cloud through a symlink";
 pub const ERR_APPEND_NOT_FILE: &str = "Tile path is not a regular file";
 pub const ERR_APPEND_UNSUPPORTED_EXT: &str =
-    "Unsupported tile extension (expected .las, .laz, .ply, or .tzf)";
+    "Unsupported tile extension (expected .las, .laz, .ply, .tzf, .xyz, .txt, .csv, .asc, or .pts)";
 pub const ERR_APPEND_NON_FINITE: &str =
     "Cannot append point cloud with non-finite coordinates or origin";
 pub const ERR_APPEND_CRS_MISMATCH: &str = "Cannot append point cloud: CRS or linear units mismatch";
@@ -63,6 +63,7 @@ pub fn supported_tile_extension(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("laz")
                 || ext.eq_ignore_ascii_case("ply")
                 || ext.eq_ignore_ascii_case("tzf")
+                || crate::ascii_parse::is_ascii_cloud_path(path)
         })
 }
 
@@ -685,7 +686,7 @@ mod tests {
         let err = validate_append_cloud_paths(&["/tmp/bad\nfile.laz".into()]).unwrap_err();
         assert!(err.to_string().contains(ERR_APPEND_CONTROL_CHAR));
 
-        let err = validate_append_cloud_paths(&["/tmp/not_a_cloud.txt".into()]).unwrap_err();
+        let err = validate_append_cloud_paths(&["/tmp/not_a_cloud.md".into()]).unwrap_err();
         assert!(err.to_string().contains(ERR_APPEND_UNSUPPORTED_EXT));
 
         let missing = std::env::temp_dir().join("pcc_definitely_missing_tile_12345.laz");
