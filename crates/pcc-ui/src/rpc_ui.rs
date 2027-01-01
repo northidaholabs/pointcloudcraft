@@ -6,6 +6,7 @@ use pcc_core::{validate_screenshot_path, QaStatus};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Extract and validate the destination PNG path from `pcc.screenshot` params,
 /// accepting either canonical `"path"` or legacy `"out"`.
@@ -300,6 +301,43 @@ impl PccApp {
             "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
             "window_size": self.window_size,
         }))
+    }
+
+    pub(crate) fn poll_rpc_screenshot(&mut self, ctx: &egui::Context) {
+        if self.rpc_screenshot_reply.is_none() {
+            return;
+        }
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+        });
+        if let Some(img) = captured {
+            if let Some((id, out_path, _, reply_tx)) = self.rpc_screenshot_reply.take() {
+                let w = img.size[0] as u32;
+                let h = img.size[1] as u32;
+                let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let resp = match write_rgba_png_file(&out_path, w, h, raw) {
+                    Ok(bytes) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "path": out_path.display().to_string(),
+                            "width": w,
+                            "height": h,
+                            "bytes": bytes
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": e }
+                    }),
+                };
+                drop(reply_tx.send(resp));
+            }
+        }
     }
 
     pub(crate) fn expire_stale_rpc_screenshot(&mut self, timeout: std::time::Duration) {

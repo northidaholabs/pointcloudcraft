@@ -237,6 +237,7 @@ impl PccApp {
                             self.refresh_lines();
                         }
                     });
+                    self.draw_settings_menu(ui);
                     let hidden_populated = self
                         .class_counts
                         .iter()
