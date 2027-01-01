@@ -7,6 +7,7 @@ mod export_actions;
 mod file_actions;
 mod inventory_bridge;
 mod loaders;
+mod model_update_banner;
 mod native_bridge;
 mod palette;
 mod panels;
@@ -130,6 +131,7 @@ struct PccApp {
     narrow_ai_health_rx: Option<Receiver<EngineHealth>>,
     local_adapt: LocalAdaptState,
     native_ai: native_bridge::NativeAiState,
+    model_update: model_update_banner::ModelUpdateBannerState,
     x9_scanner: x9_bridge::X9ScannerState,
     gcp: panels::gcp_panel::GcpPanelState,
     surface: panels::surface_panel::SurfaceState,
@@ -319,6 +321,7 @@ impl PccApp {
             narrow_ai_health_rx: None,
             local_adapt: LocalAdaptState::default(),
             native_ai: native_bridge::NativeAiState::detect(),
+            model_update: model_update_banner::ModelUpdateBannerState::default(),
             x9_scanner: x9_bridge::X9ScannerState::default(),
             gcp: panels::gcp_panel::GcpPanelState::default(),
             surface: panels::surface_panel::SurfaceState::default(),
@@ -421,6 +424,7 @@ impl eframe::App for PccApp {
         self.poll_background_narrow_ai();
         self.poll_background_adapt();
         self.poll_native_ai();
+        self.poll_model_update_status();
         self.poll_x9_scanner();
         self.poll_survey_engineering();
         self.poll_update_check();
@@ -515,6 +519,9 @@ impl eframe::App for PccApp {
         // Modern Top HUD Bar: Brand + Workflow Stepper + Rerun-style Panel Toggles
         self.draw_top_bar(ctx);
         self.draw_update_banner(ctx);
+
+        // nilabs model update and renewal banner (reads a local status file only)
+        self.draw_model_update_banner(ctx);
 
         // Bottom Status Bar
         self.draw_status_bar(ctx);
@@ -670,6 +677,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         narrow_ai_health_rx: None,
         local_adapt: LocalAdaptState::default(),
         native_ai: native_bridge::NativeAiState::default(),
+        model_update: model_update_banner::ModelUpdateBannerState::default(),
         x9_scanner: x9_bridge::X9ScannerState::default(),
         gcp: panels::gcp_panel::GcpPanelState::default(),
         surface: panels::surface_panel::SurfaceState::default(),

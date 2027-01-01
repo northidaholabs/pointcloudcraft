@@ -45,6 +45,11 @@ Agents and users can report bugs via `pcc report-bug` (alias `pcc bug-report`), 
 
 ## Update Checks
 On desktop startup, PointCloudCraft performs at most one non-blocking HTTPS GET per launch and per 24 hours to the GitHub Releases `latest` endpoint for `northidaholabs/pointcloudcraft` (3s timeout, no retries, silent when offline). It sends only `User-Agent: PointCloudCraft/<version>` and `Accept: application/vnd.github+json` with no telemetry. Drafts and prereleases are ignored. When a newer stable release exists, a dismissible banner offers `Open release page` (no silent download or self-replace), `Skip this version`, and `winget upgrade NorthIdahoLabs.PointCloudCraft` on WinGet installs. Turn checks off via `Settings -> Check for updates`, `PCC_NO_UPDATE_CHECK=1`, `--offline`, or `PCC_OFFLINE=1` / `PCC_AIRGAP=1` / `PCC_AIR_GAPPED=1`. Update checks are always off in `pcc` CLI and `pcc mcp` headless runs.
+## Model Updates
+
+PointCloudCraft makes no network call for model updates. On launch, and every hour while it runs, it reads `update-status.json` from the nilabs config folder (`~/.config/nilabs/`, or next to `NILABS_CONFIG`). nilabs writes that file when you run `nilabs update --check` or turn on the daily check.
+
+When a newer model is available, a small banner says "New model available (vX)." with an Update button. Update runs `nilabs update`, shows progress and the result, and reloads the installed model. When model updates end within 30 days, the banner shows the date and a Renew link that opens the renewal page in your browser. If the status file is missing, no banner shows. Dismiss hides the banner for that model version only.
 
 ## License
 `PointCloudCraft` (`pcc-core`, `pcc-render`, `pcc-ui`, `pcc-cli`) is licensed under the **Apache-2.0 License**. North Idaho Labs' trained AI model weights and local inference engine are proprietary and licensed separately.

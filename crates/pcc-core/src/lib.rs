@@ -45,6 +45,7 @@ pub mod mesh;
 pub mod mesh_diff;
 pub mod mesh_io;
 mod mesh_io_ifc;
+pub mod model_update_status;
 pub mod multi_cloud;
 pub mod native_extract;
 pub mod native_vectorize;
