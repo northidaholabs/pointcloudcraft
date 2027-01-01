@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: NorthIdahoLabs.PointCloudCraft
 PackageVersion: 1.4.1
 InstallerType: zip
@@ -21,4 +22,4 @@ Installers:
     InstallerUrl: https://github.com/northidaholabs/pointcloudcraft/releases/download/v1.4.1/pointcloudcraft-v1.4.1-windows-x86_64.zip
     InstallerSha256: B8C0CF687FDDE83F93BC0CA20187A619B57108663998DD30FBEAADB70B98D78F
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
