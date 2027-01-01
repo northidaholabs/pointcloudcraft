@@ -302,6 +302,7 @@ struct ColAccum {
     kind: ColKind,
     mask: Vec<u8>,
     any_invalid: bool,
+    widened_lossy_f64: bool,
     count: usize,
 }
 
@@ -320,6 +321,7 @@ impl ColAccum {
             },
             mask: Vec::new(),
             any_invalid: false,
+            widened_lossy_f64: false,
             count: 0,
         }
     }
@@ -360,6 +362,9 @@ impl ColAccum {
                     }
                 } else if let Ok(fv) = parse_ascii_f64(trimmed, decimal_comma) {
                     if fv.is_finite() {
+                        if vals.iter().any(|&u| u > (1u64 << 53)) {
+                            self.widened_lossy_f64 = true;
+                        }
                         let mut out: Vec<f64> = vals.iter().map(|&u| u as f64).collect();
                         out.push(fv);
                         self.kind = ColKind::F64(out);
@@ -380,6 +385,9 @@ impl ColAccum {
                     true
                 } else if let Ok(fv) = parse_ascii_f64(trimmed, decimal_comma) {
                     if fv.is_finite() {
+                        if vals.iter().any(|&i| i.unsigned_abs() > (1u64 << 53)) {
+                            self.widened_lossy_f64 = true;
+                        }
                         let mut out: Vec<f64> = vals.iter().map(|&i| i as f64).collect();
                         out.push(fv);
                         self.kind = ColKind::F64(out);
@@ -584,6 +592,9 @@ pub fn load_ascii_scalar_fields_with_mapping(
             warnings.push(format!(
                 "malformed_scalar_value_masked: {name} ({bad} row(s))"
             ));
+        }
+        if acc.widened_lossy_f64 {
+            warnings.push(format!("scalar_type_widened_to_f64: {name}"));
         }
         let (sv, vm) = acc.into_parts(&name);
         out.insert(

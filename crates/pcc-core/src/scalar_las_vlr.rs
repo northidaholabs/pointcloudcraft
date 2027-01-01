@@ -11,6 +11,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) const EXTRA_BYTES_REC_LEN: usize = 192;
+pub(crate) const PCC_VALID_MASK_DESC: &[u8] = b"pcc:valid_mask";
+
+fn is_pcc_valid_desc(rec: &[u8]) -> bool {
+    if rec.len() < 160 + PCC_VALID_MASK_DESC.len() {
+        return false;
+    }
+    let tail = &rec[160..];
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    &tail[..end] == PCC_VALID_MASK_DESC
+}
 
 /// Parsed LAS 1.4 Extra Bytes VLR descriptor (192 bytes per dimension).
 #[derive(Debug, Clone)]
@@ -26,6 +36,7 @@ pub struct LasExtraByteDesc {
     pub raw_record: Vec<u8>,
     pub channel: Option<u8>,
     pub emit_vlr: bool,
+    pub pcc_valid_companion: bool,
 }
 
 /// Per-point LAS record attributes preserved for byte-identical Extra Bytes LAS -> LAS round-trips.
@@ -38,12 +49,16 @@ pub struct LasPointAttrs {
     /// bit4=withheld, bit5=overlap, bits6..8=scanner_channel.
     pub flags: Vec<u8>,
     pub intensity: Vec<u16>,
+    /// Post-load normalized intensity stored in `CloudPointGpu` to detect subsequent edits.
+    pub loaded_norm_intensity: Vec<u16>,
     pub scan_angle: Vec<f32>,
     pub user_data: Vec<u8>,
     pub point_source_id: Vec<u16>,
     pub gps_time: Option<Vec<f64>>,
     pub nir: Option<Vec<u16>>,
     pub color16: Option<Vec<[u16; 3]>>,
+    /// Post-load 8-bit RGB stored in `CloudPointGpu` to detect subsequent recolors.
+    pub loaded_rgb8: Option<Vec<[u8; 3]>>,
 }
 
 impl LasPointAttrs {
@@ -52,12 +67,14 @@ impl LasPointAttrs {
             returns: Vec::with_capacity(cap),
             flags: Vec::with_capacity(cap),
             intensity: Vec::with_capacity(cap),
+            loaded_norm_intensity: Vec::new(),
             scan_angle: Vec::with_capacity(cap),
             user_data: Vec::with_capacity(cap),
             point_source_id: Vec::with_capacity(cap),
             gps_time: has_gps.then(|| Vec::with_capacity(cap)),
             nir: has_nir.then(|| Vec::with_capacity(cap)),
             color16: has_color.then(|| Vec::with_capacity(cap)),
+            loaded_rgb8: None,
         }
     }
 
@@ -101,7 +118,16 @@ impl LasPointAttrs {
         }
     }
 
-    pub fn apply_to_point(&self, i: usize, lpt: &mut las::Point, restore_color: bool) {
+    /// Apply preserved per-point attributes; restore load-time `intensity` / `color16` only when
+    /// the point's in-memory normalized intensity / 8-bit RGB still match the loaded snapshot.
+    pub fn apply_to_point(
+        &self,
+        i: usize,
+        lpt: &mut las::Point,
+        restore_color: bool,
+        pt_rgba: [u8; 4],
+        pt_norm_intensity: u16,
+    ) {
         let ret = self.returns[i];
         lpt.return_number = ret & 0x0F;
         lpt.number_of_returns = (ret >> 4) & 0x0F;
@@ -117,7 +143,13 @@ impl LasPointAttrs {
         lpt.is_withheld = (fl & 0x10) != 0;
         lpt.is_overlap = (fl & 0x20) != 0;
         lpt.scanner_channel = (fl >> 6) & 0x03;
-        lpt.intensity = self.intensity[i];
+        let intensity_unchanged = self
+            .loaded_norm_intensity
+            .get(i)
+            .is_some_and(|&prev| prev == pt_norm_intensity);
+        if intensity_unchanged {
+            lpt.intensity = self.intensity[i];
+        }
         lpt.scan_angle = self.scan_angle[i];
         lpt.user_data = self.user_data[i];
         lpt.point_source_id = self.point_source_id[i];
@@ -128,9 +160,16 @@ impl LasPointAttrs {
             lpt.nir = Some(nir[i]);
         }
         if restore_color {
-            if let Some(c16) = &self.color16 {
-                let c = c16[i];
-                lpt.color = Some(las::Color::new(c[0], c[1], c[2]));
+            let color_unchanged = self
+                .loaded_rgb8
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .is_some_and(|&prev| prev == [pt_rgba[0], pt_rgba[1], pt_rgba[2]]);
+            if color_unchanged {
+                if let Some(c16) = &self.color16 {
+                    let c = c16[i];
+                    lpt.color = Some(las::Color::new(c[0], c[1], c[2]));
+                }
             }
         }
     }
@@ -140,6 +179,14 @@ impl LasPointAttrs {
             returns: indices.iter().map(|&i| self.returns[i]).collect(),
             flags: indices.iter().map(|&i| self.flags[i]).collect(),
             intensity: indices.iter().map(|&i| self.intensity[i]).collect(),
+            loaded_norm_intensity: if self.loaded_norm_intensity.is_empty() {
+                Vec::new()
+            } else {
+                indices
+                    .iter()
+                    .map(|&i| self.loaded_norm_intensity[i])
+                    .collect()
+            },
             scan_angle: indices.iter().map(|&i| self.scan_angle[i]).collect(),
             user_data: indices.iter().map(|&i| self.user_data[i]).collect(),
             point_source_id: indices.iter().map(|&i| self.point_source_id[i]).collect(),
@@ -153,6 +200,10 @@ impl LasPointAttrs {
                 .map(|v| indices.iter().map(|&i| v[i]).collect()),
             color16: self
                 .color16
+                .as_ref()
+                .map(|v| indices.iter().map(|&i| v[i]).collect()),
+            loaded_rgb8: self
+                .loaded_rgb8
                 .as_ref()
                 .map(|v| indices.iter().map(|&i| v[i]).collect()),
         }
@@ -254,6 +305,7 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                     raw_record: rec.to_vec(),
                     channel: None,
                     emit_vlr: true,
+                    pcc_valid_companion: false,
                 });
                 byte_offset = byte_offset.saturating_add(byte_len);
                 continue;
@@ -277,6 +329,7 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                     raw_record: rec.to_vec(),
                     channel: None,
                     emit_vlr: true,
+                    pcc_valid_companion: is_pcc_valid_desc(rec),
                 });
                 byte_offset = byte_offset.saturating_add(elem_sz);
             } else if (11..=30).contains(&data_type) {
@@ -310,6 +363,7 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                         raw_record: rec.to_vec(),
                         channel: Some(ch),
                         emit_vlr: ch == 0,
+                        pcc_valid_companion: false,
                     });
                     byte_offset = byte_offset.saturating_add(sz);
                 }
@@ -328,6 +382,7 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                     raw_record: rec.to_vec(),
                     channel: None,
                     emit_vlr: true,
+                    pcc_valid_companion: false,
                 });
             }
         }
@@ -335,126 +390,7 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
     out
 }
 
-enum TypedColBuf {
-    U8(Vec<u8>),
-    I8(Vec<i8>),
-    U16(Vec<u16>),
-    I16(Vec<i16>),
-    U32(Vec<u32>),
-    I32(Vec<i32>),
-    U64(Vec<u64>),
-    I64(Vec<i64>),
-    F32(Vec<f32>),
-    F64(Vec<f64>),
-}
-
-impl TypedColBuf {
-    fn new(dt: u8, cap: usize) -> Option<Self> {
-        Some(match dt {
-            1 => Self::U8(Vec::with_capacity(cap)),
-            2 => Self::I8(Vec::with_capacity(cap)),
-            3 => Self::U16(Vec::with_capacity(cap)),
-            4 => Self::I16(Vec::with_capacity(cap)),
-            5 => Self::U32(Vec::with_capacity(cap)),
-            6 => Self::I32(Vec::with_capacity(cap)),
-            7 => Self::U64(Vec::with_capacity(cap)),
-            8 => Self::I64(Vec::with_capacity(cap)),
-            9 => Self::F32(Vec::with_capacity(cap)),
-            10 => Self::F64(Vec::with_capacity(cap)),
-            _ => return None,
-        })
-    }
-
-    fn push_from_row(&mut self, row: &[u8], off: usize, has_nd: bool, nd: &[u8; 8]) -> bool {
-        macro_rules! p_int {
-            ($vec:expr, $ty:ty, $fn:expr, $nd_val:expr) => {{
-                let sz = std::mem::size_of::<$ty>();
-                let v: $ty = if off + sz <= row.len() {
-                    $fn(&row[off..off + sz])
-                } else {
-                    Default::default()
-                };
-                $vec.push(v);
-                !(has_nd && v == $nd_val)
-            }};
-        }
-        match self {
-            Self::U8(vec) => p_int!(vec, u8, |b: &[u8]| b[0], nd[0]),
-            Self::I8(vec) => p_int!(vec, i8, |b: &[u8]| b[0] as i8, nd[0] as i8),
-            Self::U16(vec) => p_int!(
-                vec,
-                u16,
-                |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
-                u16::from_le_bytes(nd[0..2].try_into().unwrap_or([0; 2]))
-            ),
-            Self::I16(vec) => p_int!(
-                vec,
-                i16,
-                |b: &[u8]| i16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
-                i16::from_le_bytes(nd[0..2].try_into().unwrap_or([0; 2]))
-            ),
-            Self::U32(vec) => p_int!(
-                vec,
-                u32,
-                |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
-                u32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]))
-            ),
-            Self::I32(vec) => p_int!(
-                vec,
-                i32,
-                |b: &[u8]| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
-                i32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]))
-            ),
-            Self::U64(vec) => p_int!(
-                vec,
-                u64,
-                |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
-                u64::from_le_bytes(*nd)
-            ),
-            Self::I64(vec) => p_int!(
-                vec,
-                i64,
-                |b: &[u8]| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
-                i64::from_le_bytes(*nd)
-            ),
-            Self::F32(vec) => {
-                let nd_v = f32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]));
-                let v = if off + 4 <= row.len() {
-                    f32::from_le_bytes(row[off..off + 4].try_into().unwrap_or([0; 4]))
-                } else {
-                    f32::NAN
-                };
-                vec.push(v);
-                v.is_finite() && !(has_nd && v.to_bits() == nd_v.to_bits())
-            }
-            Self::F64(vec) => {
-                let nd_v = f64::from_le_bytes(*nd);
-                let v = if off + 8 <= row.len() {
-                    f64::from_le_bytes(row[off..off + 8].try_into().unwrap_or([0; 8]))
-                } else {
-                    f64::NAN
-                };
-                vec.push(v);
-                v.is_finite() && !(has_nd && v.to_bits() == nd_v.to_bits())
-            }
-        }
-    }
-
-    fn into_values(self) -> ScalarValues {
-        match self {
-            Self::U8(v) => ScalarValues::U8(Arc::new(v)),
-            Self::I8(v) => ScalarValues::I8(Arc::new(v)),
-            Self::U16(v) => ScalarValues::U16(Arc::new(v)),
-            Self::I16(v) => ScalarValues::I16(Arc::new(v)),
-            Self::U32(v) => ScalarValues::U32(Arc::new(v)),
-            Self::I32(v) => ScalarValues::I32(Arc::new(v)),
-            Self::U64(v) => ScalarValues::U64(Arc::new(v)),
-            Self::I64(v) => ScalarValues::I64(Arc::new(v)),
-            Self::F32(v) => ScalarValues::F32(Arc::new(v)),
-            Self::F64(v) => ScalarValues::F64(Arc::new(v)),
-        }
-    }
-}
+use crate::scalar_io::TypedColBuf;
 
 struct ScalarColState {
     desc: LasExtraByteDesc,
@@ -598,8 +534,12 @@ impl LasExtraChunkDecoder {
 
     pub fn finish(self, auto_valid_mask: bool) -> Result<crate::scalar_io::ExtractedLasScalars> {
         let mut fields = BTreeMap::new();
+        let mut pcc_companions = std::collections::BTreeSet::new();
         for c in self.cols {
             let vm = c.any_invalid.then(|| Arc::new(c.mask));
+            if c.desc.pcc_valid_companion {
+                pcc_companions.insert(c.desc.name.clone());
+            }
             let sf = ScalarField::new(
                 c.desc.name.clone(),
                 c.buf.into_values(),
@@ -610,8 +550,55 @@ impl LasExtraChunkDecoder {
             )?;
             fields.insert(c.desc.name, sf);
         }
-        if auto_valid_mask {
-            crate::scalar_text_io::attach_paired_valid_masks(&mut fields);
+        // On LAS, only auto-attach PCC-tagged companion `<name>_valid` records so third-party
+        // fields named `*_valid` remain untouched and round-trip byte-identically.
+        if auto_valid_mask && !pcc_companions.is_empty() {
+            let pairs: Vec<(String, String)> = pcc_companions
+                .into_iter()
+                .filter_map(|vkey| {
+                    let base = vkey.strip_suffix("_valid")?.to_string();
+                    let bf = fields.get(&base)?;
+                    if bf.valid_mask.is_some() {
+                        return None;
+                    }
+                    if matches!(fields.get(&vkey).map(|f| &f.values), Some(ScalarValues::U8(v)) if v.iter().all(|&b| b <= 1)) {
+                        Some((base, vkey))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (base, vkey) in pairs {
+                let Some(vf) = fields.remove(&vkey) else {
+                    continue;
+                };
+                let ScalarValues::U8(vbytes) = vf.values else {
+                    continue;
+                };
+                let Some(bf) = fields.remove(&base) else {
+                    continue;
+                };
+                let n = bf.values.len();
+                if vbytes.len() != n {
+                    fields.insert(base, bf);
+                    continue;
+                }
+                let mut mask = vec![0u8; n.div_ceil(8)];
+                let mut any_invalid = false;
+                for (i, &flag) in vbytes.iter().enumerate() {
+                    if flag == 1 {
+                        set_valid_bit(&mut mask, i, true);
+                    } else {
+                        any_invalid = true;
+                    }
+                }
+                let vm = any_invalid.then(|| Arc::new(mask));
+                if let Ok(rebuilt) =
+                    ScalarField::new(bf.name, bf.values, vm, bf.scale, bf.offset, bf.unit)
+                {
+                    fields.insert(base, rebuilt);
+                }
+            }
         }
         let opaque = (self.opaque_bpp > 0).then(|| OpaqueExtraBytes {
             bytes_per_point: self.opaque_bpp,

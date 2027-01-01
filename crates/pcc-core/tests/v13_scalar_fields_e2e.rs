@@ -1483,3 +1483,233 @@ fn merge_scalar_fields_rejects_mixed_units() {
     .unwrap_err();
     assert!(err.to_string().contains("differing units"), "{err}");
 }
+
+#[test]
+fn las_third_party_named_valid_u8_column_roundtrips_byte_identical() {
+    let dir = tmp_dir("third_party_valid");
+    let src = dir.join("src.las");
+    let dst = dir.join("dst.las");
+
+    let mut vlr_data = Vec::new();
+    vlr_data.extend_from_slice(&eb_record(0, 3, 0, "q", None, None));
+    vlr_data.extend_from_slice(&eb_record(0, 1, 0, "q_valid", None, None));
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 3;
+    builder.point_format = pf;
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: 100.0,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: 200.0,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: 10.0,
+        },
+    };
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: vlr_data.clone(),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    for (i, qv) in [(100u16, 0u8), (200u16, 1u8)] {
+        let mut eb = i.to_le_bytes().to_vec();
+        eb.push(qv);
+        writer
+            .write_point(las::Point {
+                x: 100.0 + f64::from(i) * 0.001,
+                y: 200.0,
+                z: 10.0,
+                gps_time: Some(1.0),
+                color: Some(las::Color::new(10, 20, 30)),
+                extra_bytes: eb,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    assert!(cloud.scalar_fields.contains_key("q"), "expected field q");
+    assert!(
+        cloud.scalar_fields.contains_key("q_valid"),
+        "third-party q_valid column must not be consumed as valid_mask"
+    );
+    export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+    let reader = las::Reader::from_path(&dst).unwrap();
+    let out_vlr = reader
+        .header()
+        .vlrs()
+        .iter()
+        .find(|v| v.user_id.eq_ignore_ascii_case("LASF_Spec") && v.record_id == 4)
+        .unwrap();
+    assert_eq!(out_vlr.data, vlr_data);
+    let (src_len, src_raw) = read_raw_las_point_bytes(&src);
+    let (dst_len, dst_raw) = read_raw_las_point_bytes(&dst);
+    assert_eq!(src_len, dst_len);
+    assert_eq!(src_raw, dst_raw);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn las_waveform_format_9_with_extra_bytes_exports_cleanly() {
+    let dir = tmp_dir("waveform_f9");
+    let src = dir.join("wf.las");
+    let dst = dir.join("out.las");
+
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(9).unwrap();
+    pf.extra_bytes = 2;
+    builder.point_format = pf;
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: eb_record(0, 3, 0, "tag", None, None),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    writer
+        .write_point(las::Point {
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+            gps_time: Some(5.0),
+            waveform: Some(las::raw::point::Waveform::default()),
+            extra_bytes: 77u16.to_le_bytes().to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    let rep = export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|w| w.starts_with("las_waveform_dropped:")),
+        "expected waveform fallback warning, got {:?}",
+        rep.warnings
+    );
+    let re = PointCloud::from_las_path(&dst).unwrap();
+    assert_eq!(re.scalar_fields["tag"].physical_value(0), Some(77.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn las_recolor_then_export_and_gps_without_eb_rules() {
+    let dir = tmp_dir("recolor_and_gps");
+
+    // (a) Recoloring an Extra-Bytes cloud in memory must persist on export (not load-time color16)
+    let src_eb = dir.join("eb.las");
+    let dst_eb = dir.join("eb_out.las");
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 1;
+    builder.point_format = pf;
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: eb_record(0, 1, 0, "f", None, None),
+    });
+    let mut writer = las::Writer::from_path(&src_eb, builder.into_header().unwrap()).unwrap();
+    writer
+        .write_point(las::Point {
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+            gps_time: Some(2.0),
+            color: Some(las::Color::new(1000, 2000, 3000)),
+            extra_bytes: vec![5],
+            ..Default::default()
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let mut cloud = PointCloud::from_las_path(&src_eb).unwrap();
+    let mut pts = (*cloud.points).clone();
+    pts[0].rgba = [255, 0, 128, 255];
+    cloud.points = Arc::new(pts);
+    export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst_eb,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+    let mut reader = las::Reader::from_path(&dst_eb).unwrap();
+    let out_pt = reader.points().next().unwrap().unwrap();
+    let out_col = out_pt.color.unwrap();
+    assert_eq!(out_col.red, 255 * 257);
+    assert_eq!(out_col.green, 0);
+    assert_eq!(out_col.blue, 128 * 257);
+
+    // (b) GPS-bearing format-3 LAS without Extra Bytes exports as standard LAS 1.4 format 7
+    let src_no_eb = dir.join("no_eb_f3.las");
+    let dst_no_eb = dir.join("no_eb_out.las");
+    let mut b3 = las::Builder::from((1, 2));
+    b3.point_format = las::point::Format::new(3).unwrap();
+    let mut w3 = las::Writer::from_path(&src_no_eb, b3.into_header().unwrap()).unwrap();
+    w3.write_point(las::Point {
+        x: 10.0,
+        y: 20.0,
+        z: 30.0,
+        gps_time: Some(99.0),
+        color: Some(las::Color::new(100, 200, 300)),
+        ..Default::default()
+    })
+    .unwrap();
+    w3.close().unwrap();
+
+    let c3 = PointCloud::from_las_path(&src_no_eb).unwrap();
+    assert!(c3.las_roundtrip.as_ref().unwrap().point_attrs.is_none());
+    export_cloud_las_laz_with_scalars(
+        &c3,
+        &dst_no_eb,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+    let r3 = las::Reader::from_path(&dst_no_eb).unwrap();
+    assert_eq!(r3.header().point_format().to_u8().unwrap(), 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ascii_u64_above_2_53_followed_by_float_emits_widening_warning() {
+    let dir = tmp_dir("ascii_u64_widen");
+    let p = dir.join("widen.txt");
+    let big = (1u64 << 60) + 1;
+    std::fs::write(&p, format!("x y z id\n0 0 0 {big}\n1 0 0 1.5\n")).unwrap();
+    let (fields, warnings) = load_ascii_scalar_fields_with_mapping(&p, None, true).unwrap();
+    assert!(matches!(fields["id"].values, ScalarValues::F64(_)));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("scalar_type_widened_to_f64: id")),
+        "expected widening warning, got {warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -15,11 +15,193 @@ use std::path::Path;
 
 use crate::scalar_las_vlr::{
     can_reuse_scalar_slot, transforms_fit_kept, validate_cloud_sidecar_lengths, validate_las_name,
-    validate_mask_fill, EXTRA_BYTES_REC_LEN,
+    validate_mask_fill, EXTRA_BYTES_REC_LEN, PCC_VALID_MASK_DESC,
 };
 pub use crate::scalar_las_vlr::{
     parse_las_extra_bytes_vlr, LasExtraByteDesc, LasExtraChunkDecoder, LasPointAttrs,
 };
+use std::sync::Arc;
+
+/// Shared 10-variant typed column accumulator reused by both LAS Extra Bytes and PLY importers.
+pub(crate) enum TypedColBuf {
+    U8(Vec<u8>),
+    I8(Vec<i8>),
+    U16(Vec<u16>),
+    I16(Vec<i16>),
+    U32(Vec<u32>),
+    I32(Vec<i32>),
+    U64(Vec<u64>),
+    I64(Vec<i64>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
+impl TypedColBuf {
+    pub(crate) fn new(dt: u8, cap: usize) -> Option<Self> {
+        Some(match dt {
+            1 => Self::U8(Vec::with_capacity(cap)),
+            2 => Self::I8(Vec::with_capacity(cap)),
+            3 => Self::U16(Vec::with_capacity(cap)),
+            4 => Self::I16(Vec::with_capacity(cap)),
+            5 => Self::U32(Vec::with_capacity(cap)),
+            6 => Self::I32(Vec::with_capacity(cap)),
+            7 => Self::U64(Vec::with_capacity(cap)),
+            8 => Self::I64(Vec::with_capacity(cap)),
+            9 => Self::F32(Vec::with_capacity(cap)),
+            10 => Self::F64(Vec::with_capacity(cap)),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn from_ply_type(ty: &str, cap: usize) -> Self {
+        let dt = match ty {
+            "uchar" | "uint8" => 1,
+            "char" | "int8" => 2,
+            "ushort" | "uint16" => 3,
+            "short" | "int16" => 4,
+            "uint" | "uint32" => 5,
+            "int" | "int32" => 6,
+            "uint64" => 7,
+            "int64" => 8,
+            "float" | "float32" => 9,
+            _ => 10,
+        };
+        Self::new(dt, cap).unwrap()
+    }
+
+    pub(crate) fn push_str_value(&mut self, s: &str) -> bool {
+        macro_rules! p_txt {
+            ($vec:expr, $ty:ty) => {
+                match s.parse::<$ty>() {
+                    Ok(v) => {
+                        $vec.push(v);
+                        true
+                    }
+                    Err(_) => {
+                        $vec.push(0);
+                        false
+                    }
+                }
+            };
+        }
+        match self {
+            Self::U8(v) => p_txt!(v, u8),
+            Self::I8(v) => p_txt!(v, i8),
+            Self::U16(v) => p_txt!(v, u16),
+            Self::I16(v) => p_txt!(v, i16),
+            Self::U32(v) => p_txt!(v, u32),
+            Self::I32(v) => p_txt!(v, i32),
+            Self::U64(v) => p_txt!(v, u64),
+            Self::I64(v) => p_txt!(v, i64),
+            Self::F32(v) => {
+                let x = s.parse::<f32>().unwrap_or(f32::NAN);
+                v.push(x);
+                x.is_finite()
+            }
+            Self::F64(v) => {
+                let x = s.parse::<f64>().unwrap_or(f64::NAN);
+                v.push(x);
+                x.is_finite()
+            }
+        }
+    }
+
+    pub(crate) fn push_from_row(
+        &mut self,
+        row: &[u8],
+        off: usize,
+        has_nd: bool,
+        nd: &[u8; 8],
+    ) -> bool {
+        macro_rules! p_int {
+            ($vec:expr, $ty:ty, $fn:expr, $nd_val:expr) => {{
+                let sz = std::mem::size_of::<$ty>();
+                let v: $ty = if off + sz <= row.len() {
+                    $fn(&row[off..off + sz])
+                } else {
+                    Default::default()
+                };
+                $vec.push(v);
+                !(has_nd && v == $nd_val)
+            }};
+        }
+        match self {
+            Self::U8(vec) => p_int!(vec, u8, |b: &[u8]| b[0], nd[0]),
+            Self::I8(vec) => p_int!(vec, i8, |b: &[u8]| b[0] as i8, nd[0] as i8),
+            Self::U16(vec) => p_int!(
+                vec,
+                u16,
+                |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
+                u16::from_le_bytes(nd[0..2].try_into().unwrap_or([0; 2]))
+            ),
+            Self::I16(vec) => p_int!(
+                vec,
+                i16,
+                |b: &[u8]| i16::from_le_bytes(b.try_into().unwrap_or([0; 2])),
+                i16::from_le_bytes(nd[0..2].try_into().unwrap_or([0; 2]))
+            ),
+            Self::U32(vec) => p_int!(
+                vec,
+                u32,
+                |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
+                u32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]))
+            ),
+            Self::I32(vec) => p_int!(
+                vec,
+                i32,
+                |b: &[u8]| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])),
+                i32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]))
+            ),
+            Self::U64(vec) => p_int!(
+                vec,
+                u64,
+                |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
+                u64::from_le_bytes(*nd)
+            ),
+            Self::I64(vec) => p_int!(
+                vec,
+                i64,
+                |b: &[u8]| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
+                i64::from_le_bytes(*nd)
+            ),
+            Self::F32(vec) => {
+                let nd_v = f32::from_le_bytes(nd[0..4].try_into().unwrap_or([0; 4]));
+                let v = if off + 4 <= row.len() {
+                    f32::from_le_bytes(row[off..off + 4].try_into().unwrap_or([0; 4]))
+                } else {
+                    f32::NAN
+                };
+                vec.push(v);
+                v.is_finite() && !(has_nd && v.to_bits() == nd_v.to_bits())
+            }
+            Self::F64(vec) => {
+                let nd_v = f64::from_le_bytes(*nd);
+                let v = if off + 8 <= row.len() {
+                    f64::from_le_bytes(row[off..off + 8].try_into().unwrap_or([0; 8]))
+                } else {
+                    f64::NAN
+                };
+                vec.push(v);
+                v.is_finite() && !(has_nd && v.to_bits() == nd_v.to_bits())
+            }
+        }
+    }
+
+    pub(crate) fn into_values(self) -> ScalarValues {
+        match self {
+            Self::U8(v) => ScalarValues::U8(Arc::new(v)),
+            Self::I8(v) => ScalarValues::I8(Arc::new(v)),
+            Self::U16(v) => ScalarValues::U16(Arc::new(v)),
+            Self::I16(v) => ScalarValues::I16(Arc::new(v)),
+            Self::U32(v) => ScalarValues::U32(Arc::new(v)),
+            Self::I32(v) => ScalarValues::I32(Arc::new(v)),
+            Self::U64(v) => ScalarValues::U64(Arc::new(v)),
+            Self::I64(v) => ScalarValues::I64(Arc::new(v)),
+            Self::F32(v) => ScalarValues::F32(Arc::new(v)),
+            Self::F64(v) => ScalarValues::F64(Arc::new(v)),
+        }
+    }
+}
 
 /// Options for scalar-aware LAS/LAZ/PLY/ASCII exports.
 #[derive(Debug, Clone, Default)]
@@ -354,7 +536,9 @@ pub fn export_cloud_las_laz_with_scalars(
         extra_len += field.values.elem_size();
         if companion_valid {
             let vname = format!("{out_name}_valid");
-            vlr_data.extend_from_slice(&build_eb_record(1, 0, &vname, [0; 8], None, None));
+            let mut crec = build_eb_record(1, 0, &vname, [0; 8], None, None);
+            crec[160..160 + PCC_VALID_MASK_DESC.len()].copy_from_slice(PCC_VALID_MASK_DESC);
+            vlr_data.extend_from_slice(&crec);
             extra_len += 1;
         }
         plans.push(LasFieldPlan::Scalar {
@@ -391,27 +575,33 @@ pub fn export_cloud_las_laz_with_scalars(
     };
     let need_rgb = cloud.has_rgb || bake_field.is_some();
     let (ver, fmt_id, transforms, attrs_src) = if let Some(m) = &cloud.las_roundtrip {
-        let orig_has_color = las::point::Format::new(m.point_format_id)
-            .map(|f| f.has_color)
-            .unwrap_or(false);
-        let (v, fid) = if bake_field.is_some() && !orig_has_color {
-            ((1, 4), 7)
-        } else {
-            (m.version, m.point_format_id)
-        };
         let t = if transforms_fit_kept(cloud, &kept, &m.transforms) {
             m.transforms
         } else {
             [(scale, offset[0]), (scale, offset[1]), (scale, offset[2])]
         };
-        (
-            v,
-            fid,
-            t,
-            m.point_attrs
-                .as_ref()
-                .filter(|a| a.returns.len() == cloud.points.len()),
-        )
+        let attrs = m
+            .point_attrs
+            .as_ref()
+            .filter(|a| a.returns.len() == cloud.points.len());
+        if let Some(a) = attrs {
+            let orig_pf = las::point::Format::new(m.point_format_id).ok();
+            let orig_has_color = orig_pf.is_some_and(|f| f.has_color);
+            let orig_has_waveform = orig_pf.is_some_and(|f| f.has_waveform);
+            let (v, fid) = if orig_has_waveform {
+                warnings.push(
+                    "las_waveform_dropped: downgraded waveform point format to format 6/7".into(),
+                );
+                ((1, 4), if need_rgb || orig_has_color { 7 } else { 6 })
+            } else if bake_field.is_some() && !orig_has_color {
+                ((1, 4), 7)
+            } else {
+                (m.version, m.point_format_id)
+            };
+            (v, fid, t, Some(a))
+        } else {
+            ((1, 4), if need_rgb { 7 } else { 6 }, t, None)
+        }
     } else {
         (
             (1, 4),
@@ -557,7 +747,13 @@ pub fn export_cloud_las_laz_with_scalars(
                 ..Default::default()
             };
             if let Some(a) = attrs_src {
-                a.apply_to_point(i, &mut lpt, write_rgb && bake_field.is_none());
+                a.apply_to_point(
+                    i,
+                    &mut lpt,
+                    write_rgb && bake_field.is_none(),
+                    pt.rgba,
+                    pt.raw_intensity(),
+                );
             }
             writer.write_point(lpt)?;
         }
