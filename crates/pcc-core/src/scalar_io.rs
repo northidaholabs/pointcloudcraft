@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::scalar_las_vlr::{
     can_reuse_scalar_slot, transforms_fit_kept, validate_cloud_sidecar_lengths, validate_las_name,
-    EXTRA_BYTES_REC_LEN,
+    validate_mask_fill, EXTRA_BYTES_REC_LEN,
 };
 pub use crate::scalar_las_vlr::{
     parse_las_extra_bytes_vlr, LasExtraByteDesc, LasExtraChunkDecoder, LasPointAttrs,
@@ -328,6 +328,7 @@ pub fn export_cloud_las_laz_with_scalars(
         let (options, nd_raw, fill, companion_valid) = if !has_invalid || field.values.is_float() {
             (0u8, [0u8; 8], None, false)
         } else if let Some(mf) = opts.mask_fill {
+            validate_mask_fill(&field.values, mf, out_name)?;
             warnings.push(format!("mask_flattened: {out_name}"));
             (0u8, [0u8; 8], Some(mf), false)
         } else if let Some(sb) = canonical_sentinel_bytes(&field.values, &kept, vm) {

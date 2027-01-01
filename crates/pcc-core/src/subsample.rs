@@ -157,6 +157,7 @@ pub struct SubsampleStats {
 /// Incremental selector used by both in-memory and streamed readers.
 pub struct SubsampleSink {
     method: SubsampleMethod,
+    seen_count: usize,
     input_count: u64,
     remaining_input: u64,
     remaining_keep: u64,
@@ -186,6 +187,7 @@ impl SubsampleSink {
         };
         Ok(Self {
             method,
+            seen_count: 0,
             input_count: 0,
             remaining_input: expected_points,
             remaining_keep,
@@ -198,7 +200,8 @@ impl SubsampleSink {
     }
 
     pub fn consider(&mut self, pt: SubsamplePoint) {
-        let idx = self.input_count as usize;
+        let idx = self.seen_count;
+        self.seen_count = self.seen_count.saturating_add(1);
         self.consider_indexed(idx, pt);
     }
 
@@ -620,5 +623,34 @@ mod tests {
         assert_eq!(out.points.len(), 1_000);
         assert_eq!(stats.output_count, 1_000);
         assert_eq!(stats.input_count, before as u64);
+    }
+
+    #[test]
+    fn consider_skips_nonfinite_without_shifting_kept_indices() {
+        let mut sink = SubsampleSink::new(SubsampleMethod::Voxel { voxel_size: 1.0 }, 2).unwrap();
+        sink.consider(SubsamplePoint {
+            x: f64::NAN,
+            y: 0.0,
+            z: 0.0,
+            intensity: 0,
+            classification: 1,
+            rgba: [0, 0, 0, 255],
+            gps_time: None,
+            has_rgb: false,
+        });
+        sink.consider(SubsamplePoint {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            intensity: 7,
+            classification: 1,
+            rgba: [1, 2, 3, 255],
+            gps_time: None,
+            has_rgb: true,
+        });
+        let (kept, kept_indices, stats) = sink.finish_with_indices();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept_indices, vec![1]);
+        assert_eq!(stats.input_count, 1);
     }
 }

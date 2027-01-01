@@ -20,6 +20,18 @@ fn common_scale_offset(fields: &[&ScalarField]) -> bool {
     })
 }
 
+fn common_unit(fields: &[&ScalarField]) -> Option<(Option<String>, Option<String>)> {
+    let norm = |u: &Option<String>| u.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let u0 = norm(&fields[0].unit);
+    for f in &fields[1..] {
+        let ui = norm(&f.unit);
+        if ui != u0 {
+            return Some((fields[0].unit.clone(), f.unit.clone()));
+        }
+    }
+    None
+}
+
 fn merge_integer_kind(fields: &[&ScalarField]) -> Option<u8> {
     let mut signed = None;
     let mut max_code = 0u8;
@@ -215,6 +227,11 @@ pub fn merge_scalar_fields(
             .iter()
             .filter_map(|c| c.scalar_fields.get(name))
             .collect();
+        if let Some((u0, u1)) = common_unit(&present) {
+            return Err(PccError::InvalidData(format!(
+                "Scalar field '{name}' has differing units across merged clouds ({u0:?} vs {u1:?})"
+            )));
+        }
         let all_present = present.len() == clouds.len();
         let same_scale = common_scale_offset(&present);
         if !same_scale {

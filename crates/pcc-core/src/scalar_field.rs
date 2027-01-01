@@ -285,6 +285,8 @@ pub struct LasRoundtripMeta {
     pub extra_layout: Vec<LasLayoutSlot>,
     /// Original per-point LAS attributes when source had Extra Bytes descriptors.
     pub point_attrs: Option<Arc<crate::LasPointAttrs>>,
+    /// Warnings emitted when non-conformant Extra Bytes VLRs were ignored on load.
+    pub extra_bytes_warnings: Vec<String>,
 }
 
 impl LasRoundtripMeta {
@@ -298,6 +300,7 @@ impl LasRoundtripMeta {
                 .point_attrs
                 .as_ref()
                 .map(|a| Arc::new(a.slice_by_indices(indices))),
+            extra_bytes_warnings: self.extra_bytes_warnings.clone(),
         }
     }
 

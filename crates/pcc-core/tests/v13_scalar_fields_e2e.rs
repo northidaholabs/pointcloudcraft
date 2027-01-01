@@ -1061,16 +1061,24 @@ fn no_extra_bytes_gps_las_allocates_no_point_attrs() {
 #[test]
 fn las_extra_bytes_layout_mismatch_fails_closed() {
     let dir = tmp_dir("eb_mismatch");
-    for (tag, extra_bytes, vlr_rec) in [
+    for (tag, extra_bytes, vlr_rec, expected_msg) in [
         (
             "overrun",
             4u16,
             eb_record(0, 7, 0, "too_wide_u64", None, None),
+            "does not match point_format.extra_bytes",
         ),
         (
             "trailing",
             6u16,
             eb_record(0, 5, 0, "u32_short", None, None),
+            "does not match point_format.extra_bytes",
+        ),
+        (
+            "unknown_dt31",
+            4u16,
+            eb_record(0, 31, 0, "future_dt", None, None),
+            "Unsupported LAS Extra Bytes data_type 31",
         ),
     ] {
         let src = dir.join(format!("{tag}.las"));
@@ -1097,11 +1105,28 @@ fn las_extra_bytes_layout_mismatch_fails_closed() {
             })
             .unwrap();
         writer.close().unwrap();
-        let err = PointCloud::from_las_path(&src).unwrap_err();
+
+        // Low-level strict decoder fails closed
+        let reader = las::Reader::from_path(&src).unwrap();
+        let descs = parse_las_extra_bytes_vlr(reader.header());
+        let raw_eb = vec![0x11u8; extra_bytes as usize];
+        let err =
+            extract_las_scalar_fields(&descs, &raw_eb, extra_bytes as usize, true).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("does not match point_format.extra_bytes"),
+            err.to_string().contains(expected_msg),
             "tag={tag}: unexpected err {err}"
+        );
+
+        // High-level PointCloud::from_las_path degrades gracefully (loads XYZ + records warning)
+        let cloud = PointCloud::from_las_path(&src).unwrap();
+        assert_eq!(cloud.points.len(), 1);
+        assert!(cloud.scalar_fields.is_empty());
+        let warns = &cloud.las_roundtrip.as_ref().unwrap().extra_bytes_warnings;
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.starts_with("las_extra_bytes_ignored:") && w.contains(expected_msg)),
+            "tag={tag}: expected warning containing {expected_msg:?}, got {warns:?}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1309,4 +1334,152 @@ fn ascii_scalar_reader_uses_same_row_validation_as_xyz_loader() {
         "expected 2 skipped rows warning, got {warnings:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn las_unnamed_typed_descriptor_roundtrips_byte_identical() {
+    let dir = tmp_dir("unnamed_eb");
+    let src = dir.join("src.las");
+    let dst = dir.join("dst.las");
+
+    let unnamed_u16 = eb_record(0, 3, 0, "", None, None);
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 2;
+    builder.point_format = pf;
+    builder.transforms = las::Vector {
+        x: las::Transform {
+            scale: 0.001,
+            offset: 100.0,
+        },
+        y: las::Transform {
+            scale: 0.001,
+            offset: 200.0,
+        },
+        z: las::Transform {
+            scale: 0.001,
+            offset: 10.0,
+        },
+    };
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: unnamed_u16.clone(),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    writer
+        .write_point(las::Point {
+            x: 101.0,
+            y: 202.0,
+            z: 11.0,
+            intensity: 90,
+            gps_time: Some(5.0),
+            color: Some(las::Color::new(10, 20, 30)),
+            extra_bytes: 0x1234u16.to_le_bytes().to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    assert!(cloud.scalar_fields.is_empty());
+    assert_eq!(
+        cloud.opaque_extra_bytes.as_ref().unwrap().bytes_per_point,
+        2
+    );
+    export_cloud_las_laz_with_scalars(
+        &cloud,
+        &dst,
+        u32::MAX,
+        None,
+        &ScalarExportOptions::default(),
+    )
+    .unwrap();
+
+    let reader = las::Reader::from_path(&dst).unwrap();
+    let out_vlr = reader
+        .header()
+        .vlrs()
+        .iter()
+        .find(|v| v.user_id.eq_ignore_ascii_case("LASF_Spec") && v.record_id == 4)
+        .unwrap();
+    assert_eq!(out_vlr.data, unnamed_u16);
+    let (src_len, src_raw) = read_raw_las_point_bytes(&src);
+    let (dst_len, dst_raw) = read_raw_las_point_bytes(&dst);
+    assert_eq!(src_len, dst_len);
+    assert_eq!(src_raw, dst_raw);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mask_fill_out_of_range_fails_closed() {
+    let dir = tmp_dir("mask_fill_oob");
+    let mut c = simple_cloud("c", &[0.0, 1.0]);
+    c.scalar_fields.insert(
+        "flag".into(),
+        ScalarField::new(
+            "flag",
+            ScalarValues::U8(Arc::new(vec![10, 0])),
+            Some(Arc::new(vec![0b01])),
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    for bad in [300i128, -1i128] {
+        let opts = ScalarExportOptions {
+            mask_fill: Some(bad),
+            ..Default::default()
+        };
+        assert!(
+            export_cloud_las_laz_with_scalars(&c, &dir.join("out.las"), u32::MAX, None, &opts)
+                .is_err()
+        );
+        assert!(export_cloud_ply_with_scalars(&c, &dir.join("out.ply"), &opts).is_err());
+        assert!(export_cloud_ascii_with_scalars(&c, &dir.join("out.txt"), &opts).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_scalar_fields_rejects_mixed_units() {
+    let mut a = simple_cloud("a", &[0.0, 1.0]);
+    let mut b = simple_cloud("b", &[2.0, 3.0]);
+    a.scalar_fields.insert(
+        "depth".into(),
+        ScalarField::new(
+            "depth",
+            ScalarValues::F32(Arc::new(vec![1.0, 2.0])),
+            None,
+            None,
+            None,
+            Some("m".into()),
+        )
+        .unwrap(),
+    );
+    b.scalar_fields.insert(
+        "depth".into(),
+        ScalarField::new(
+            "depth",
+            ScalarValues::F32(Arc::new(vec![3.0, 4.0])),
+            None,
+            None,
+            None,
+            Some("us-ft".into()),
+        )
+        .unwrap(),
+    );
+    let err = merge_clouds(
+        &[&a, &b],
+        MergeOptions {
+            name: "m".into(),
+            allow_coarse_origin: false,
+            allow_mixed_crs: false,
+            allow_lossy_scalar_widen: true,
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("differing units"), "{err}");
 }

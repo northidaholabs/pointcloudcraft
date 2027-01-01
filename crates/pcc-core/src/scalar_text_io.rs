@@ -7,7 +7,9 @@ use crate::ascii_parse::{
 use crate::export::{create_sibling_tmp, remove_tmp_best_effort, rename_or_cleanup};
 use crate::scalar_field::{is_valid_at, set_valid_bit, ScalarField, ScalarValues};
 use crate::scalar_io::{push_scalar_le, ScalarExportOptions, ScalarExportReport};
-use crate::scalar_las_vlr::{validate_cloud_sidecar_lengths, validate_text_scalar_name};
+use crate::scalar_las_vlr::{
+    validate_cloud_sidecar_lengths, validate_mask_fill, validate_text_scalar_name,
+};
 use crate::{PccError, PointCloud, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -116,8 +118,11 @@ pub fn export_cloud_ply_with_scalars(
             )));
         }
         let need_valid = !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_none();
-        if !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_some() {
-            warnings.push(format!("mask_flattened: {oname}"));
+        if !f.values.is_float() && !f.is_fully_valid() {
+            if let Some(mf) = opts.mask_fill {
+                validate_mask_fill(&f.values, mf, oname)?;
+                warnings.push(format!("mask_flattened: {oname}"));
+            }
         }
         let ty = if f.scale.is_some() || f.offset.is_some() {
             "float64"
@@ -210,8 +215,11 @@ pub fn export_cloud_ascii_with_scalars(
             )));
         }
         let need_valid = !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_none();
-        if !f.values.is_float() && !f.is_fully_valid() && opts.mask_fill.is_some() {
-            warnings.push(format!("mask_flattened: {oname}"));
+        if !f.values.is_float() && !f.is_fully_valid() {
+            if let Some(mf) = opts.mask_fill {
+                validate_mask_fill(&f.values, mf, oname)?;
+                warnings.push(format!("mask_flattened: {oname}"));
+            }
         }
         hdr.push(' ');
         hdr.push_str(oname);

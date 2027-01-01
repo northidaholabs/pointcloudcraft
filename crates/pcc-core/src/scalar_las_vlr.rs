@@ -174,6 +174,27 @@ pub(crate) fn validate_las_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_mask_fill(sv: &ScalarValues, fill: i128, field_name: &str) -> Result<()> {
+    let ok = match sv {
+        ScalarValues::U8(_) => (0..=u8::MAX as i128).contains(&fill),
+        ScalarValues::I8(_) => (i8::MIN as i128..=i8::MAX as i128).contains(&fill),
+        ScalarValues::U16(_) => (0..=u16::MAX as i128).contains(&fill),
+        ScalarValues::I16(_) => (i16::MIN as i128..=i16::MAX as i128).contains(&fill),
+        ScalarValues::U32(_) => (0..=u32::MAX as i128).contains(&fill),
+        ScalarValues::I32(_) => (i32::MIN as i128..=i32::MAX as i128).contains(&fill),
+        ScalarValues::U64(_) => (0..=u64::MAX as i128).contains(&fill),
+        ScalarValues::I64(_) => (i64::MIN as i128..=i64::MAX as i128).contains(&fill),
+        ScalarValues::F32(_) | ScalarValues::F64(_) => true,
+    };
+    if !ok {
+        return Err(PccError::InvalidData(format!(
+            "mask_fill {fill} is out of range for scalar field '{field_name}' (type {})",
+            sv.type_name()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_text_scalar_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name
@@ -292,6 +313,22 @@ pub fn parse_las_extra_bytes_vlr(header: &las::Header) -> Vec<LasExtraByteDesc> 
                     });
                     byte_offset = byte_offset.saturating_add(sz);
                 }
+            } else {
+                // Record unknown data_type (> 30) so LasExtraChunkDecoder rejects it explicitly
+                // (and from_las_path degrades gracefully with a warning instead of silently shifting).
+                out.push(LasExtraByteDesc {
+                    data_type,
+                    options,
+                    name,
+                    byte_offset,
+                    byte_len: 0,
+                    no_data_raw: [0; 8],
+                    scale: None,
+                    offset: None,
+                    raw_record: rec.to_vec(),
+                    channel: None,
+                    emit_vlr: true,
+                });
             }
         }
     }
@@ -445,6 +482,12 @@ impl LasExtraChunkDecoder {
     ) -> Result<Self> {
         let mut total_desc_bytes = 0usize;
         for d in descs {
+            if d.data_type > 30 {
+                return Err(PccError::InvalidData(format!(
+                    "Unsupported LAS Extra Bytes data_type {}",
+                    d.data_type
+                )));
+            }
             if d.data_type == 0 && d.byte_len == 0 {
                 return Err(PccError::InvalidData(format!(
                     "LAS Extra Bytes undocumented descriptor '{}' has invalid byte length 0",
@@ -472,18 +515,17 @@ impl LasExtraChunkDecoder {
             let mut raw_rec = [0u8; EXTRA_BYTES_REC_LEN];
             let copy_n = d.raw_record.len().min(EXTRA_BYTES_REC_LEN);
             raw_rec[..copy_n].copy_from_slice(&d.raw_record[..copy_n]);
-            if d.data_type == 0 {
+            if d.data_type == 0 || d.name.is_empty() {
                 opaque_descs.push((d.byte_offset, d.byte_len));
-                opaque_vlr.extend_from_slice(&d.raw_record);
+                if d.emit_vlr {
+                    opaque_vlr.extend_from_slice(&d.raw_record);
+                }
                 layout.push(LasLayoutSlot::Opaque {
                     raw_record: raw_rec,
                     opaque_offset: opaque_bpp,
                     byte_len: d.byte_len,
                 });
                 opaque_bpp += d.byte_len;
-                continue;
-            }
-            if d.name.is_empty() {
                 continue;
             }
             if !seen_names.insert(d.name.as_str()) {

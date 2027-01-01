@@ -348,16 +348,20 @@ impl PointCloud {
                 const CHUNK_SIZE: usize = 65_536;
                 let mut points: Vec<CloudPointGpu> = Vec::with_capacity(initial_cap);
                 let mut has_color_flags: Vec<bool> = Vec::with_capacity(initial_cap);
+                let mut extra_bytes_warnings: Vec<String> = Vec::new();
                 let mut extra_decoder = if has_extra {
-                    Some(crate::LasExtraChunkDecoder::new(
-                        &extra_descs,
-                        extra_stride,
-                        initial_cap,
-                    )?)
+                    match crate::LasExtraChunkDecoder::new(&extra_descs, extra_stride, initial_cap)
+                    {
+                        Ok(dec) => Some(dec),
+                        Err(err) => {
+                            extra_bytes_warnings.push(format!("las_extra_bytes_ignored: {err}"));
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
-                let mut point_attrs = has_extra.then(|| {
+                let mut point_attrs = extra_decoder.is_some().then(|| {
                     crate::LasPointAttrs::with_capacity(
                         initial_cap,
                         src_pf.has_gps_time,
@@ -537,6 +541,7 @@ impl PointCloud {
                     transforms: src_transforms,
                     extra_layout,
                     point_attrs: point_attrs.map(Arc::new),
+                    extra_bytes_warnings,
                 }));
 
                 Ok(Self {
