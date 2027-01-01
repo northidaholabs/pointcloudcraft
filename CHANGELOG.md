@@ -4,16 +4,23 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.1] - 2027-01-01
+
 ### Added
-- **In-app update notice (`Settings -> Check for updates`, `--offline`)**: checks GitHub Releases (`northidaholabs/pointcloudcraft`) in a non-blocking background HTTPS GET at startup at most once per launch and once per 24 hours, with a 3s timeout, no retries, and silent failure when offline or on errors. Ignores drafts and prereleases. Shows a dismissible top banner (`PointCloudCraft vX.Y.Z is available`) with `Open release page` (no silent download or self-replace), `Skip this version`, and a WinGet upgrade hint (`winget upgrade NorthIdahoLabs.PointCloudCraft`) for WinGet installs. Sends only `User-Agent: PointCloudCraft/<version>` and `Accept: application/vnd.github+json` with no telemetry. Disabled via `Settings -> Check for updates`, `PCC_NO_UPDATE_CHECK=1`, `--offline`, `PCC_OFFLINE=1`, `PCC_AIRGAP=1`, `PCC_AIR_GAPPED=1`, `--screenshot`, and always off in CLI/MCP headless runs.
-- **Model update banner**: reads the nilabs `update-status.json` file on launch and every hour, with no network call. Shows "New model available (vX)." with an Update button that runs `nilabs update`, shows progress and the result, and reloads the installed model. When model updates end within 30 days, the banner shows the date, plus a renewal link when the license server sends one. Shows nothing when the file is missing. Dismiss hides the banner for that model version only.
-- **One update notice at a time**: the update banner shows an expired entitlement first, then a PointCloudCraft app update, then a model update, then an upcoming renewal reminder, with a "+N more" button for the other notices.
-- **Versioned model discovery**: loads the active nilabs model from `latest.json`, then the highest-versioned `corridor-*` folder, then `corridor`. Updates and `nilabs update --rollback` change the model PointCloudCraft loads.
+- **App update notice (#120)**: PointCloudCraft tells you when a newer version is available. This notice is on by default and is opt-out: turn it off in Settings with **Check for updates**, or run PointCloudCraft with `--offline`. When enabled, the desktop app checks GitHub Releases at startup, at most once every 24 hours. The notice opens the release page. PointCloudCraft doesn't download or install the update itself.
+- **Model update banner (#123)**: PointCloudCraft reads the local `update-status.json` file that nilabs writes, both on launch and every hour, and makes no network call. The banner shows "New model available (vX)." with an Update button that runs `nilabs update`, shows progress and the result, and reloads the installed model. When model updates end within 30 days, the banner shows the date, plus a renewal link when the license server sends one. The banner shows nothing when the file is missing. Dismiss hides the banner for that model version only. It needs nilabs 0.2.3 or later.
+- **One update notice at a time (#123)**: the update banner shows an expired entitlement first, then a PointCloudCraft app update, then a model update, then an upcoming renewal reminder, with a "+N more" button for the other notices.
+- **Versioned model discovery (#123)**: loads the active nilabs model from `latest.json`, then the highest-versioned `corridor-*` folder, then `corridor`. Updates and `nilabs update --rollback` change the model PointCloudCraft loads.
+- **Tests for matching RPC and MCP tools (#121)**: automated tests check that the command interfaces offer the same operations. The description of the scene change tool now says that deleting a cloud removes it from the live scene.
+- **WinGet manifests for v1.4.0 (#117)**: the repository includes the packaging files needed to submit the previous release to WinGet.
+
+### Changed
+- **Renderer support for scalar-field coloring (#115)**: the renderer can now color points by a numeric value attached to each point. The viewer does not offer this display mode yet.
 
 ### Fixed
-- **OpenUSD `.usda` prim metadata syntax (`sim_export.rs`)**: moved `customData = { string ifcGuid = "..." }` into the `def Mesh (...)` metadata header so `pxr.Usd.Stage.Open` parses exported scenes cleanly.
-- **BCF 2.1 / 3.0 XML schema conformance (`bcf_export.rs`)**: BCF 3.0 now emits empty `<Version VersionId="3.0"/>`, nests `<Viewpoints><ViewPoint Guid="...">` inside `<Topic>`, and includes `<AspectRatio>` in `<PerspectiveCamera>`; both BCF 2.1 and 3.0 emit `<Visibility DefaultVisibility="true"/>` inside `<Components>`.
-- **`IFCRELNESTS` parent tracking in IFC auditor (`ifc_step_read.rs`, `ids_audit.rs`)**: nested alignment segments (`IfcAlignmentSegment` under `IfcAlignmentHorizontal` via `IfcRelNests`) are no longer falsely reported as `orphan_element` warnings.
+- **OpenUSD exports (#116)**: exported `.usda` files now put IFC identifiers where other programs expect them, so OpenUSD can open the scene.
+- **BCF exports (#116)**: BCF 2.1 and 3.0 files now follow their format rules more closely, including camera and visibility information.
+- **IFC audit (#116)**: alignment segments that belong to a road or rail alignment are no longer wrongly reported as having no parent.
 
 ## [1.4.0] - 2026-12-31
 

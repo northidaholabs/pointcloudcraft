@@ -342,7 +342,7 @@ features:
       - "Nav2|anchor_static\\.laz"
 
   - id: "in_app_update_notice"
-    since: "unreleased"
+    since: "1.4.1"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
