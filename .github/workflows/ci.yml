@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -75,3 +75,10 @@ jobs:
 
       - name: Compile UI & render crates
         run: cargo test --workspace --no-run
+
+      - name: Verify Linux GLIBC <= 2.35 compatibility
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p pcc-ui -p pcc-cli
+          python3 scripts/check_glibc_symbols.py --max-glibc 2.35 \
+            target/debug/pointcloudcraft target/debug/pcc
