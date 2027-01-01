@@ -544,7 +544,14 @@ impl PointCloud {
                     .to_string();
 
                 let (scalar_fields, opaque_extra_bytes, extra_layout) = match extra_decoder {
-                    Some(dec) => dec.finish(true)?,
+                    Some(dec) => match dec.finish(true) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            extra_bytes_warnings.push(format!("las_extra_bytes_ignored: {err}"));
+                            point_attrs = None;
+                            (Default::default(), None, Vec::new())
+                        }
+                    },
                     None => (Default::default(), None, Vec::new()),
                 };
                 let las_roundtrip = Some(Arc::new(crate::LasRoundtripMeta {

@@ -361,6 +361,7 @@ pub fn subsample_point_cloud(
             },
         );
     }
+    crate::scalar_las_vlr::validate_cloud_sidecar_lengths(cloud)?;
     let (kept, kept_indices, stats) = sink.finish_with_indices();
     if kept.is_empty() {
         return Err(PccError::InvalidData(

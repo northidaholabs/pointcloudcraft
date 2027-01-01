@@ -456,6 +456,7 @@ fn slice_cloud_from_mask(
     points: Vec<CloudPointGpu>,
     name: String,
 ) -> Result<PointCloud> {
+    crate::scalar_las_vlr::validate_cloud_sidecar_lengths(source)?;
     let mut cloud = cloud_from_points(source, points, name);
     for (k, sf) in &source.scalar_fields {
         cloud

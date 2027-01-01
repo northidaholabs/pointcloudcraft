@@ -641,6 +641,7 @@ pub fn bake_scalar_rgb(
     clamp_min: f64,
     clamp_max: f64,
 ) -> Result<PointCloud> {
+    crate::scalar_las_vlr::validate_cloud_sidecar_lengths(cloud)?;
     let field = cloud
         .scalar_fields
         .get(field_name)
@@ -684,18 +685,27 @@ pub fn apply_scalar_op(
     op: ScalarOp,
     out_name: impl Into<String>,
 ) -> Result<ScalarField> {
+    crate::scalar_las_vlr::validate_cloud_sidecar_lengths(cloud)?;
     let src = cloud
         .scalar_fields
         .get(src_name)
         .ok_or_else(|| PccError::InvalidData(format!("Scalar field '{src_name}' not found")))?;
     let n = src.values.len();
     let other = match &op {
-        ScalarOp::AddField(k) | ScalarOp::SubField(k) => Some(
-            cloud
+        ScalarOp::AddField(k) | ScalarOp::SubField(k) => {
+            let b = cloud
                 .scalar_fields
                 .get(k)
-                .ok_or_else(|| PccError::InvalidData(format!("Scalar field '{k}' not found")))?,
-        ),
+                .ok_or_else(|| PccError::InvalidData(format!("Scalar field '{k}' not found")))?;
+            let norm = |u: &Option<String>| u.as_deref().map(|s| s.trim().to_ascii_lowercase());
+            if norm(&src.unit) != norm(&b.unit) {
+                return Err(PccError::InvalidData(format!(
+                    "Cannot combine scalar fields '{src_name}' ({:?}) and '{k}' ({:?}): differing units",
+                    src.unit, b.unit
+                )));
+            }
+            Some(b)
+        }
         _ => None,
     };
     if let ScalarOp::Clamp { min, max } = op {

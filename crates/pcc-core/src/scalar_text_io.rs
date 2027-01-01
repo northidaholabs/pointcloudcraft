@@ -80,6 +80,18 @@ fn ply_type_name(sv: &ScalarValues) -> &'static str {
     }
 }
 
+fn write_ascii_float(w: &mut impl Write, v: f64) -> std::io::Result<()> {
+    if !v.is_finite() {
+        return write!(w, " NaN");
+    }
+    let s = format!("{v}");
+    if s.contains(['.', 'e', 'E']) {
+        write!(w, " {s}")
+    } else {
+        write!(w, " {s}.0")
+    }
+}
+
 /// Export `cloud` atomically to binary little-endian PLY with lossless companion `<name>_valid`.
 pub fn export_cloud_ply_with_scalars(
     cloud: &PointCloud,
@@ -97,12 +109,12 @@ pub fn export_cloud_ply_with_scalars(
     let mut header = format!(
         "ply\nformat binary_little_endian 1.0\nelement vertex {n}\nproperty double x\nproperty double y\nproperty double z\n"
     );
-    let mut used_names: BTreeSet<String> = ["x", "y", "z"].into_iter().map(String::from).collect();
+    let mut used_names: BTreeSet<String> = ["x", "y", "z", "red", "green", "blue", "r", "g", "b"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     if cloud.has_rgb {
         header.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\n");
-        for k in ["red", "green", "blue"] {
-            used_names.insert(k.into());
-        }
     }
     let mut cols: Vec<(&ScalarField, bool)> = Vec::new();
     for f in cloud.scalar_fields.values() {
@@ -199,7 +211,22 @@ pub fn export_cloud_ascii_with_scalars(
     let n = cloud.points.len();
     let (tmp_path, file) = create_sibling_tmp(out_path)?;
     let mut w = BufWriter::new(file);
-    let mut used_names: BTreeSet<String> = ["x", "y", "z"].into_iter().map(String::from).collect();
+    let mut used_names: BTreeSet<String> = [
+        "x",
+        "y",
+        "z",
+        "red",
+        "green",
+        "blue",
+        "r",
+        "g",
+        "b",
+        "intensity",
+        "classification",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let mut cols: Vec<(&ScalarField, bool)> = Vec::new();
     let mut hdr = String::from("x y z");
     for f in cloud.scalar_fields.values() {
@@ -209,7 +236,7 @@ pub fn export_cloud_ascii_with_scalars(
             .map(String::as_str)
             .unwrap_or(&f.name);
         validate_text_scalar_name(oname)?;
-        if !used_names.insert(oname.to_string()) {
+        if !used_names.insert(oname.to_ascii_lowercase()) {
             return Err(PccError::InvalidData(format!(
                 "Duplicate or reserved ASCII scalar field name '{oname}'"
             )));
@@ -226,7 +253,7 @@ pub fn export_cloud_ascii_with_scalars(
         if need_valid {
             let vname = format!("{oname}_valid");
             validate_text_scalar_name(&vname)?;
-            if !used_names.insert(vname.clone()) {
+            if !used_names.insert(vname.to_ascii_lowercase()) {
                 return Err(PccError::InvalidData(format!(
                     "Generated companion field '{vname}' collides with an existing ASCII column"
                 )));
@@ -252,7 +279,7 @@ pub fn export_cloud_ascii_with_scalars(
                 let invalid = !is_valid_at(f.valid_mask.as_deref().map(Vec::as_slice), i);
                 if f.scale.is_some() || f.offset.is_some() {
                     match f.physical_value(i) {
-                        Some(v) => write!(w, " {v}")?,
+                        Some(v) => write_ascii_float(&mut w, v)?,
                         None => write!(w, " NaN")?,
                     }
                 } else if invalid {
@@ -273,8 +300,8 @@ pub fn export_cloud_ascii_with_scalars(
                         ScalarValues::U32(v) => write!(w, " {}", v[i])?,
                         ScalarValues::I64(v) => write!(w, " {}", v[i])?,
                         ScalarValues::U64(v) => write!(w, " {}", v[i])?,
-                        ScalarValues::F32(v) => write!(w, " {}", v[i])?,
-                        ScalarValues::F64(v) => write!(w, " {}", v[i])?,
+                        ScalarValues::F32(v) => write_ascii_float(&mut w, f64::from(v[i]))?,
+                        ScalarValues::F64(v) => write_ascii_float(&mut w, v[i])?,
                     }
                 }
                 if need_valid {

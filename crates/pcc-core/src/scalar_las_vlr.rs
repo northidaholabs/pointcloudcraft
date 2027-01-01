@@ -424,6 +424,12 @@ impl LasExtraChunkDecoder {
                     d.data_type
                 )));
             }
+            if !d.scale.unwrap_or(1.0).is_finite() || !d.offset.unwrap_or(0.0).is_finite() {
+                return Err(PccError::InvalidData(format!(
+                    "LAS Extra Bytes descriptor '{}' has non-finite scale/offset",
+                    d.name
+                )));
+            }
             if d.data_type == 0 && d.byte_len == 0 {
                 return Err(PccError::InvalidData(format!(
                     "LAS Extra Bytes undocumented descriptor '{}' has invalid byte length 0",
@@ -638,6 +644,16 @@ pub(crate) fn validate_cloud_sidecar_lengths(cloud: &PointCloud) -> Result<()> {
                 op.data.len(),
                 op.bytes_per_point
             )));
+        }
+    }
+    if let Some(m) = &cloud.las_roundtrip {
+        if let Some(a) = &m.point_attrs {
+            if a.returns.len() != n {
+                return Err(PccError::InvalidData(format!(
+                    "LAS point_attrs length {} does not match point count {n}",
+                    a.returns.len()
+                )));
+            }
         }
     }
     Ok(())

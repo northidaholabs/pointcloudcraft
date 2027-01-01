@@ -208,6 +208,9 @@ pub fn merge_scalar_fields(
     clouds: &[&PointCloud],
     opts: ScalarMergeOptions,
 ) -> Result<(BTreeMap<String, ScalarField>, Vec<String>)> {
+    for c in clouds {
+        crate::scalar_las_vlr::validate_cloud_sidecar_lengths(c)?;
+    }
     let mut names = BTreeMap::<String, ()>::new();
     for c in clouds {
         for k in c.scalar_fields.keys() {

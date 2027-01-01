@@ -1713,3 +1713,156 @@ fn ascii_u64_above_2_53_followed_by_float_emits_widening_warning() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn las_nan_extra_bytes_scale_degrades_gracefully_with_warning() {
+    let dir = tmp_dir("eb_nan_scale");
+    let src = dir.join("nan_scale.las");
+    let mut builder = las::Builder::from((1, 4));
+    let mut pf = las::point::Format::new(7).unwrap();
+    pf.extra_bytes = 2;
+    builder.point_format = pf;
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Spec".into(),
+        record_id: 4,
+        description: "Extra Bytes".into(),
+        data: eb_record(0, 3, 0x08, "bad_scale", Some(f64::NAN), None),
+    });
+    let mut writer = las::Writer::from_path(&src, builder.into_header().unwrap()).unwrap();
+    writer
+        .write_point(las::Point {
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+            gps_time: Some(1.0),
+            color: Some(las::Color::new(10, 20, 30)),
+            extra_bytes: vec![1, 2],
+            ..Default::default()
+        })
+        .unwrap();
+    writer.close().unwrap();
+
+    let cloud = PointCloud::from_las_path(&src).unwrap();
+    assert_eq!(cloud.points.len(), 1);
+    assert!(cloud.scalar_fields.is_empty());
+    let warns = &cloud.las_roundtrip.as_ref().unwrap().extra_bytes_warnings;
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.starts_with("las_extra_bytes_ignored:") && w.contains("non-finite")),
+        "expected non-finite scale warning, got {warns:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_export_reserved_names_symmetric_with_import() {
+    let dir = tmp_dir("reserved_sym");
+    let mut c = simple_cloud("c", &[0.0, 1.0]);
+    for name in ["intensity", "r", "Classification"] {
+        c.scalar_fields.insert(
+            name.into(),
+            ScalarField::new(
+                name,
+                ScalarValues::U8(Arc::new(vec![1, 2])),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let def = ScalarExportOptions::default();
+    assert!(export_cloud_ascii_with_scalars(&c, &dir.join("res.txt"), &def).is_err());
+    assert!(export_cloud_ply_with_scalars(&c, &dir.join("res.ply"), &def).is_err());
+
+    c.scalar_fields.remove("r");
+    let ply_p = dir.join("ok.ply");
+    export_cloud_ply_with_scalars(&c, &ply_p, &def).unwrap();
+    let re = PointCloud::from_las_path(&ply_p).unwrap();
+    assert!(re.scalar_fields.contains_key("intensity"));
+    assert!(re.scalar_fields.contains_key("Classification"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_sidecar_lengths_fail_closed_in_merge_subset_and_subsample() {
+    let mut stale = simple_cloud("stale", &[0.0, 1.0]);
+    stale.scalar_fields.insert(
+        "s".into(),
+        ScalarField::new(
+            "s",
+            ScalarValues::U8(Arc::new(vec![42])), // len 1 != 2 points
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let other = simple_cloud("other", &[2.0]);
+    assert!(merge_clouds(&[&stale, &other], MergeOptions::default()).is_err());
+    assert!(subset_cloud(&stale, &[true, false], "sub").is_err());
+    assert!(
+        subsample_point_cloud(&stale, SubsampleMethod::RandomCount { count: 1, seed: 1 }).is_err()
+    );
+}
+
+#[test]
+fn apply_scalar_op_rejects_mixed_units() {
+    let mut c = simple_cloud("c", &[0.0, 1.0]);
+    c.scalar_fields.insert(
+        "a".into(),
+        ScalarField::new(
+            "a",
+            ScalarValues::F32(Arc::new(vec![1.0, 2.0])),
+            None,
+            None,
+            None,
+            Some("m".into()),
+        )
+        .unwrap(),
+    );
+    c.scalar_fields.insert(
+        "b".into(),
+        ScalarField::new(
+            "b",
+            ScalarValues::F32(Arc::new(vec![3.0, 4.0])),
+            None,
+            None,
+            None,
+            Some("us-ft".into()),
+        )
+        .unwrap(),
+    );
+    let err = apply_scalar_op(&c, "a", ScalarOp::AddField("b".into()), "sum").unwrap_err();
+    assert!(err.to_string().contains("differing units"), "{err}");
+}
+
+#[test]
+fn ascii_roundtrip_integral_f32_preserves_float_type() {
+    let dir = tmp_dir("ascii_f32_int");
+    let mut c = simple_cloud("c", &[0.0, 1.0]);
+    c.scalar_fields.insert(
+        "fv".into(),
+        ScalarField::new(
+            "fv",
+            ScalarValues::F32(Arc::new(vec![1.0, 2.0])),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let p = dir.join("fv.txt");
+    export_cloud_ascii_with_scalars(&c, &p, &ScalarExportOptions::default()).unwrap();
+    let fields = load_ascii_scalar_fields(&p, true).unwrap();
+    assert!(
+        fields["fv"].values.is_float(),
+        "expected float type preserved, got {}",
+        fields["fv"].values.type_name()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
