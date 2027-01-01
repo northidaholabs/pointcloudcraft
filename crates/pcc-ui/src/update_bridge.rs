@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 const SETTINGS_CHECK_TOOLTIP: &str =
-    "Check GitHub Releases once per 24 hours on startup. Sends one HTTPS GET with User-Agent only; no telemetry.";
+    "Check GitHub Releases once per 24 hours on startup. Sends one HTTPS GET with User-Agent and Accept headers; no telemetry.";
 
 pub(crate) struct UpdateCheckState {
     pub(crate) prefs_path: Option<PathBuf>,
@@ -490,5 +490,12 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn settings_tooltip_mentions_user_agent_and_accept_headers() {
+        assert!(SETTINGS_CHECK_TOOLTIP.contains("User-Agent"));
+        assert!(SETTINGS_CHECK_TOOLTIP.contains("Accept"));
+        assert!(!SETTINGS_CHECK_TOOLTIP.contains("User-Agent only"));
     }
 }
