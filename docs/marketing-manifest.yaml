@@ -37,7 +37,7 @@ features:
       - "cad/pointcloudcraft/index.html"
     required_terms:
       - "pcc mcp"
-      - "pcc batch"
+      - "CLI|headless"
 
   # --- Shipped in v1.0.0 ---
   - id: "inline_qa_modify_edit"
@@ -63,7 +63,7 @@ features:
     pr: "#56"
     since: "1.0.0"
     marketing_surfaces:
-      - "cad/pointcloudcraft/index.html"
+      - "cad/skill.md"
       - "cad/topodot-vs-mach9-vs-north-idaho-labs/index.html"
     required_terms:
       - "SOR|Statistical Outlier"
@@ -101,7 +101,7 @@ features:
     pr: "#71"
     since: "1.0.0"
     marketing_surfaces:
-      - "cad/pointcloudcraft/index.html"
+      - "cad/skill.md"
     required_terms:
       - "multi-tile|tiles"
       - "input_tiles|provenance"
@@ -121,8 +121,8 @@ features:
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
-      - "\\.pcc\\.json|workspace"
-      - "drag-and-drop|DXF overlay"
+      - "Drop in|drag-and-drop"
+      - "DXF|\\.dxf"
 
   - id: "draft_custom_layers_polygons"
     pr: "#62"
@@ -164,7 +164,7 @@ features:
     pr: "#69"
     since: "1.0.0"
     marketing_surfaces:
-      - "cad/pointcloudcraft/index.html"
+      - "cad/skill.md"
       - "cad/laz-to-civil3d-without-sbet/index.html"
     required_terms:
       - "US Survey Feet|us-ft"
@@ -193,7 +193,7 @@ features:
     pr: "#80, #81"
     since: "1.1.0"
     marketing_surfaces:
-      - "cad/pointcloudcraft/index.html"
+      - "cad/llms.txt"
     required_terms:
       - "SSE|Screen-Space Error|LOD"
       - "64-bit|compute"
@@ -202,7 +202,8 @@ features:
     pr: "#82, #83"
     since: "1.1.0"
     marketing_surfaces:
-      - "cad/pointcloudcraft/index.html"
+      - "cad/llms.txt"
+      - "bim/llms.txt"
     required_terms:
       - "COPC|out-of-core"
       - "quantized|LRU"
@@ -212,8 +213,9 @@ features:
     since: "1.2.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
+      - "bim/llms.txt"
     required_terms:
-      - "Cloth Simulation|CSF"
+      - "Cloth Simulation|CSF|Bare-earth ground classification"
       - "bare-earth|Ground"
 
   - id: "datum_helmert_icp_registration"
@@ -300,11 +302,20 @@ features:
   - id: "ifc43_corridor_surface_export"
     since: "1.4.0"
     marketing_surfaces:
+      - "bim/llms.txt"
+      - "bim/skill.md"
+    required_terms:
+      - "IFC4X3_ADD2|IFC 4\\.3"
+      - "IfcMapConversion|IfcAlignment|IfcTriangulatedFaceSet"
+
+  - id: "ifc43_public_landing"
+    since: "1.4.0"
+    marketing_surfaces:
       - "bim/index.html"
       - "cad/pointcloudcraft/index.html"
     required_terms:
       - "IFC4X3_ADD2|IFC 4\\.3"
-      - "IfcMapConversion|IfcAlignment|IfcTriangulatedFaceSet"
+      - "DTM|TIN|corridor"
 
   - id: "mesh_diff_and_bcf_export"
     since: "1.4.0"
@@ -326,11 +337,19 @@ features:
   - id: "ifc_ids_audit_and_fix"
     since: "1.4.0"
     marketing_surfaces:
-      - "bim/index.html"
       - "cad/pointcloudcraft/index.html"
+      - "bim/llms.txt"
+      - "bim/skill.md"
     required_terms:
       - "IDS 1\\.0|ids-audit|ifc-audit"
       - "ifc-fix|metadata fixer"
+
+  - id: "ifc_ids_audit_landing"
+    since: "1.4.0"
+    marketing_surfaces:
+      - "bim/index.html"
+    required_terms:
+      - "IDS 1\\.0|IFC / IDS"
 
   - id: "sim_robotics_export_pack"
     since: "1.4.0"
