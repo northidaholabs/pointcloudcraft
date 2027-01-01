@@ -22,6 +22,7 @@ pub(crate) struct ModelUpdateBannerState {
     pub(crate) result_text: Option<String>,
     enabled: bool,
     pub(crate) dismissed_renewal: Option<String>,
+    pub(crate) selected_notice: Option<Notice>,
 }
 
 impl Default for ModelUpdateBannerState {
@@ -35,6 +36,7 @@ impl Default for ModelUpdateBannerState {
             result_text: None,
             enabled: true,
             dismissed_renewal: None,
+            selected_notice: None,
         }
     }
 }
@@ -149,36 +151,113 @@ impl PccApp {
         self.model_update.result_text = None;
     }
 
-    pub(crate) fn draw_model_update_banner(&mut self, ctx: &egui::Context) {
-        if !self.model_update.enabled {
-            return;
-        }
-        let banner: BannerModel = banner_for(
+    fn current_banner(&self) -> BannerModel {
+        let mut banner = banner_for(
             self.model_update.status.as_ref(),
             self.model_update.dismissed_version.as_deref(),
             now_unix(),
         );
+        if banner.renewal_date.is_some()
+            && banner.renewal_date == self.model_update.dismissed_renewal
+        {
+            banner.renewal_date = None;
+            banner.renew_link = None;
+        }
+        if self
+            .model_update
+            .status
+            .as_ref()
+            .and_then(|s| s.local_entitled)
+            == Some(false)
+        {
+            // An expired entitlement gets the renewal notice, not an Update button.
+            banner.new_version = None;
+        }
+        banner
+    }
+
+    pub(crate) fn notice_queue(&self) -> Vec<Notice> {
+        let banner = self.current_banner();
+        let expired_entitlement = self
+            .model_update
+            .status
+            .as_ref()
+            .and_then(|s| s.local_entitled)
+            == Some(false);
+        notice_queue(
+            self.update_check.visible_update().is_some(),
+            &banner,
+            expired_entitlement,
+            self.model_update.update_rx.is_some() || self.model_update.result_text.is_some(),
+        )
+    }
+
+    pub(crate) fn selected_notice(&self, queue: &[Notice]) -> Option<Notice> {
+        self.model_update
+            .selected_notice
+            .filter(|n| queue.contains(n))
+            .or_else(|| queue.first().copied())
+    }
+
+    pub(crate) fn rotate_notice(&mut self, queue: &[Notice], current: Notice) {
+        self.model_update.selected_notice = next_notice(queue, current);
+    }
+
+    fn dismiss_notice(&mut self, notice: Notice) {
+        let banner = self.current_banner();
+        match notice {
+            Notice::Expired | Notice::Renewal => {
+                self.model_update.dismissed_renewal = banner.renewal_date.clone();
+            }
+            Notice::Model => {
+                if banner.new_version.is_some() {
+                    self.model_update.dismissed_version = banner.new_version.clone();
+                }
+                self.model_update.result_text = None;
+            }
+            Notice::App => {}
+        }
+        self.model_update.selected_notice = None;
+    }
+
+    pub(crate) fn draw_model_notice(
+        &mut self,
+        ctx: &egui::Context,
+        notice: Notice,
+        remaining: usize,
+    ) {
+        let banner = self.current_banner();
         let running = self.model_update.update_rx.is_some();
         let result = self.model_update.result_text.clone();
-        if banner.is_empty() && !running && result.is_none() {
-            // Keep the hourly re-read going while the banner is hidden.
-            ctx.request_repaint_after(Duration::from_secs(REREAD_INTERVAL_SECS));
-            return;
-        }
         let mut start_update = false;
         let mut dismiss = false;
         let mut close_result = false;
+        let mut next = false;
         let mut open_link: Option<String> = None;
-        egui::TopBottomPanel::top("model_update_banner")
+        egui::TopBottomPanel::top("pcc_update_banner")
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(30, 41, 59))
-                    .inner_margin(egui::Margin::symmetric(10, 4)),
+                    .fill(crate::theme::CARD_SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, crate::theme::BORDER_CYAN_SOFT))
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(label) = banner.update_label() {
-                        ui.label(egui::RichText::new(label).strong());
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if notice == Notice::Model {
+                        if let Some(label) = banner.update_label() {
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .small()
+                                    .strong()
+                                    .color(crate::theme::ACCENT_CYAN_HOVER),
+                            );
+                            if !running
+                                && ui.add(crate::theme::pill_button("Update", true)).clicked()
+                            {
+                                start_update = true;
+                            }
+                        }
                         if running {
                             ui.spinner();
                             let secs = self
@@ -186,67 +265,124 @@ impl PccApp {
                                 .update_started
                                 .map(|t| t.elapsed().as_secs())
                                 .unwrap_or(0);
-                            ui.label(format!("Updating... {secs}s"));
-                        } else if ui.button("Update").clicked() {
-                            start_update = true;
+                            ui.label(egui::RichText::new(format!("Updating... {secs}s")).small());
                         }
-                    } else if running {
-                        ui.spinner();
-                        ui.label("Updating...");
-                    }
-                    if let Some(date) = &banner.renewal_date {
+                        if let Some(text) = &result {
+                            ui.label(egui::RichText::new(text).small());
+                            if ui.add(crate::theme::pill_button("OK", false)).clicked() {
+                                close_result = true;
+                            }
+                        }
+                    } else if let Some(date) = &banner.renewal_date {
                         let text = if banner.renewal_ended {
                             format!("Model updates ended on {date}.")
                         } else {
                             format!("Model updates end on {date}.")
                         };
-                        ui.label(text);
+                        ui.label(
+                            egui::RichText::new(text)
+                                .small()
+                                .strong()
+                                .color(crate::theme::ACCENT_CYAN_HOVER),
+                        );
                         if let Some(link) = &banner.renew_link {
-                            if ui.link("Renew").clicked() {
+                            if ui.add(crate::theme::pill_button("Renew", true)).clicked() {
                                 open_link = Some(link.clone());
                             }
                         }
                     }
-                    if let Some(text) = &result {
-                        ui.label(text);
-                        if ui.small_button("OK").clicked() {
-                            close_result = true;
-                        }
+                    if remaining > 0
+                        && ui
+                            .add(crate::theme::pill_button(
+                                format!("+{remaining} more"),
+                                false,
+                            ))
+                            .on_hover_text("Show the next notice")
+                            .clicked()
+                    {
+                        next = true;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !(notice == Notice::Model && running) {
+                        let hint = if notice == Notice::Model {
+                            "Hide for this model version"
+                        } else {
+                            "Hide this renewal reminder"
+                        };
                         if ui
-                            .small_button("Dismiss")
-                            .on_hover_text("Hide for this model version")
+                            .add(crate::theme::pill_button("Dismiss", false))
+                            .on_hover_text(hint)
                             .clicked()
                         {
                             dismiss = true;
                         }
-                    });
+                    }
                 });
             });
         if start_update {
             self.start_nilabs_update();
+            self.model_update.selected_notice = Some(Notice::Model);
         }
         if let Some(link) = open_link {
             ctx.open_url(egui::OpenUrl::new_tab(link));
         }
         if close_result {
             self.model_update.result_text = None;
+            self.model_update.selected_notice = None;
         }
         if dismiss {
-            self.model_update.dismissed_version = self
-                .model_update
-                .status
-                .as_ref()
-                .and_then(|s| s.available_version.clone());
-            self.model_update.result_text = None;
-            self.model_update.dismissed_renewal = banner.renewal_date.clone();
+            self.dismiss_notice(notice);
+        } else if next {
+            let queue = self.notice_queue();
+            self.rotate_notice(&queue, notice);
         }
         if running {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else {
             ctx.request_repaint_after(Duration::from_secs(REREAD_INTERVAL_SECS));
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Expired,
+    App,
+    Model,
+    Renewal,
+}
+
+/// Order: expired entitlement, app update, model update, then an upcoming renewal.
+pub(crate) fn notice_queue(
+    app_update: bool,
+    banner: &BannerModel,
+    expired_entitlement: bool,
+    model_activity: bool,
+) -> Vec<Notice> {
+    let mut queue = Vec::new();
+    let renewal = banner.renewal_date.is_some();
+    let expired = renewal && (banner.renewal_ended || expired_entitlement);
+    if expired {
+        queue.push(Notice::Expired);
+    }
+    if app_update {
+        queue.push(Notice::App);
+    }
+    if banner.new_version.is_some() || model_activity {
+        queue.push(Notice::Model);
+    }
+    if renewal && !expired {
+        queue.push(Notice::Renewal);
+    }
+    queue
+}
+
+fn next_notice(queue: &[Notice], current: Notice) -> Option<Notice> {
+    if queue.is_empty() {
+        return None;
+    }
+    match queue.iter().position(|n| *n == current) {
+        Some(i) => Some(queue[(i + 1) % queue.len()]),
+        None => queue.first().copied(),
     }
 }
 
@@ -266,5 +402,80 @@ mod tests {
             summarize_output("", "", false),
             "Update failed. The installed model was not changed."
         );
+    }
+    fn banner(update: bool, renewal: bool, ended: bool) -> BannerModel {
+        BannerModel {
+            new_version: update.then(|| "v6.4".to_string()),
+            renewal_date: renewal.then(|| "2027-01-20".to_string()),
+            renewal_ended: ended,
+            renew_link: None,
+        }
+    }
+
+    #[test]
+    fn notices_follow_priority_order() {
+        assert_eq!(
+            notice_queue(true, &banner(true, true, true), true, false),
+            vec![Notice::Expired, Notice::App, Notice::Model]
+        );
+        assert_eq!(
+            notice_queue(true, &banner(true, true, false), false, false),
+            vec![Notice::App, Notice::Model, Notice::Renewal]
+        );
+        assert!(notice_queue(false, &BannerModel::default(), false, false).is_empty());
+    }
+
+    #[test]
+    fn more_button_rotates_through_notices() {
+        let q = vec![Notice::Expired, Notice::App, Notice::Model];
+        assert_eq!(next_notice(&q, Notice::Expired), Some(Notice::App));
+        assert_eq!(next_notice(&q, Notice::App), Some(Notice::Model));
+        assert_eq!(next_notice(&q, Notice::Model), Some(Notice::Expired));
+        assert_eq!(next_notice(&[], Notice::App), None);
+    }
+
+    #[test]
+    fn expired_entitlement_without_past_date_has_first_priority() {
+        assert_eq!(
+            notice_queue(true, &banner(false, true, false), true, false),
+            vec![Notice::Expired, Notice::App]
+        );
+    }
+    #[test]
+    fn dismissing_each_notice_reveals_the_next_one() {
+        let mut app = crate::test_app(false);
+        app.model_update.status = Some(ModelUpdateStatus {
+            local_expires_at: Some("2020-01-01T00:00:00Z".into()),
+            available_version: Some("v6.4".into()),
+            update_available: true,
+            ..Default::default()
+        });
+        app.update_check.ctx.offline_mode = false;
+        app.update_check.ctx.headless_mode = false;
+        app.update_check.prefs.check_for_updates = true;
+        app.update_check.available_update = Some(pcc_core::AvailableUpdate {
+            version: "9.9.9".into(),
+            release_url: "https://example.com/release".into(),
+        });
+
+        let q = app.notice_queue();
+        assert_eq!(q, vec![Notice::Expired, Notice::App, Notice::Model]);
+        assert_eq!(app.selected_notice(&q), Some(Notice::Expired));
+
+        app.dismiss_notice(Notice::Expired);
+        let q = app.notice_queue();
+        assert_eq!(app.selected_notice(&q), Some(Notice::App));
+
+        app.update_check.dismiss_for_session();
+        let q = app.notice_queue();
+        assert_eq!(q, vec![Notice::Model]);
+
+        app.dismiss_notice(Notice::Model);
+        assert!(app.notice_queue().is_empty());
+
+        if let Some(status) = app.model_update.status.as_mut() {
+            status.available_version = Some("v6.5".into());
+        }
+        assert_eq!(app.notice_queue(), vec![Notice::Model]);
     }
 }

@@ -520,9 +520,6 @@ impl eframe::App for PccApp {
         self.draw_top_bar(ctx);
         self.draw_update_banner(ctx);
 
-        // nilabs model update and renewal banner (reads a local status file only)
-        self.draw_model_update_banner(ctx);
-
         // Bottom Status Bar
         self.draw_status_bar(ctx);
 
