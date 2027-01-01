@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate or verify WinGet 1.6.0 manifests for PointCloudCraft releases.
+"""Generate or verify WinGet 1.28.0 manifests for PointCloudCraft releases.
 
 Usage:
   python3 scripts/generate_winget_manifests.py --version 1.1.0 --sha256 <64-hex> [--update-readme]
@@ -67,14 +67,16 @@ def render_manifests(version: str, sha256_upper: str) -> dict[str, str]:
     stage = f"pointcloudcraft-v{v}-windows-x86_64"
 
     version_yaml = (
-        "# Created with North Idaho Labs release packaging (WinGet 1.6.0)\n"
+        "# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json\n"
+        "# Created with North Idaho Labs release packaging (WinGet 1.28.0)\n"
         "PackageIdentifier: NorthIdahoLabs.PointCloudCraft\n"
         f"PackageVersion: {v}\n"
         "DefaultLocale: en-US\n"
         "ManifestType: version\n"
-        "ManifestVersion: 1.6.0\n"
+        "ManifestVersion: 1.28.0\n"
     )
     installer_yaml = (
+        "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json\n"
         "PackageIdentifier: NorthIdahoLabs.PointCloudCraft\n"
         f"PackageVersion: {v}\n"
         "InstallerType: zip\n"
@@ -98,9 +100,10 @@ def render_manifests(version: str, sha256_upper: str) -> dict[str, str]:
         f"    InstallerUrl: https://github.com/northidaholabs/pointcloudcraft/releases/download/v{v}/{zip_name}\n"
         f"    InstallerSha256: {h}\n"
         "ManifestType: installer\n"
-        "ManifestVersion: 1.6.0\n"
+        "ManifestVersion: 1.28.0\n"
     )
     locale_yaml = (
+        "# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json\n"
         "PackageIdentifier: NorthIdahoLabs.PointCloudCraft\n"
         f"PackageVersion: {v}\n"
         "PackageLocale: en-US\n"
@@ -131,7 +134,7 @@ def render_manifests(version: str, sha256_upper: str) -> dict[str, str]:
         "  - rust\n"
         f"ReleaseNotesUrl: https://github.com/northidaholabs/pointcloudcraft/releases/tag/v{v}\n"
         "ManifestType: defaultLocale\n"
-        "ManifestVersion: 1.6.0\n"
+        "ManifestVersion: 1.28.0\n"
     )
     return {
         "NorthIdahoLabs.PointCloudCraft.yaml": version_yaml,
@@ -201,7 +204,7 @@ def update_packaging_readme(readme_path: Path, version: str, sha256_upper: str) 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Generate or verify WinGet 1.6.0 manifests for PointCloudCraft.")
+    p = argparse.ArgumentParser(description="Generate or verify WinGet 1.28.0 manifests for PointCloudCraft.")
     p.add_argument("--version", required=True, help="Release version X.Y.Z (without leading 'v').")
     p.add_argument("--sha256", help="Windows zip SHA-256 (64 hex chars).")
     p.add_argument("--sha256sums-file", type=Path, help="Path to SHA256SUMS.txt.")
