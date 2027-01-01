@@ -27,7 +27,7 @@ pub(crate) fn scene_mcp_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "pcc_scene_mutate",
-            "description": "Mutate a cloud in the live PointCloudCraft Scene Tree: rename, clone, delete, or visibility.",
+            "description": "Mutate a cloud in the live PointCloudCraft Scene Tree: rename, clone, delete (destructive: removes the cloud from the live scene), or visibility.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action", "id"],
