@@ -14,7 +14,7 @@ impl PccApp {
         let rgb_tip = if self.cloud.has_rgb {
             "RGB Color Lens (1)"
         } else {
-            "RGB Color Lens (1) — this scan has no RGB channels"
+            "RGB Color Lens (1): this scan has no RGB channels"
         };
         let asprs_label = if self.cloud.has_classifications {
             "ASPRS"
@@ -24,14 +24,14 @@ impl PccApp {
         let asprs_tip = if self.cloud.has_classifications {
             "ASPRS Classification Lens (4)"
         } else {
-            "ASPRS Classification Lens (4) — unclassified scan (all Class 0)"
+            "ASPRS Classification Lens (4): unclassified scan (all Class 0)"
         };
         let scalar_has = !self.cloud.scalar_fields.is_empty();
         let scalar_label = if scalar_has { "Scalar" } else { "Scalar (n/a)" };
         let scalar_tip = if scalar_has {
-            "Scalar Field Lens (5) — click to inspect active scalar field"
+            "Scalar Field Lens (5): click to inspect active scalar field"
         } else {
-            "Scalar Field Lens (5) — no scalar fields attached"
+            "Scalar Field Lens (5): no scalar fields attached"
         };
         for (mode, label, tip) in [
             (ColorMode::Rgb, rgb_label, rgb_tip),
