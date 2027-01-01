@@ -4,6 +4,8 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-31
+
 ### Added
 - **Pure-Rust Survey-Locked Sim & Robotics Export Pack (`Export -> Sim / Robotics Pack (.usda + Nav2)…` / `pcc export-sim` / `pcc.export_sim` / `pcc_export_sim`)**: compiles a registered scene into plain-text OpenUSD (`scene.usda` with `metersPerUnit = 1.0`, `upAxis = "Z"`, `UsdPhysics.CollisionAPI`, `ifcGuid`, `worldOrigin`, and `receiptSha256`), binary glTF 2.0 (`scene.glb` preserving `extras.ifc_guid`), ROS 2 / Nav2 2D occupancy grid(s) (`map.pgm` + `map.yaml` or multi-floor `map_floor_<N>.*`, ignoring overhead beams above `z_max` and noise classes `7, 18`), voxelized `anchor_static.laz` ICP localization prior, `sim_manifest.json`, and `receipt.json`; also gives the BIM modal windows opaque panel fills and staggered default positions.
 - **Pure-Rust IFC / IDS 1.0 Pre-Flight Auditor & Non-Destructive Metadata Fixer (`Survey -> IFC / IDS Pre-Flight Audit…` / `pcc ifc-audit` / `pcc ifc-fix` / `pcc.ifc_audit` / `pcc_ifc_audit` / `pcc_ifc_fix`)**: parses `IFC2X3`, `IFC4`, and `IFC4X3_ADD2` STEP files (comments, multiline, escaped strings, typed selects) into an indexed graph, evaluates structural hygiene (duplicate/malformed GUIDs, missing/non-finite CRS/MapConversion, unit mismatch, orphan elements, empty `Pset_*`) and buildingSMART **IDS 1.0 XML** (all 6 core facets + `xs:restriction` bounds/enum/pattern), emits `pcc.ifc_audit.v1` JSON, standalone HTML, and optional `.bcfzip` decks, and performs opt-in non-destructive metadata fixes preserving geometry entities byte-identical with `old_guid -> new_guid` patch logs (`pcc.ifc_fix_patch.v1`) and `receipt.json`.
