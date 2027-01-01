@@ -200,7 +200,21 @@ impl PccApp {
         }
     }
 
+    /// Single notice area: expired entitlement, then app update, then model update.
     pub(crate) fn draw_update_banner(&mut self, ctx: &egui::Context) {
+        let queue = self.notice_queue();
+        let Some(notice) = self.selected_notice(&queue) else {
+            // Keep the hourly read of the local model status file going.
+            ctx.request_repaint_after(std::time::Duration::from_secs(
+                pcc_core::model_update_status::REREAD_INTERVAL_SECS,
+            ));
+            return;
+        };
+        let remaining = queue.len().saturating_sub(1);
+        if notice != crate::model_update_banner::Notice::App {
+            self.draw_model_notice(ctx, notice, remaining);
+            return;
+        }
         let Some(update) = self.update_check.visible_update().cloned() else {
             return;
         };
@@ -214,6 +228,7 @@ impl PccApp {
         let mut copy_winget = false;
         let mut skip = false;
         let mut dismiss = false;
+        let mut next = false;
 
         egui::TopBottomPanel::top("pcc_update_banner")
             .frame(frame)
@@ -252,6 +267,14 @@ impl PccApp {
                     {
                         skip = true;
                     }
+                    if remaining > 0
+                        && ui
+                            .add(theme::pill_button(format!("+{remaining} more"), false))
+                            .on_hover_text("Show the next notice")
+                            .clicked()
+                    {
+                        next = true;
+                    }
                     if ui
                         .add(theme::pill_button("Dismiss", false))
                         .on_hover_text("Dismiss for this session")
@@ -274,6 +297,14 @@ impl PccApp {
         } else if dismiss {
             self.update_check.dismiss_for_session();
         }
+        if skip || dismiss {
+            self.model_update.selected_notice = None;
+        } else if next {
+            self.rotate_notice(&queue, notice);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(
+            pcc_core::model_update_status::REREAD_INTERVAL_SECS,
+        ));
     }
 
     pub(crate) fn draw_settings_menu(&mut self, ui: &mut egui::Ui) {

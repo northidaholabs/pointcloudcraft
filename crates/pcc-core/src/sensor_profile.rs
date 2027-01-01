@@ -383,12 +383,140 @@ pub fn discover_native_model_dir_exact(
             }
         }
     }
+    if profile == ResolvedProfile::Mls {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+            .map(PathBuf::from);
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(root) = platform_models_root_dir() {
+            roots.push(root);
+        }
+        if let Some(h) = &home {
+            // nilabs installs .nilm bundles into this folder on every platform.
+            let nilabs_root = h
+                .join(".local")
+                .join("share")
+                .join("pointcloudcraft")
+                .join("models");
+            if !roots.contains(&nilabs_root) {
+                roots.push(nilabs_root);
+            }
+        }
+        let nilabs_models = home.as_ref().map(|h| h.join(".nilabs").join("models"));
+        return discover_user_mls_model(&roots, nilabs_models.as_deref());
+    }
     if let Some(data_dir) = platform_model_data_dir_for_profile(profile) {
         if has_manifest(&data_dir) {
             return Some(data_dir);
         }
     }
     None
+}
+
+fn safe_model_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("..")
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.chars().any(char::is_control)
+}
+
+fn is_mls_model_dir(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)) else {
+        return false;
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v.get("profile").and_then(|p| p.as_str()) != Some("airborne"),
+        Err(_) => false,
+    }
+}
+
+/// Numeric version of a folder named corridor-v6.3 or corridor-6.3.
+/// Other folders such as corridor-airborne and corridor-topo are not versions.
+fn corridor_folder_version(name: &str) -> Option<Vec<u64>> {
+    let rest = name.strip_prefix("corridor-")?;
+    let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
+    if rest.is_empty() {
+        return None;
+    }
+    rest.split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                part.parse::<u64>().ok()
+            }
+        })
+        .collect()
+}
+
+fn active_nilabs_version(nilabs_models: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(nilabs_models.join("latest.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if doc.get("schema").and_then(|v| v.as_str()) != Some("nilabs-local-weights/v1") {
+        return None;
+    }
+    doc.get("artifacts")?.as_array()?.iter().find_map(|art| {
+        if art.get("kind").and_then(|v| v.as_str()) == Some("nilm_bundle") {
+            art.get("version")
+                .and_then(|v| v.as_str())
+                .filter(|v| safe_model_component(v))
+                .map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// Resolve the user's MLS model: the active version in nilabs latest.json, then the
+/// highest-versioned corridor-* folder, then the plain corridor folder.
+pub fn discover_user_mls_model(roots: &[PathBuf], nilabs_models: Option<&Path>) -> Option<PathBuf> {
+    if let Some(version) = nilabs_models.and_then(active_nilabs_version) {
+        let name = if version.starts_with("corridor-") {
+            version
+        } else {
+            format!("corridor-{version}")
+        };
+        for root in roots {
+            let candidate = root.join(&name);
+            if is_mls_model_dir(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for root in roots {
+        let mut best: Option<(Vec<u64>, PathBuf)> = None;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(mut version) = name.to_str().and_then(corridor_folder_version) else {
+                    continue;
+                };
+                let dir = entry.path();
+                if !is_mls_model_dir(&dir) {
+                    continue;
+                }
+                while version.last() == Some(&0) {
+                    version.pop();
+                }
+                if best
+                    .as_ref()
+                    .map(|(current, _)| version > *current)
+                    .unwrap_or(true)
+                {
+                    best = Some((version, dir));
+                }
+            }
+        }
+        if let Some((_, dir)) = best {
+            return Some(dir);
+        }
+    }
+    roots
+        .first()
+        .map(|root| root.join("corridor"))
+        .filter(|plain| has_manifest(plain))
 }
 
 /// Discover a native ONNX model directory for `profile`, with graceful fallback to the other
@@ -525,5 +653,103 @@ mod tests {
         assert_eq!(force_air.profile, ResolvedProfile::Airborne);
         assert!(force_air.overridden);
         assert_eq!(force_air.requested, SensorProfile::Airborne);
+    }
+}
+
+#[cfg(test)]
+mod versioned_model_discovery_tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "pcc_versioned_models_{}_{}",
+                label,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+        fn model(&self, name: &str, profile: Option<&str>) {
+            let dir = self.0.join("pcc").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut v = serde_json::json!({"version": name});
+            if let Some(p) = profile {
+                v["profile"] = serde_json::json!(p);
+            }
+            std::fs::write(dir.join(MANIFEST_FILENAME), v.to_string()).unwrap();
+        }
+        fn active(&self, version: &str) {
+            let dir = self.0.join("nilabs");
+            std::fs::create_dir_all(&dir).unwrap();
+            let v = serde_json::json!({
+                "schema": "nilabs-local-weights/v1",
+                "artifacts": [{"engine": "corridor_nilm", "kind": "nilm_bundle", "version": version}]
+            });
+            std::fs::write(dir.join("latest.json"), v.to_string()).unwrap();
+        }
+        fn find(&self) -> Option<String> {
+            discover_user_mls_model(&[self.0.join("pcc")], Some(&self.0.join("nilabs")))
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn follows_active_nilabs_version_through_update_and_rollback() {
+        let t = Temp::new("active");
+        t.model("corridor", None);
+        t.model("corridor-v6.2", None);
+        t.model("corridor-v6.3", Some("mls"));
+        t.active("v6.3");
+        assert_eq!(t.find().as_deref(), Some("corridor-v6.3"));
+        t.active("v6.2");
+        assert_eq!(t.find().as_deref(), Some("corridor-v6.2"));
+        t.active("v6.3");
+        assert_eq!(t.find().as_deref(), Some("corridor-v6.3"));
+    }
+
+    #[test]
+    fn falls_back_to_highest_numeric_version_and_ignores_other_profiles() {
+        let t = Temp::new("highest");
+        t.model("corridor", None);
+        t.model("corridor-v6.2", None);
+        t.model("corridor-v6.10", None);
+        t.model("corridor-v6.9", None);
+        t.model("corridor-airborne", Some("airborne"));
+        t.model("corridor-topo", None);
+        t.model("corridor-v99.0", Some("airborne"));
+        std::fs::create_dir_all(t.0.join("pcc").join("corridor-v100.0")).unwrap();
+        assert_eq!(t.find().as_deref(), Some("corridor-v6.10"));
+        t.active("../v6.2");
+        assert_eq!(t.find().as_deref(), Some("corridor-v6.10"));
+        t.active("v7.0");
+        assert_eq!(t.find().as_deref(), Some("corridor-v6.10"));
+    }
+
+    #[test]
+    fn falls_back_to_plain_corridor_or_none() {
+        let t = Temp::new("plain");
+        assert_eq!(t.find(), None);
+        t.model("corridor", None);
+        assert_eq!(t.find().as_deref(), Some("corridor"));
+    }
+
+    #[test]
+    #[ignore = "reads a temporary home prepared by the end-to-end check"]
+    fn e2e_discover_from_environment() {
+        let dir = discover_native_model_dir_exact(None, ResolvedProfile::Mls).expect("model");
+        let bundle = crate::load_and_verify_manifest(&dir).expect("verified model");
+        println!(
+            "E2E_MODEL dir={} version={}",
+            dir.display(),
+            bundle.manifest.version
+        );
     }
 }
