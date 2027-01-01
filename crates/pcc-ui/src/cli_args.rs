@@ -25,7 +25,7 @@ pub(crate) fn help_text() -> String {
          Arguments:\n  \
            [PATH]               Optional point cloud, workspace, or DXF file to open on startup\n\n\
          Options:\n  \
-           --offline            Skip startup update checks\n  \
+           --offline            Skip the startup update check\n  \
            --screenshot <PATH>  Capture a screenshot to <PATH> and exit\n  \
            -h, --help           Print help\n  \
            -V, --version        Print version"
@@ -144,7 +144,7 @@ mod tests {
         let text = help_text();
         assert!(text.contains("Usage: pointcloudcraft [OPTIONS] [PATH]"));
         assert!(text.contains("--offline"));
-        assert!(text.contains("--offline            Skip startup update checks"));
+        assert!(text.contains("--offline            Skip the startup update check"));
         assert!(!text.contains("Run offline"));
         assert!(text.contains("--screenshot"));
         assert!(text.contains("--help"));

@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 const SETTINGS_CHECK_TOOLTIP: &str =
-    "Check GitHub Releases once per 24 hours on startup. Sends one HTTPS GET with User-Agent and Accept headers; no telemetry.";
+    "Once a day at startup, PointCloudCraft asks GitHub if there's a newer release. No telemetry, and nothing downloads.";
 
 pub(crate) struct UpdateCheckState {
     pub(crate) prefs_path: Option<PathBuf>,
@@ -493,9 +493,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_tooltip_mentions_user_agent_and_accept_headers() {
-        assert!(SETTINGS_CHECK_TOOLTIP.contains("User-Agent"));
-        assert!(SETTINGS_CHECK_TOOLTIP.contains("Accept"));
-        assert!(!SETTINGS_CHECK_TOOLTIP.contains("User-Agent only"));
+    fn settings_tooltip_uses_plain_writing_critic_copy() {
+        assert_eq!(
+            SETTINGS_CHECK_TOOLTIP,
+            "Once a day at startup, PointCloudCraft asks GitHub if there's a newer release. No telemetry, and nothing downloads."
+        );
     }
 }
