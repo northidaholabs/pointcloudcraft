@@ -18,6 +18,10 @@ struct Uniforms {
     intensity_min: f32,
     intensity_max: f32,
     render_flags: u32,
+    scalar_min: f32,
+    scalar_max: f32,
+    scalar_colormap: u32,
+    scalar_flags: u32,
 };
 
 struct ChunkMeta {
@@ -44,6 +48,8 @@ var<storage, read> points_raw: array<u32>;
 var<uniform> chunk_info: ChunkMeta;
 @group(1) @binding(2)
 var<uniform> q16_u: ChunkQ16Uniform;
+@group(1) @binding(3)
+var<storage, read> aux_u32: array<u32>;
 
 fn asprs_color(cls: u32) -> vec3<f32> {
     switch cls {
@@ -92,7 +98,7 @@ fn intensity_ramp(t: f32, cmap: u32) -> vec3<f32> {
     return col;
 }
 
-fn shade_and_splat_u64(pos: vec3<f32>, rgba_u32: u32, packed_ic: u32) {
+fn shade_and_splat_u64(pos: vec3<f32>, rgba_u32: u32, packed_ic: u32, point_idx: u32) {
     if (u.slice_enabled != 0u) {
         if (pos.x < u.slice_min.x || pos.x > u.slice_max.x ||
             pos.y < u.slice_min.y || pos.y > u.slice_max.y ||
@@ -122,6 +128,9 @@ fn shade_and_splat_u64(pos: vec3<f32>, rgba_u32: u32, packed_ic: u32) {
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
         base_color = elevation_ramp((pos.z - u.z_min) / denom);
+    } else if (u.color_mode == 4u) {
+        let aux_idx = min(point_idx, arrayLength(&aux_u32) - 1u);
+        base_color = scalar_color_from_u32(aux_u32[aux_idx]);
     } else {
         base_color = asprs_color(classification);
     }
@@ -168,7 +177,7 @@ fn cs_raster_u64(@builtin(global_invocation_id) gid: vec3<u32>) {
         bitcast<f32>(points_raw[base + 1u]),
         bitcast<f32>(points_raw[base + 2u]),
     );
-    shade_and_splat_u64(pos, points_raw[base + 3u], packed_ic);
+    shade_and_splat_u64(pos, points_raw[base + 3u], packed_ic, idx);
 }
 
 @compute @workgroup_size(256)
@@ -194,7 +203,7 @@ fn cs_raster_u64_q16(@builtin(global_invocation_id) gid: vec3<u32>) {
     let qy = f32(w0 >> 16u);
     let qz = f32(w1 & 0xFFFFu);
     let pos = q16_u.origin.xyz + vec3<f32>(qx, qy, qz) * q16_u.scale.xyz;
-    shade_and_splat_u64(pos, points_raw[base + 2u], packed_ic);
+    shade_and_splat_u64(pos, points_raw[base + 2u], packed_ic, idx);
 }
 
 // Clear / dilate / resolve view the same 8-byte/pixel buffer as plain `u32` pairs [lo=rgba, hi=depth].

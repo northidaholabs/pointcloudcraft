@@ -13,6 +13,10 @@ struct Uniforms {
     intensity_min: f32,
     intensity_max: f32,
     render_flags: u32,
+    scalar_min: f32,
+    scalar_max: f32,
+    scalar_colormap: u32,
+    scalar_flags: u32,
 };
 
 struct ChunkQ16Uniform {
@@ -24,6 +28,8 @@ struct ChunkQ16Uniform {
 var<uniform> u: Uniforms;
 @group(1) @binding(0)
 var<uniform> cq: ChunkQ16Uniform;
+@group(1) @binding(1)
+var<storage, read> aux_u32: array<u32>;
 
 struct PointInstanceQ16 {
     @location(0) pos_q: vec4<u32>,
@@ -85,7 +91,7 @@ fn intensity_ramp(t: f32, cmap: u32) -> vec3<f32> {
 }
 
 @vertex
-fn vs_points_q16(@builtin(vertex_index) vid: u32, inst: PointInstanceQ16) -> VsOut {
+fn vs_points_q16(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32, inst: PointInstanceQ16) -> VsOut {
     var out: VsOut;
     let cls_check = inst.packed_ic & 0xFFu;
     if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
@@ -137,6 +143,9 @@ fn vs_points_q16(@builtin(vertex_index) vid: u32, inst: PointInstanceQ16) -> VsO
     } else if (u.color_mode == 2u) {
         let denom = max(u.z_max - u.z_min, 0.001);
         base_color = elevation_ramp((pos.z - u.z_min) / denom);
+    } else if (u.color_mode == 4u) {
+        let aux_idx = min(iid, arrayLength(&aux_u32) - 1u);
+        base_color = scalar_color_from_u32(aux_u32[aux_idx]);
     } else {
         base_color = asprs_color(cls_check);
     }

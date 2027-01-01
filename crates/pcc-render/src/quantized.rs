@@ -1,6 +1,7 @@
 //! 16-byte quantized spatial chunk renderer (`CloudPointGpu16` for chunks with span `<= 64 m`).
 
-use crate::types::ChunkMetaGpu;
+use crate::scalar_aux::{build_q16_chunk_bg, build_q16_cs_bg};
+use crate::types::{ChunkAuxSource, ChunkMetaGpu};
 use bytemuck::{Pod, Zeroable};
 use pcc_core::{quantize_chunk_points, CloudPointGpu};
 use wgpu::util::DeviceExt;
@@ -15,9 +16,13 @@ pub(crate) struct ChunkQ16UniformGpu {
 pub(crate) struct QuantizedChunkVbo {
     pub(crate) buffer: wgpu::Buffer,
     pub(crate) meta_buffer: wgpu::Buffer,
+    pub(crate) uniform_buffer: wgpu::Buffer,
+    pub(crate) aux_buffer: Option<wgpu::Buffer>,
+    pub(crate) aux_byte_len: u64,
     pub(crate) uniform_bind_group: wgpu::BindGroup,
     pub(crate) storage_bg: wgpu::BindGroup,
     pub(crate) storage_u64_bg: Option<wgpu::BindGroup>,
+    pub(crate) aux_source: ChunkAuxSource,
     pub(crate) count: u32,
     pub(crate) byte_len: u64,
     pub(crate) aabb_min: [f32; 3],
@@ -42,20 +47,39 @@ impl QuantizedPipelines {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pcc_point_q16_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader_q16.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shader_q16.wgsl"),
+                    "\n",
+                    include_str!("scalar_common.wgsl")
+                )
+                .into(),
+            ),
         });
         let chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pcc_q16_chunk_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pcc_q16_layout"),
@@ -135,6 +159,8 @@ impl QuantizedPipelines {
         slice: &[CloudPointGpu],
         spacing_est: f32,
         is_shuffled: bool,
+        aux_source: ChunkAuxSource,
+        dummy_aux_buffer: &wgpu::Buffer,
         cs32_q16_bgl: &wgpu::BindGroupLayout,
         cs64_q16_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Option<QuantizedChunkVbo> {
@@ -181,58 +207,43 @@ impl QuantizedPipelines {
             contents: bytemuck::bytes_of(&u),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("{label}_bg")),
-            layout: &self.chunk_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubuf.as_entire_binding(),
-            }],
-        });
-        let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("{label}_cs32_bg")),
-            layout: cs32_q16_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: meta_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: ubuf.as_entire_binding(),
-                },
-            ],
-        });
+        let bg = build_q16_chunk_bg(
+            device,
+            &self.chunk_bgl,
+            &format!("{label}_bg"),
+            &ubuf,
+            dummy_aux_buffer,
+        );
+        let storage_bg = build_q16_cs_bg(
+            device,
+            cs32_q16_bgl,
+            &format!("{label}_cs32_bg"),
+            &buffer,
+            &meta_buffer,
+            &ubuf,
+            dummy_aux_buffer,
+        );
         let storage_u64_bg = cs64_q16_bgl.map(|bgl| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("{label}_cs64_bg")),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: meta_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: ubuf.as_entire_binding(),
-                    },
-                ],
-            })
+            build_q16_cs_bg(
+                device,
+                bgl,
+                &format!("{label}_cs64_bg"),
+                &buffer,
+                &meta_buffer,
+                &ubuf,
+                dummy_aux_buffer,
+            )
         });
         Some(QuantizedChunkVbo {
             buffer,
             meta_buffer,
+            uniform_buffer: ubuf,
+            aux_buffer: None,
+            aux_byte_len: 0,
             uniform_bind_group: bg,
             storage_bg,
             storage_u64_bg,
+            aux_source,
             count: qpts.len() as u32,
             byte_len: bytes.len() as u64,
             aabb_min,

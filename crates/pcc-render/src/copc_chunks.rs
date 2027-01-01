@@ -28,6 +28,7 @@ impl PointCloudRenderer {
             points,
             spacing_est,
             false,
+            crate::types::ChunkAuxSource::None,
         );
         self.copc_chunks.insert(key, chunk);
         self.points_revision = self.points_revision.wrapping_add(1);

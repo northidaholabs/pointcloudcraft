@@ -1,7 +1,7 @@
 use crate::frustum::SliceBox;
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
-use pcc_core::CloudPointGpu;
+use pcc_core::{CloudPointGpu, ScalarColormap};
 
 /// Maximum points drawn when optional Fast-Orbit LOD is enabled for ultra-large clouds.
 pub const INTERACTIVE_LOD_BUDGET: usize = 16_000_000;
@@ -55,6 +55,34 @@ pub enum ColorMode {
     Intensity = 1,
     Elevation = 2,
     AsprsClass = 3,
+    /// Non-mutating scalar-field lens backed by lazy per-chunk `aux_u32` buffers.
+    ///
+    /// Contract: `PointCloudRenderer` does not retain a duplicate CPU copy of `aux_u32`; any
+    /// `upload_*`, `append_point_chunk`, `rebuild_lod_vbo`, or `clear_points` clears active
+    /// `aux_u32` bindings and bumps `aux_generation()`. Callers displaying `ScalarField` must
+    /// re-call `set_scalar_aux` whenever `aux_generation()` changes or `!has_scalar_aux()`.
+    ScalarField = 4,
+}
+
+pub(crate) fn scalar_colormap_id(cmap: ScalarColormap) -> u32 {
+    match cmap {
+        ScalarColormap::Viridis => 0,
+        ScalarColormap::Cividis => 1,
+        ScalarColormap::Turbo => 2,
+        ScalarColormap::Diverging => 3,
+        ScalarColormap::Grayscale => 4,
+    }
+}
+
+/// Sanitize offset-shifted scalar display clamp bounds `(val - field.min) as f32`.
+pub(crate) fn safe_scalar_bounds(min: f32, max: f32) -> (f32, f32) {
+    let lo = if min.is_finite() { min } else { 0.0 };
+    let hi = if max.is_finite() {
+        max.max(lo)
+    } else {
+        lo + 1.0
+    };
+    (lo, hi)
 }
 
 /// Build a uniformly-strided subset of `points` capped at `budget` so interactive orbit/pan
@@ -93,6 +121,11 @@ pub struct RenderParams {
     pub intensity_min: f32,
     pub intensity_max: f32,
     pub intensity_colormap: IntensityColormap,
+    /// Offset-shifted `(clamp_min - field.min) as f32` for `ColorMode::ScalarField`.
+    pub scalar_min: f32,
+    /// Offset-shifted `(clamp_max - field.min) as f32` for `ColorMode::ScalarField`.
+    pub scalar_max: f32,
+    pub scalar_colormap: ScalarColormap,
     pub hide_sor_outliers: bool,
     pub ortho_edl_scale: f32,
     pub slice: SliceBox,
@@ -126,6 +159,9 @@ pub(crate) struct RenderCacheKey {
     z_max_bits: u32,
     intensity_min_bits: u32,
     intensity_max_bits: u32,
+    scalar_min_bits: u32,
+    scalar_max_bits: u32,
+    scalar_colormap: u32,
     render_flags: u32,
     is_ortho: bool,
     slice_enabled: bool,
@@ -181,6 +217,9 @@ impl RenderCacheKey {
             z_max_bits: params.z_max.to_bits(),
             intensity_min_bits: params.intensity_min.to_bits(),
             intensity_max_bits: params.intensity_max.to_bits(),
+            scalar_min_bits: params.scalar_min.to_bits(),
+            scalar_max_bits: params.scalar_max.to_bits(),
+            scalar_colormap: scalar_colormap_id(params.scalar_colormap),
             render_flags: pack_render_flags(params.intensity_colormap, params.hide_sor_outliers),
             is_ortho: params.ortho_edl_scale > 0.0,
             slice_enabled: params.slice.enabled,
@@ -217,6 +256,11 @@ pub(crate) struct UniformsGpu {
     pub(crate) intensity_min: f32,
     pub(crate) intensity_max: f32,
     pub(crate) render_flags: u32,
+    pub(crate) scalar_min: f32,
+    pub(crate) scalar_max: f32,
+    pub(crate) scalar_colormap: u32,
+    /// Reserved 16-byte alignment slot for PR 3 octahedral normal flags (`0` in PR 2b-1).
+    pub(crate) scalar_flags: u32,
 }
 
 #[repr(C)]
@@ -228,11 +272,24 @@ pub(crate) struct ChunkMetaGpu {
     pub(crate) point_size: f32,
 }
 
+/// Maps each GPU VBO chunk back to its source point order for lazy `aux_u32` uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkAuxSource {
+    None,
+    Linear { start: usize, len: usize },
+    SpatialChunk(usize),
+    LodStride { total_len: usize, cap: usize },
+}
+
 pub(crate) struct PointVboChunk {
     pub(crate) buffer: wgpu::Buffer,
     pub(crate) meta_buffer: wgpu::Buffer,
+    pub(crate) aux_buffer: Option<wgpu::Buffer>,
+    pub(crate) aux_byte_len: u64,
+    pub(crate) aux_bg: wgpu::BindGroup,
     pub(crate) storage_bg: wgpu::BindGroup,
     pub(crate) storage_u64_bg: Option<wgpu::BindGroup>,
+    pub(crate) aux_source: ChunkAuxSource,
     pub(crate) count: u32,
     pub(crate) byte_len: u64,
     pub(crate) aabb_min: [f32; 3],
@@ -318,6 +375,9 @@ mod tests {
             intensity_min: 0.0,
             intensity_max: 1.0,
             intensity_colormap: IntensityColormap::Grayscale,
+            scalar_min: 0.0,
+            scalar_max: 1.0,
+            scalar_colormap: ScalarColormap::Viridis,
             hide_sor_outliers: false,
             ortho_edl_scale: 0.0,
             slice: SliceBox::default(),
@@ -334,12 +394,30 @@ mod tests {
         p4.hide_sor_outliers = true;
         let mut p5 = p0;
         p5.ortho_edl_scale = 1000.0;
+        let mut p6 = p0;
+        p6.scalar_min = 0.1;
+        let mut p7 = p0;
+        p7.scalar_max = 0.9;
+        let mut p8 = p0;
+        p8.scalar_colormap = ScalarColormap::Turbo;
         assert_eq!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p0, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p1, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p2, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p3, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p4, 1));
         assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p5, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p6, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p7, 1));
+        assert_ne!(RenderCacheKey::new(&p0, 1), RenderCacheKey::new(&p8, 1));
+        assert_eq!(scalar_colormap_id(ScalarColormap::Viridis), 0);
+        assert_eq!(scalar_colormap_id(ScalarColormap::Cividis), 1);
+        assert_eq!(scalar_colormap_id(ScalarColormap::Turbo), 2);
+        assert_eq!(scalar_colormap_id(ScalarColormap::Diverging), 3);
+        assert_eq!(scalar_colormap_id(ScalarColormap::Grayscale), 4);
+        assert_eq!(safe_scalar_bounds(f32::NAN, f32::INFINITY), (0.0, 1.0));
+        assert_eq!(safe_scalar_bounds(5.0, 2.0), (5.0, 5.0));
+        assert_eq!(safe_scalar_bounds(3.0, 3.0), (3.0, 3.0));
+        assert_eq!(safe_scalar_bounds(-1.5, 4.25), (-1.5, 4.25));
         assert_eq!(pack_render_flags(IntensityColormap::Grayscale, false), 0);
         assert_eq!(pack_render_flags(IntensityColormap::Paint, false), 1);
         assert_eq!(pack_render_flags(IntensityColormap::Ironbow, true), 0x102);

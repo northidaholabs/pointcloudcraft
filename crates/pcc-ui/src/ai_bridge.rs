@@ -61,6 +61,7 @@ impl PccApp {
             ColorMode::Intensity => "intensity",
             ColorMode::Elevation => "elevation",
             ColorMode::AsprsClass => "asprs",
+            ColorMode::ScalarField => "scalar",
         };
         let ctx = CopilotContext {
             cloud_name: self.cloud.name.clone(),
