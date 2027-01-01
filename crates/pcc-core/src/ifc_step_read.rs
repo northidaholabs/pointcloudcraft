@@ -234,12 +234,13 @@ pub fn parse_ifc_str(raw: &str) -> Result<IfcModelIndex> {
                     }
                 }
             }
-            "IFCRELAGGREGATES" | "IFCRELCONTAINEDINSPATIALSTRUCTURE" => {
+            "IFCRELAGGREGATES" | "IFCRELNESTS" | "IFCRELCONTAINEDINSPATIALSTRUCTURE" => {
                 let a = split_step_args(&ent.args);
-                let (children_idx, parent_idx) = if ent.kind == "IFCRELAGGREGATES" {
-                    (5usize, 4usize)
-                } else {
+                let (children_idx, parent_idx) = if ent.kind == "IFCRELCONTAINEDINSPATIALSTRUCTURE"
+                {
                     (4usize, 5usize)
+                } else {
+                    (5usize, 4usize)
                 };
                 if let (Some(children), Some(parent_id)) = (
                     a.get(children_idx).map(|t| parse_ref_list(t)),
@@ -706,6 +707,18 @@ mod tests {
         }
         assert!(parse_ifc_str("NOT A STEP FILE").is_err());
         assert!(parse_ifc_str("ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));DATA;").is_err());
+    }
+
+    #[test]
+    fn indexes_ifcrelnests_parent_for_alignment_segments() {
+        let src = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n\
+            #10=IFCALIGNMENTHORIZONTAL('1000000000000000000001',$,'Horiz',$,$,$,$,$);\n\
+            #11=IFCALIGNMENTSEGMENT('2000000000000000000001',$,$,$,$,$,$,$);\n\
+            #12=IFCRELNESTS('3000000000000000000001',$,$,$,#10,(#11));\n\
+            ENDSEC;\nEND-ISO-10303-21;\n";
+        let idx = parse_ifc_str(src).expect("parse ifc");
+        assert_eq!(idx.parent_by_entity[&11].0, 10);
+        assert_eq!(idx.parent_by_entity[&11].1, "IFCRELNESTS");
     }
 
     #[test]

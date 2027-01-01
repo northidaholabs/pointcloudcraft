@@ -347,15 +347,15 @@ fn render_sim_usda(
             .map(|p| format!("({:.5}, {:.5}, {:.5})", p[0], p[1], p[2]))
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str(&format!(
-            "    def Mesh \"{prim}\" (\n        prepend apiSchemas = [\"PhysicsCollisionAPI\"]\n    )\n    {{\n"
-        ));
-        if let Some(guid) = &g.ifc_guid {
-            out.push_str(&format!(
-                "        customData = {{\n            string ifcGuid = \"{}\"\n        }}\n",
+        let meta_header = if let Some(guid) = &g.ifc_guid {
+            format!(
+                "(\n        prepend apiSchemas = [\"PhysicsCollisionAPI\"]\n        customData = {{\n            string ifcGuid = \"{}\"\n        }}\n    )",
                 guid.replace('"', "\\\"")
-            ));
-        }
+            )
+        } else {
+            "(\n        prepend apiSchemas = [\"PhysicsCollisionAPI\"]\n    )".to_string()
+        };
+        out.push_str(&format!("    def Mesh \"{prim}\" {meta_header}\n    {{\n"));
         out.push_str("        custom string pcc:physicsSchema = \"UsdPhysics.CollisionAPI\"\n");
         out.push_str("        bool physics:collisionEnabled = true\n");
         out.push_str(&format!("        int[] faceVertexCounts = [{counts}]\n"));
@@ -546,6 +546,14 @@ mod tests {
         assert!(usda.contains("upAxis = \"Z\""));
         assert!(usda.contains("UsdPhysics.CollisionAPI"));
         assert!(usda.contains("3AbCdEfGhIjKlMnOpQrStU"));
+        let prim_header_end = usda
+            .find("    {\n        custom string pcc:physicsSchema")
+            .unwrap();
+        let guid_pos = usda.find("customData = {").unwrap();
+        assert!(
+            guid_pos < prim_header_end,
+            "OpenUSD customData must appear in the prim (...) metadata header, not the body"
+        );
         assert!(usda.contains("worldOrigin"));
         assert!(usda.contains("receiptSha256"));
 
