@@ -1,16 +1,16 @@
 # PointCloudCraft Packaging & Registry Submissions
 
 ## 1. WinGet (`microsoft/winget-pkgs`)
-Manifests for `v1.4.0` live in:
-`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/1.4.0/`
+Manifests for `v1.4.1` live in:
+`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/1.4.1/`
 
-Validated SHA-256 for `pointcloudcraft-v1.4.0-windows-x86_64.zip`:
-`57EFC518CA9C84BB746D36C1955E2389BD9D48B62D50C9E8FE364EE665F44765`
+Validated SHA-256 for `pointcloudcraft-v1.4.1-windows-x86_64.zip`:
+`B8C0CF687FDDE83F93BC0CA20187A619B57108663998DD30FBEAADB70B98D78F`
 
-Submit from Windows (or fork `microsoft/winget-pkgs` and copy the `manifests/n/NorthIdahoLabs/PointCloudCraft/1.4.0/` folder):
+Submit from Windows (or fork `microsoft/winget-pkgs` and copy the `manifests/n/NorthIdahoLabs/PointCloudCraft/1.4.1/` folder):
 ```powershell
-winget validate --manifest packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\1.4.0
-wingetcreate submit packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\1.4.0
+winget validate --manifest packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\1.4.1
+wingetcreate submit packaging\winget\manifests\n\NorthIdahoLabs\PointCloudCraft\1.4.1
 ```
 *(First PR to `microsoft/winget-pkgs` prompts the Microsoft CLA in GitHub. Note: `0.6.0` is submitted in `microsoft/winget-pkgs#519929` — wait for it to merge before submitting newer versions as update PRs.)*
 
