@@ -95,9 +95,13 @@ impl PointCloudRenderer {
     }
 
     /// Incrementally append one decoded point chunk directly to VRAM.
+    /// Clears any previously attached `aux_u32` buffers so chunk aux state stays consistent.
     pub fn append_point_chunk(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
         if points.is_empty() {
             return;
+        }
+        if self.aux_vram_bytes() > 0 {
+            self.clear_scalar_aux(device);
         }
         let max_bytes = device
             .limits()
@@ -160,7 +164,11 @@ impl PointCloudRenderer {
     }
 
     /// Build or refresh the interactive Fast-Orbit LOD VBO from the complete point slice.
+    /// Clears any previously attached `aux_u32` buffers so LOD aux state stays consistent.
     pub fn rebuild_lod_vbo(&mut self, device: &wgpu::Device, points: &[CloudPointGpu]) {
+        if self.aux_vram_bytes() > 0 {
+            self.clear_scalar_aux(device);
+        }
         self.lod_vertex_buffer = None;
         let max_bytes = device
             .limits()

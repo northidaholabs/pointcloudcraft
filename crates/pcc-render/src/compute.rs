@@ -50,7 +50,14 @@ impl ComputeRasterizer {
         let _ = uniform_buffer;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pcc_compute_raster_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("compute_raster.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("compute_raster.wgsl"),
+                    "\n",
+                    include_str!("scalar_common.wgsl")
+                )
+                .into(),
+            ),
         });
         let chunk_meta_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pcc_chunk_meta"),

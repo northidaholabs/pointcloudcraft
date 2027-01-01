@@ -47,7 +47,14 @@ impl QuantizedPipelines {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pcc_point_q16_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader_q16.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shader_q16.wgsl"),
+                    "\n",
+                    include_str!("scalar_common.wgsl")
+                )
+                .into(),
+            ),
         });
         let chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pcc_q16_chunk_bgl"),

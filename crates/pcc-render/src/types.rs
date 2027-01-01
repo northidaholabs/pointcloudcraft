@@ -253,6 +253,7 @@ pub(crate) struct UniformsGpu {
     pub(crate) scalar_min: f32,
     pub(crate) scalar_max: f32,
     pub(crate) scalar_colormap: u32,
+    /// Reserved 16-byte alignment slot for PR 3 octahedral normal flags (`0` in PR 2b-1).
     pub(crate) scalar_flags: u32,
 }
 

@@ -49,7 +49,14 @@ impl ComputeRasterizerU64 {
     pub(crate) fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pcc_compute_raster_u64_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("compute_raster_u64.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("compute_raster_u64.wgsl"),
+                    "\n",
+                    include_str!("scalar_common.wgsl")
+                )
+                .into(),
+            ),
         });
         let fb_meta_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pcc_cs_u64_fb_meta"),

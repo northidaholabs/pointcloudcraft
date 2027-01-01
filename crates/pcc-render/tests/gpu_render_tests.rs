@@ -1538,6 +1538,13 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
     renderer.clear_scalar_aux(&device);
     assert_eq!(renderer.aux_vram_bytes(), 0);
     assert_eq!(renderer.metrics().vram_bytes, baseline_vram);
+
+    // Re-uploading points after setting aux cleanly drops aux and resets linear cursor.
+    renderer.set_scalar_aux(&device, &aux, None);
+    assert_eq!(renderer.aux_vram_bytes(), (pts.len() * 4) as u64);
+    renderer.upload_points(&device, &pts);
+    assert_eq!(renderer.aux_vram_bytes(), 0);
+    assert_eq!(renderer.metrics().vram_bytes, baseline_vram);
 }
 
 #[test]
@@ -1796,5 +1803,68 @@ fn scalar_lod_stride_alignment() {
     assert_eq!(
         right_vivid, 0,
         "LOD right half nodata must not leak valid scalar color"
+    );
+}
+
+#[test]
+fn scalar_spatial_chunk_gradient_monotonic_x() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let (pts, bmin, bmax) = build_flat_scalar_grid(64, 48);
+    let index = pcc_core::build_spatial_index(&pts, 256);
+    assert!(index.chunks.len() > 4);
+    let grad_aux: Vec<u32> = pts.iter().map(|p| (p.pos[0] + 10.0).to_bits()).collect();
+
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(bmin, bmax);
+    cam.set_top_ortho_view();
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.upload_spatial_quantized_chunks(&device, &pts, &index);
+    renderer.set_scalar_aux(&device, &grad_aux, Some(&index));
+
+    let params = scalar_test_params(
+        &cam,
+        false,
+        ColorMode::ScalarField,
+        0.0,
+        20.0,
+        ScalarColormap::Grayscale,
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &params);
+    queue.submit(Some(enc.finish()));
+    let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+
+    let mut sums = [0f64; 4];
+    let mut counts = [0usize; 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            let px = &rgba[off..off + 4];
+            if is_bg_pixel(px) {
+                continue;
+            }
+            let band = ((x * 4) / w).min(3) as usize;
+            sums[band] += px[0] as f64;
+            counts[band] += 1;
+        }
+    }
+    let means: Vec<f64> = (0..4)
+        .map(|b| {
+            assert!(
+                counts[b] > 20,
+                "band {b} expected >20 lit pixels, got {}",
+                counts[b]
+            );
+            sums[b] / counts[b] as f64
+        })
+        .collect();
+    assert!(
+        means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
+        "expected monotonic increasing luminance across shuffled spatial chunks, got {means:?}"
     );
 }

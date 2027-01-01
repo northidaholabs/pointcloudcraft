@@ -161,6 +161,8 @@ pub(crate) fn gather_chunk_aux(
             }
         }
         ChunkAuxSource::SpatialChunk(ci) => {
+            // Matches `pcc_core::materialize_chunk_points`, which iterates
+            // `&index.point_indices[meta.index_range]` verbatim.
             let idx = spatial_index?;
             let meta = idx.chunks.get(ci)?;
             let slice = idx.point_indices.get(meta.index_range.clone())?;
@@ -179,6 +181,7 @@ pub(crate) fn gather_chunk_aux(
             Some(out)
         }
         ChunkAuxSource::LodStride { total_len, cap } => {
+            // Matches `build_lod_points` stride formula exactly.
             if cap != n || total_len == 0 || aux_u32.len() < total_len {
                 return None;
             }
@@ -458,11 +461,6 @@ impl PointCloudRenderer {
             .iter()
             .map(|c| c.aux_byte_len)
             .sum::<u64>();
-        total += self
-            .copc_chunks
-            .values()
-            .map(|c| c.aux_byte_len)
-            .sum::<u64>();
         if let Some(lod) = &self.lod_vertex_buffer {
             total += lod.aux_byte_len;
         }
@@ -472,5 +470,84 @@ impl PointCloudRenderer {
     /// Number of `set_scalar_aux` calls that actually uploaded one or more GPU buffers.
     pub fn aux_upload_count(&self) -> u64 {
         self.aux_upload_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::build_lod_points;
+    use pcc_core::{build_spatial_index, materialize_chunk_points, CloudPointGpu};
+
+    #[test]
+    fn gather_lod_stride_matches_build_lod_points_non_divisible() {
+        let total_len = 1601usize;
+        let cap = 400usize;
+        let pts: Vec<CloudPointGpu> = (0..total_len)
+            .map(|i| CloudPointGpu::new([i as f32, 0.0, 0.0], 0.5, [255, 255, 255, 255], 2))
+            .collect();
+        let aux: Vec<u32> = (0..total_len).map(|i| i as u32).collect();
+        let lod = build_lod_points(&pts, cap).expect("lod built");
+        assert_eq!(lod.len(), cap);
+        let gathered = gather_chunk_aux(
+            ChunkAuxSource::LodStride { total_len, cap },
+            cap as u32,
+            &aux,
+            None,
+        )
+        .expect("gathered lod aux");
+        assert_eq!(gathered.len(), lod.len());
+        for (i, (pt, &aux_i)) in lod.iter().zip(gathered.iter()).enumerate() {
+            assert_eq!(
+                aux_i, pt.pos[0] as u32,
+                "LOD index {i} mismatch between build_lod_points and gather_chunk_aux"
+            );
+        }
+    }
+
+    #[test]
+    fn gather_spatial_chunk_matches_materialize_chunk_points() {
+        let pts: Vec<CloudPointGpu> = (0..1500)
+            .map(|i| {
+                let x = ((i * 73) % 100) as f32;
+                let y = ((i * 37) % 100) as f32;
+                CloudPointGpu::new([i as f32, x, y], 0.5, [255, 255, 255, 255], 2)
+            })
+            .collect();
+        let aux: Vec<u32> = (0..pts.len()).map(|i| i as u32).collect();
+        let index = build_spatial_index(&pts, 256);
+        assert!(index.chunks.len() > 1);
+        for ci in 0..index.chunks.len() {
+            let mat = materialize_chunk_points(&pts, &index, ci);
+            let gathered = gather_chunk_aux(
+                ChunkAuxSource::SpatialChunk(ci),
+                mat.len() as u32,
+                &aux,
+                Some(&index),
+            )
+            .expect("gathered spatial aux");
+            assert_eq!(gathered.len(), mat.len());
+            for (pt, &aux_i) in mat.iter().zip(gathered.iter()) {
+                assert_eq!(aux_i, pt.pos[0] as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn gather_linear_and_bounds_safety() {
+        let aux = vec![10u32, 20, 30, 40];
+        assert_eq!(
+            gather_chunk_aux(ChunkAuxSource::Linear { start: 1, len: 2 }, 2, &aux, None),
+            Some(vec![20, 30])
+        );
+        assert_eq!(
+            gather_chunk_aux(ChunkAuxSource::Linear { start: 2, len: 4 }, 4, &aux, None),
+            Some(vec![30, 40, SCALAR_NODATA_U32, SCALAR_NODATA_U32])
+        );
+        assert_eq!(
+            gather_chunk_aux(ChunkAuxSource::Linear { start: 4, len: 2 }, 2, &aux, None),
+            None
+        );
+        assert_eq!(gather_chunk_aux(ChunkAuxSource::None, 2, &aux, None), None);
     }
 }

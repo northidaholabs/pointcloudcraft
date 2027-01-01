@@ -628,7 +628,9 @@ pub(crate) fn color_mode_available(
     match mode {
         ColorMode::Rgb => has_rgb,
         ColorMode::AsprsClass => has_classifications,
-        ColorMode::Intensity | ColorMode::Elevation | ColorMode::ScalarField => true,
+        ColorMode::Intensity | ColorMode::Elevation => true,
+        // Enabled in PR 2b-2 once Scalar Fields panel and set_scalar_aux are wired.
+        ColorMode::ScalarField => false,
     }
 }
 
@@ -904,6 +906,7 @@ mod tests {
         assert!(color_mode_available(ColorMode::Rgb, true, false));
         assert!(!color_mode_available(ColorMode::AsprsClass, true, false));
         assert!(color_mode_available(ColorMode::AsprsClass, false, true));
+        assert!(!color_mode_available(ColorMode::ScalarField, true, true));
     }
 
     #[test]
