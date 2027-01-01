@@ -78,6 +78,7 @@ pub mod topo_head;
 pub mod tzf;
 pub mod undo_budget;
 pub mod units;
+pub mod update_check;
 pub mod volume;
 mod volume_io;
 pub mod x9;
@@ -381,6 +382,18 @@ pub use units::{
     ERR_INVALID_SOURCE_UNITS, ERR_NON_FINITE_SCALE, ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT,
     INTL_FT_TO_M, MAX_CRS_LABEL_LEN, SET_UNITS_PARAM_CRS_LABEL, SET_UNITS_PARAM_EXPORT,
     SET_UNITS_PARAM_KEYS, SET_UNITS_PARAM_SOURCE, US_FT_TO_M,
+};
+pub use update_check::{
+    check_for_update_live, check_for_update_with_fetcher, current_unix_secs,
+    default_update_prefs_path, detect_winget_install, disabled_reason, env_or_mode_disable_reason,
+    fetch_github_latest_release_http, is_newer_release, is_truthy_env, is_winget_install_path,
+    load_update_prefs, parse_github_latest_release_json, parse_stable_semver, save_update_prefs,
+    should_perform_network_check, update_user_agent, validate_release_page_url,
+    visible_update_for_prefs, AvailableUpdate, SemVer, UpdateCheckContext, UpdateCheckOutcome,
+    UpdateCheckPrefs, UpdateDisableReason, CHECK_INTERVAL_SECS, DEFAULT_RELEASE_PAGE_URL,
+    ENV_AIRGAP, ENV_AIR_GAPPED, ENV_NO_UPDATE_CHECK, ENV_OFFLINE, ENV_UPDATE_PREFS_PATH,
+    GITHUB_LATEST_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, RELEASE_URL_PREFIX,
+    UPDATE_HTTP_TIMEOUT_SECS, WINGET_UPGRADE_CMD,
 };
 pub use volume::{
     compute_earthwork_volume, VolumeBaseMode, VolumeCell, VolumeParams, VolumeResult,

@@ -43,5 +43,8 @@ Agents and users can report bugs via `pcc report-bug` (alias `pcc bug-report`), 
 - **Air-gap safe by default:** Reports are written locally (`pcc.bug_report.v1`). Structured metadata never reads or attaches raw point clouds, cloud filenames, or 3D coordinates, and automated redaction scrubs local paths, spatial/CAD/data filenames, tokens (`nilc_*`, `ghp_*`, `Bearer`, bare 64-hex control tokens), and free-text emails. Review the local JSON before submitting.
 - **Explicit opt-in submission:** Pass `--submit` (CLI) or `submit: true` (MCP) only after human approval to POST the redacted payload over HTTPS to `https://cad.northidaholabs.com/api/corridor/bugs`.
 
+## Update Checks
+On desktop startup, PointCloudCraft performs at most one non-blocking HTTPS GET per launch and per 24 hours to the GitHub Releases `latest` endpoint for `northidaholabs/pointcloudcraft` (3s timeout, no retries, silent when offline). It sends only `User-Agent: PointCloudCraft/<version>` and `Accept: application/vnd.github+json` with no telemetry. Drafts and prereleases are ignored. When a newer stable release exists, a dismissible banner offers `Open release page` (no silent download or self-replace), `Skip this version`, and `winget upgrade NorthIdahoLabs.PointCloudCraft` on WinGet installs. Turn checks off via `Settings -> Check for updates`, `PCC_NO_UPDATE_CHECK=1`, `--offline`, or `PCC_OFFLINE=1` / `PCC_AIRGAP=1` / `PCC_AIR_GAPPED=1`. Update checks are always off in `pcc` CLI and `pcc mcp` headless runs.
+
 ## License
 `PointCloudCraft` (`pcc-core`, `pcc-render`, `pcc-ui`, `pcc-cli`) is licensed under the **Apache-2.0 License**. North Idaho Labs' trained AI model weights and local inference engine are proprietary and licensed separately.

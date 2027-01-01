@@ -8,6 +8,7 @@ pub(crate) enum CliAction {
     Launch {
         initial_path: Option<PathBuf>,
         screenshot_out: Option<PathBuf>,
+        offline: bool,
     },
     PrintAndExit(String),
     UsageError(String),
@@ -24,6 +25,7 @@ pub(crate) fn help_text() -> String {
          Arguments:\n  \
            [PATH]               Optional point cloud, workspace, or DXF file to open on startup\n\n\
          Options:\n  \
+           --offline            Run offline (disables startup update checks)\n  \
            --screenshot <PATH>  Capture a screenshot to <PATH> and exit\n  \
            -h, --help           Print help\n  \
            -V, --version        Print version"
@@ -37,6 +39,7 @@ where
 {
     let mut initial_path: Option<PathBuf> = None;
     let mut screenshot_out: Option<PathBuf> = None;
+    let mut offline = false;
     let mut positional_only = false;
     let mut iter = args.into_iter().map(Into::into);
 
@@ -52,6 +55,10 @@ where
                 }
                 if s == "-V" || s == "--version" {
                     return CliAction::PrintAndExit(version_text());
+                }
+                if s == "--offline" {
+                    offline = true;
+                    continue;
                 }
                 if s == "--screenshot" {
                     match iter.next() {
@@ -100,6 +107,7 @@ where
     CliAction::Launch {
         initial_path,
         screenshot_out,
+        offline,
     }
 }
 
@@ -115,6 +123,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: None,
                 screenshot_out: None,
+                offline: false,
             }
         );
     }
@@ -134,9 +143,22 @@ mod tests {
         assert_eq!(parse_args(["-h"]), expected);
         let text = help_text();
         assert!(text.contains("Usage: pointcloudcraft [OPTIONS] [PATH]"));
+        assert!(text.contains("--offline"));
         assert!(text.contains("--screenshot"));
         assert!(text.contains("--help"));
         assert!(text.contains("--version"));
+    }
+
+    #[test]
+    fn offline_flag_sets_offline_mode() {
+        assert_eq!(
+            parse_args(["--offline", "corridor.laz"]),
+            CliAction::Launch {
+                initial_path: Some(PathBuf::from("corridor.laz")),
+                screenshot_out: None,
+                offline: true,
+            }
+        );
     }
 
     #[test]
@@ -146,6 +168,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: Some(PathBuf::from("corridor.laz")),
                 screenshot_out: None,
+                offline: false,
             }
         );
     }
@@ -157,6 +180,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: None,
                 screenshot_out: Some(PathBuf::from("out.png")),
+                offline: false,
             }
         );
         assert_eq!(
@@ -164,6 +188,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: None,
                 screenshot_out: Some(PathBuf::from("out.png")),
+                offline: false,
             }
         );
     }
@@ -175,6 +200,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: Some(PathBuf::from("scan.laz")),
                 screenshot_out: Some(PathBuf::from("shot.png")),
+                offline: false,
             }
         );
     }
@@ -186,6 +212,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: Some(PathBuf::from("--version")),
                 screenshot_out: None,
+                offline: false,
             }
         );
     }
@@ -197,6 +224,7 @@ mod tests {
             CliAction::Launch {
                 initial_path: None,
                 screenshot_out: None,
+                offline: false,
             }
         );
     }

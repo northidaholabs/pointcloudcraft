@@ -23,6 +23,7 @@ mod rpc_tiles;
 mod rpc_ui;
 mod spatial_bridge;
 mod theme;
+mod update_bridge;
 mod viewport;
 mod workspace;
 mod x9_bridge;
@@ -40,7 +41,7 @@ use pcc_core::{
 };
 use pcc_render::{ColorMode, LineVertexGpu, OrbitCamera, PointCloudRenderer, SliceBox};
 use profile::{InFlightProfile, ProfileCacheKey, ProfileSample, ProfileSectionState};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{
@@ -192,6 +193,7 @@ struct PccApp {
     last_frame: Instant,
     last_camera_interaction: Option<Instant>,
     fps_ema: f32,
+    update_check: update_bridge::UpdateCheckState,
 }
 
 impl PccApp {
@@ -199,6 +201,7 @@ impl PccApp {
         cc: &eframe::CreationContext<'_>,
         initial_path: Option<PathBuf>,
         screenshot_out: Option<PathBuf>,
+        offline: bool,
     ) -> Self {
         theme::apply_spatial_studio_theme(&cc.egui_ctx);
 
@@ -232,6 +235,7 @@ impl PccApp {
 
         let (control_port, control_rx) =
             spawn_control_server(control_port_from_env(), cc.egui_ctx.clone()).unzip();
+        let screenshot_mode = screenshot_out.is_some();
 
         let class_counts = if has_initial {
             [0usize; 32]
@@ -374,10 +378,12 @@ impl PccApp {
             last_frame: Instant::now(),
             last_camera_interaction: None,
             fps_ema: 60.0,
+            update_check: update_bridge::UpdateCheckState::from_runtime(offline, screenshot_mode),
         };
         app.init_startup_lines(has_initial);
         app.local_adapt.detected_launcher = pcc_core::detect_local_engine_launcher();
         app.refresh_inventory();
+        app.maybe_start_update_check(cc.egui_ctx.clone());
         if let Some(path) = initial_path {
             app.load_cloud_path(path);
         }
@@ -417,6 +423,7 @@ impl eframe::App for PccApp {
         self.poll_native_ai();
         self.poll_x9_scanner();
         self.poll_survey_engineering();
+        self.poll_update_check();
         self.poll_control_requests(ctx);
 
         let (dropped, hovering_files) =
@@ -427,39 +434,7 @@ impl eframe::App for PccApp {
         self.handle_file_shortcuts(ctx);
 
         // Handle live RPC screenshot capture (`pcc.screenshot`) without closing the window.
-        if self.rpc_screenshot_reply.is_some() {
-            let captured = ctx.input(|i| {
-                i.events.iter().find_map(|ev| match ev {
-                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
-                    _ => None,
-                })
-            });
-            if let Some(img) = captured {
-                if let Some((id, out_path, _, reply_tx)) = self.rpc_screenshot_reply.take() {
-                    let w = img.size[0] as u32;
-                    let h = img.size[1] as u32;
-                    let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                    let resp = match rpc_ui::write_rgba_png_file(&out_path, w, h, raw) {
-                        Ok(bytes) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "path": out_path.display().to_string(),
-                                "width": w,
-                                "height": h,
-                                "bytes": bytes
-                            }
-                        }),
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": -32000, "message": e }
-                        }),
-                    };
-                    let _ = reply_tx.send(resp);
-                }
-            }
-        }
+        self.poll_rpc_screenshot(ctx);
 
         // Handle automated `--screenshot <out.png>` capture for visual UX critic loops.
         if let Some(out_path) = self.screenshot_out.clone() {
@@ -539,6 +514,7 @@ impl eframe::App for PccApp {
 
         // Modern Top HUD Bar: Brand + Workflow Stepper + Rerun-style Panel Toggles
         self.draw_top_bar(ctx);
+        self.draw_update_banner(ctx);
 
         // Bottom Status Bar
         self.draw_status_bar(ctx);
@@ -573,27 +549,36 @@ impl eframe::App for PccApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let (initial_path, screenshot_out) = match cli_args::parse_args(std::env::args_os().skip(1)) {
-        cli_args::CliAction::Launch {
-            initial_path,
-            screenshot_out,
-        } => (initial_path, screenshot_out),
-        cli_args::CliAction::PrintAndExit(text) => {
-            println!("{text}");
-            return Ok(());
-        }
-        cli_args::CliAction::UsageError(msg) => {
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-    };
+    let (initial_path, screenshot_out, offline) =
+        match cli_args::parse_args(std::env::args_os().skip(1)) {
+            cli_args::CliAction::Launch {
+                initial_path,
+                screenshot_out,
+                offline,
+            } => (initial_path, screenshot_out, offline),
+            cli_args::CliAction::PrintAndExit(text) => {
+                println!("{text}");
+                return Ok(());
+            }
+            cli_args::CliAction::UsageError(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        };
 
     let options = spatial_bridge::build_native_options();
 
     eframe::run_native(
         "PointCloudCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(PccApp::new(cc, initial_path, screenshot_out)))),
+        Box::new(move |cc| {
+            Ok(Box::new(PccApp::new(
+                cc,
+                initial_path,
+                screenshot_out,
+                offline,
+            )))
+        }),
     )
 }
 
@@ -750,6 +735,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         last_frame: Instant::now(),
         last_camera_interaction: None,
         fps_ema: 60.0,
+        update_check: update_bridge::UpdateCheckState::disabled_for_tests(),
     };
     app.file_dialogs.skip_ascii_mapping_dialog = true;
     app.init_startup_lines(startup_pending);

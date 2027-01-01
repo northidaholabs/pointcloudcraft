@@ -4,6 +4,9 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **In-app update notice (`Settings -> Check for updates`, `--offline`)**: checks GitHub Releases (`northidaholabs/pointcloudcraft`) in a non-blocking background HTTPS GET at startup at most once per launch and once per 24 hours, with a 3s timeout, no retries, and silent failure when offline or on errors. Ignores drafts and prereleases. Shows a dismissible top banner (`PointCloudCraft vX.Y.Z is available`) with `Open release page` (no silent download or self-replace), `Skip this version`, and a WinGet upgrade hint (`winget upgrade NorthIdahoLabs.PointCloudCraft`) for WinGet installs. Sends only `User-Agent: PointCloudCraft/<version>` and `Accept: application/vnd.github+json` with no telemetry. Disabled via `Settings -> Check for updates`, `PCC_NO_UPDATE_CHECK=1`, `--offline`, `PCC_OFFLINE=1`, `PCC_AIRGAP=1`, `PCC_AIR_GAPPED=1`, `--screenshot`, and always off in CLI/MCP headless runs.
+
 ### Fixed
 - **OpenUSD `.usda` prim metadata syntax (`sim_export.rs`)**: moved `customData = { string ifcGuid = "..." }` into the `def Mesh (...)` metadata header so `pxr.Usd.Stage.Open` parses exported scenes cleanly.
 - **BCF 2.1 / 3.0 XML schema conformance (`bcf_export.rs`)**: BCF 3.0 now emits empty `<Version VersionId="3.0"/>`, nests `<Viewpoints><ViewPoint Guid="...">` inside `<Topic>`, and includes `<AspectRatio>` in `<PerspectiveCamera>`; both BCF 2.1 and 3.0 emit `<Visibility DefaultVisibility="true"/>` inside `<Components>`.

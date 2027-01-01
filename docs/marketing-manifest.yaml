@@ -340,3 +340,10 @@ features:
     required_terms:
       - "OpenUSD|\\.usda"
       - "Nav2|anchor_static\\.laz"
+
+  - id: "in_app_update_notice"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "update notice|Check for updates|update check"

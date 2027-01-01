@@ -510,6 +510,7 @@ impl PccApp {
             || self.external_agent_activity.is_some()
             || self.rpc_screenshot_reply.is_some()
             || self.screenshot_out.is_some()
+            || self.update_check.has_bg_work()
     }
 
     pub(crate) fn poll_file_dialogs(&mut self) {

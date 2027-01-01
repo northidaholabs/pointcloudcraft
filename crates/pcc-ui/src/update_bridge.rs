@@ -1,0 +1,494 @@
+use crate::theme;
+use crate::PccApp;
+use eframe::egui;
+use pcc_core::{
+    check_for_update_live, current_unix_secs, default_update_prefs_path, detect_winget_install,
+    disabled_reason, env_or_mode_disable_reason, load_update_prefs, save_update_prefs,
+    visible_update_for_prefs, AvailableUpdate, UpdateCheckContext, UpdateCheckPrefs,
+    UpdateDisableReason, WINGET_UPGRADE_CMD,
+};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+
+const SETTINGS_CHECK_TOOLTIP: &str =
+    "Check GitHub Releases once per 24 hours on startup. Sends one HTTPS GET with User-Agent only; no telemetry.";
+
+pub(crate) struct UpdateCheckState {
+    pub(crate) prefs_path: Option<PathBuf>,
+    pub(crate) prefs: UpdateCheckPrefs,
+    pub(crate) ctx: UpdateCheckContext,
+    pub(crate) is_winget_install: bool,
+    pub(crate) started_this_launch: bool,
+    pub(crate) dismissed_for_session: bool,
+    pub(crate) available_update: Option<AvailableUpdate>,
+    pub(crate) check_rx: Option<Receiver<(UpdateCheckPrefs, Option<AvailableUpdate>)>>,
+}
+
+impl UpdateCheckState {
+    pub(crate) fn from_runtime(offline_flag: bool, screenshot_mode: bool) -> Self {
+        let ctx = UpdateCheckContext::from_env(
+            env!("CARGO_PKG_VERSION"),
+            offline_flag,
+            screenshot_mode,
+            false,
+        );
+        let prefs_path = default_update_prefs_path().ok();
+        let prefs = prefs_path
+            .as_deref()
+            .map(load_update_prefs)
+            .unwrap_or_default();
+        let available_update = if disabled_reason(&ctx, &prefs).is_none() {
+            visible_update_for_prefs(&ctx.current_version, &prefs, prefs.cached_latest.as_ref())
+        } else {
+            None
+        };
+        Self {
+            prefs_path,
+            prefs,
+            ctx,
+            is_winget_install: detect_winget_install(),
+            started_this_launch: false,
+            dismissed_for_session: false,
+            available_update,
+            check_rx: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disabled_for_tests() -> Self {
+        Self {
+            prefs_path: None,
+            prefs: UpdateCheckPrefs::default(),
+            ctx: UpdateCheckContext {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                env_no_update_check: false,
+                offline_mode: true,
+                headless_mode: true,
+            },
+            is_winget_install: false,
+            started_this_launch: false,
+            dismissed_for_session: false,
+            available_update: None,
+            check_rx: None,
+        }
+    }
+
+    pub(crate) fn has_bg_work(&self) -> bool {
+        self.check_rx.is_some()
+    }
+
+    pub(crate) fn visible_update(&self) -> Option<&AvailableUpdate> {
+        if self.dismissed_for_session || disabled_reason(&self.ctx, &self.prefs).is_some() {
+            return None;
+        }
+        self.available_update.as_ref()
+    }
+
+    fn persist_prefs(&self) {
+        if let Some(path) = self.prefs_path.as_deref() {
+            drop(save_update_prefs(path, &self.prefs));
+        }
+    }
+
+    pub(crate) fn dismiss_for_session(&mut self) {
+        self.dismissed_for_session = true;
+    }
+
+    pub(crate) fn skip_version(&mut self, version: &str) {
+        self.prefs.skipped_version = Some(version.to_string());
+        self.available_update = visible_update_for_prefs(
+            &self.ctx.current_version,
+            &self.prefs,
+            self.prefs.cached_latest.as_ref(),
+        );
+        self.persist_prefs();
+    }
+
+    pub(crate) fn clear_skipped_version(&mut self) {
+        self.prefs.skipped_version = None;
+        self.dismissed_for_session = false;
+        self.available_update = if disabled_reason(&self.ctx, &self.prefs).is_none() {
+            visible_update_for_prefs(
+                &self.ctx.current_version,
+                &self.prefs,
+                self.prefs.cached_latest.as_ref(),
+            )
+        } else {
+            None
+        };
+        self.persist_prefs();
+    }
+
+    pub(crate) fn set_check_for_updates(&mut self, enabled: bool) {
+        self.prefs.check_for_updates = enabled;
+        if enabled && disabled_reason(&self.ctx, &self.prefs).is_none() {
+            self.available_update = visible_update_for_prefs(
+                &self.ctx.current_version,
+                &self.prefs,
+                self.prefs.cached_latest.as_ref(),
+            );
+        } else {
+            self.available_update = None;
+        }
+        self.persist_prefs();
+    }
+}
+
+impl PccApp {
+    /// Start the non-blocking startup update check at most once per launch.
+    pub(crate) fn maybe_start_update_check(&mut self, egui_ctx: egui::Context) {
+        if self.update_check.started_this_launch {
+            return;
+        }
+        self.update_check.started_this_launch = true;
+        if disabled_reason(&self.update_check.ctx, &self.update_check.prefs).is_some() {
+            return;
+        }
+        let ctx_clone = self.update_check.ctx.clone();
+        let mut prefs_clone = self.update_check.prefs.clone();
+        let prefs_path = self.update_check.prefs_path.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_check.check_rx = Some(rx);
+        thread::spawn(move || {
+            let outcome = check_for_update_live(&ctx_clone, &mut prefs_clone, current_unix_secs());
+            if outcome.checked_network {
+                if let Some(path) = prefs_path.as_deref() {
+                    drop(save_update_prefs(path, &prefs_clone));
+                }
+            }
+            drop(tx.send((prefs_clone, outcome.latest_update)));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn poll_update_check(&mut self) {
+        let recv = self.update_check.check_rx.as_ref().map(|rx| rx.try_recv());
+        match recv {
+            Some(Ok((fetched_prefs, _))) => {
+                self.update_check.check_rx = None;
+                // Preserve user toggles/skips made while the background GET was in flight.
+                let user_enabled = self.update_check.prefs.check_for_updates;
+                let user_skipped = self.update_check.prefs.skipped_version.clone();
+                let user_changed = user_enabled != fetched_prefs.check_for_updates
+                    || user_skipped != fetched_prefs.skipped_version;
+                self.update_check.prefs.last_checked_unix_secs =
+                    fetched_prefs.last_checked_unix_secs;
+                self.update_check.prefs.cached_latest = fetched_prefs.cached_latest;
+                if user_changed {
+                    self.update_check.persist_prefs();
+                }
+                self.update_check.available_update = if disabled_reason(
+                    &self.update_check.ctx,
+                    &self.update_check.prefs,
+                )
+                .is_none()
+                {
+                    visible_update_for_prefs(
+                        &self.update_check.ctx.current_version,
+                        &self.update_check.prefs,
+                        self.update_check.prefs.cached_latest.as_ref(),
+                    )
+                } else {
+                    None
+                };
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.update_check.check_rx = None;
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    pub(crate) fn draw_update_banner(&mut self, ctx: &egui::Context) {
+        let Some(update) = self.update_check.visible_update().cloned() else {
+            return;
+        };
+        let is_winget = self.update_check.is_winget_install;
+        let frame = egui::Frame::NONE
+            .fill(theme::CARD_SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_CYAN_SOFT))
+            .inner_margin(egui::Margin::symmetric(12, 5));
+
+        let mut open_url = false;
+        let mut copy_winget = false;
+        let mut skip = false;
+        let mut dismiss = false;
+
+        egui::TopBottomPanel::top("pcc_update_banner")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "PointCloudCraft v{} is available",
+                            update.version
+                        ))
+                        .small()
+                        .strong()
+                        .color(theme::ACCENT_CYAN_HOVER),
+                    );
+                    if is_winget {
+                        ui.label(
+                            egui::RichText::new(format!("WinGet: {WINGET_UPGRADE_CMD}"))
+                                .small()
+                                .monospace()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        if ui.add(theme::pill_button("Copy command", false)).clicked() {
+                            copy_winget = true;
+                        }
+                    }
+                    if ui
+                        .add(theme::pill_button("Open release page", true))
+                        .clicked()
+                    {
+                        open_url = true;
+                    }
+                    if ui
+                        .add(theme::pill_button("Skip this version", false))
+                        .clicked()
+                    {
+                        skip = true;
+                    }
+                    if ui
+                        .add(theme::pill_button("Dismiss", false))
+                        .on_hover_text("Dismiss for this session")
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+
+        if copy_winget {
+            ctx.copy_text(WINGET_UPGRADE_CMD.to_string());
+            self.status_msg = "Copied WinGet upgrade command".into();
+        }
+        if open_url {
+            ctx.open_url(egui::OpenUrl::new_tab(&update.release_url));
+        }
+        if skip {
+            self.update_check.skip_version(&update.version);
+        } else if dismiss {
+            self.update_check.dismiss_for_session();
+        }
+    }
+
+    pub(crate) fn draw_settings_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Settings", |ui| {
+            let forced_off = env_or_mode_disable_reason(&self.update_check.ctx);
+            let mut enabled = self.update_check.prefs.check_for_updates;
+            let resp = ui
+                .add_enabled(
+                    forced_off.is_none(),
+                    egui::Checkbox::new(&mut enabled, "Check for updates"),
+                )
+                .on_hover_text(SETTINGS_CHECK_TOOLTIP);
+            if forced_off.is_none() && resp.changed() {
+                self.update_check.set_check_for_updates(enabled);
+                if enabled {
+                    self.update_check.started_this_launch = false;
+                    self.maybe_start_update_check(ui.ctx().clone());
+                }
+            }
+            if let Some(reason) = forced_off {
+                let notice = match reason {
+                    UpdateDisableReason::EnvNoUpdateCheck => "Disabled by PCC_NO_UPDATE_CHECK",
+                    UpdateDisableReason::OfflineMode | UpdateDisableReason::HeadlessMode => {
+                        "Disabled in offline mode"
+                    }
+                    UpdateDisableReason::SettingsDisabled => "",
+                };
+                if !notice.is_empty() {
+                    ui.label(egui::RichText::new(notice).small().color(theme::TEXT_MUTED));
+                }
+            }
+            if let Some(skipped) = self.update_check.prefs.skipped_version.clone() {
+                if ui
+                    .button(format!("Clear skipped version (v{skipped})"))
+                    .clicked()
+                {
+                    self.update_check.clear_skipped_version();
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!("PointCloudCraft v{}", env!("CARGO_PKG_VERSION")))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_app;
+
+    fn sample_update(version: &str) -> AvailableUpdate {
+        AvailableUpdate {
+            version: version.to_string(),
+            release_url: format!(
+                "https://github.com/northidaholabs/pointcloudcraft/releases/tag/v{version}"
+            ),
+        }
+    }
+
+    fn temp_prefs_path(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pcc_update_bridge_{}_{}_{}",
+            label,
+            std::process::id(),
+            current_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("update_check.json")
+    }
+
+    #[test]
+    fn dismiss_hides_for_session_only_and_skip_persists() {
+        let path = temp_prefs_path("dismiss_skip");
+        let update = sample_update("9.9.9");
+        let mut state = UpdateCheckState {
+            prefs_path: Some(path.clone()),
+            prefs: UpdateCheckPrefs {
+                check_for_updates: true,
+                cached_latest: Some(update.clone()),
+                ..Default::default()
+            },
+            ctx: UpdateCheckContext {
+                current_version: "1.4.0".to_string(),
+                env_no_update_check: false,
+                offline_mode: false,
+                headless_mode: false,
+            },
+            is_winget_install: false,
+            started_this_launch: true,
+            dismissed_for_session: false,
+            available_update: Some(update),
+            check_rx: None,
+        };
+
+        assert_eq!(state.visible_update().unwrap().version, "9.9.9");
+        state.dismiss_for_session();
+        assert!(state.visible_update().is_none());
+        assert_eq!(load_update_prefs(&path).skipped_version, None);
+
+        state.dismissed_for_session = false;
+        state.skip_version("9.9.9");
+        assert!(state.visible_update().is_none());
+        assert_eq!(
+            load_update_prefs(&path).skipped_version.as_deref(),
+            Some("9.9.9")
+        );
+
+        state.clear_skipped_version();
+        assert_eq!(state.visible_update().unwrap().version, "9.9.9");
+        assert_eq!(load_update_prefs(&path).skipped_version, None);
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn disabling_toggle_hides_and_persists_setting() {
+        let path = temp_prefs_path("toggle_off");
+        let update = sample_update("9.9.9");
+        let mut state = UpdateCheckState {
+            prefs_path: Some(path.clone()),
+            prefs: UpdateCheckPrefs {
+                check_for_updates: true,
+                cached_latest: Some(update.clone()),
+                ..Default::default()
+            },
+            ctx: UpdateCheckContext {
+                current_version: "1.4.0".to_string(),
+                env_no_update_check: false,
+                offline_mode: false,
+                headless_mode: false,
+            },
+            is_winget_install: false,
+            started_this_launch: true,
+            dismissed_for_session: false,
+            available_update: Some(update),
+            check_rx: None,
+        };
+
+        state.set_check_for_updates(false);
+        assert!(state.visible_update().is_none());
+        assert!(!load_update_prefs(&path).check_for_updates);
+
+        state.set_check_for_updates(true);
+        assert_eq!(state.visible_update().unwrap().version, "9.9.9");
+        assert!(load_update_prefs(&path).check_for_updates);
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn offline_mode_and_once_per_launch_prevent_spawning_thread() {
+        let mut app = test_app(false);
+        let egui_ctx = egui::Context::default();
+        assert!(app.update_check.ctx.offline_mode);
+        app.maybe_start_update_check(egui_ctx.clone());
+        assert!(app.update_check.started_this_launch);
+        assert!(app.update_check.check_rx.is_none());
+
+        app.update_check.ctx.offline_mode = false;
+        app.update_check.ctx.headless_mode = false;
+        app.maybe_start_update_check(egui_ctx);
+        assert!(app.update_check.check_rx.is_none());
+    }
+
+    #[test]
+    fn poll_preserves_in_flight_user_toggle_and_skip() {
+        let path = temp_prefs_path("poll_race");
+        let mut app = test_app(false);
+        app.update_check.prefs_path = Some(path.clone());
+        app.update_check.ctx = UpdateCheckContext {
+            current_version: "1.4.0".to_string(),
+            env_no_update_check: false,
+            offline_mode: false,
+            headless_mode: false,
+        };
+        app.update_check.prefs.check_for_updates = false;
+        app.update_check.prefs.skipped_version = Some("9.9.9".to_string());
+
+        let (tx, rx) = mpsc::channel();
+        app.update_check.check_rx = Some(rx);
+        let fetched_prefs = UpdateCheckPrefs {
+            check_for_updates: true,
+            last_checked_unix_secs: Some(123_456),
+            skipped_version: None,
+            cached_latest: Some(sample_update("9.9.9")),
+        };
+        tx.send((fetched_prefs, Some(sample_update("9.9.9"))))
+            .unwrap();
+
+        app.poll_update_check();
+        assert!(app.update_check.check_rx.is_none());
+        assert!(!app.update_check.prefs.check_for_updates);
+        assert_eq!(
+            app.update_check.prefs.skipped_version.as_deref(),
+            Some("9.9.9")
+        );
+        assert_eq!(app.update_check.prefs.last_checked_unix_secs, Some(123_456));
+        assert!(app.update_check.visible_update().is_none());
+
+        let saved = load_update_prefs(&path);
+        assert!(!saved.check_for_updates);
+        assert_eq!(saved.skipped_version.as_deref(), Some("9.9.9"));
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
