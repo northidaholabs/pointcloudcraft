@@ -303,8 +303,14 @@ impl PccApp {
             return;
         }
         let mut open = self.survey.bim_mesh.show_window;
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(theme::PANEL_SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
         egui::Window::new("BIM Reference Mesh & Deviation")
             .open(&mut open)
+            .fade_in(false)
+            .frame(frame)
+            .default_pos([480.0, 96.0])
             .resizable(true)
             .default_width(430.0)
             .show(ctx, |ui| {
@@ -416,6 +422,8 @@ impl PccApp {
             Ok(_) => {
                 let m = self.survey.bim_mesh.mesh.as_ref().unwrap();
                 self.survey.bim_mesh.show_window = true;
+                self.survey.bim_audit.show_window = false;
+                self.survey.bim_sim.show_window = false;
                 self.agent_toast = Some((
                     format!("Loaded mesh {} ({} tris)", m.name, m.triangles.len()),
                     Instant::now(),
@@ -459,6 +467,8 @@ impl PccApp {
             return crate::rpc_tiles::rpc_err(&id, -32000, &e);
         }
         self.survey.bim_mesh.show_window = true;
+        self.survey.bim_audit.show_window = false;
+        self.survey.bim_sim.show_window = false;
         let res = self.survey.bim_mesh.diff_result.as_ref().unwrap();
         let bcf = if let Some(bp) = params.get("bcf_out").and_then(|v| v.as_str()) {
             let ver = BcfVersion::parse_loose(

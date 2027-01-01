@@ -405,6 +405,7 @@ impl PccApp {
             "pcc.diff_mesh" => self.handle_rpc_diff_mesh(id, params),
             "pcc.export_bcf" => self.handle_rpc_export_bcf(id, params),
             "pcc.ifc_audit" => self.handle_rpc_ifc_audit(id, params),
+            "pcc.export_sim" => self.handle_rpc_export_sim(id, params),
             "pcc.load_gcp" => self.handle_rpc_load_gcp(id, params),
             "pcc.review" => self.handle_rpc_review(id, params),
             "pcc.edit" => self.handle_rpc_edit(id, params),

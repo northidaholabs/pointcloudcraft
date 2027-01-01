@@ -330,3 +330,12 @@ features:
     required_terms:
       - "IDS 1\\.0|ids-audit|ifc-audit"
       - "ifc-fix|metadata fixer"
+
+  - id: "sim_robotics_export_pack"
+    since: "unreleased"
+    marketing_surfaces:
+      - "bim/index.html"
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "OpenUSD|\\.usda"
+      - "Nav2|anchor_static\\.laz"

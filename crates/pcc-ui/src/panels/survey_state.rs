@@ -7,6 +7,7 @@ use crate::panels::align_panel::AlignPanelState;
 use crate::panels::bim_audit::BimAuditState;
 use crate::panels::bim_export::BimExportState;
 use crate::panels::bim_mesh::{append_bim_mesh_overlay_lines, BimMeshState};
+use crate::panels::bim_sim::BimSimState;
 use crate::panels::clearance_panel::{append_clearance_overlay_lines, ClearancePanelState};
 use crate::panels::corridor_panel::{append_corridor_overlay_lines, CorridorPanelState};
 use crate::panels::diff_panel::DiffPanelState;
@@ -32,6 +33,7 @@ pub(crate) struct SurveyEngineeringState {
     pub(crate) bim_audit: BimAuditState,
     pub(crate) bim_export: BimExportState,
     pub(crate) bim_mesh: BimMeshState,
+    pub(crate) bim_sim: BimSimState,
 }
 
 impl SurveyEngineeringState {
@@ -45,6 +47,7 @@ impl SurveyEngineeringState {
             || self.bim_audit.has_bg_work()
             || self.bim_export.has_bg_work()
             || self.bim_mesh.has_bg_work()
+            || self.bim_sim.has_bg_work()
     }
 
     pub(crate) fn reset_for_new_cloud(&mut self) {
@@ -76,6 +79,7 @@ impl PccApp {
         self.poll_bim_audit_bg();
         self.poll_bim_export_bg();
         self.poll_bim_mesh_bg();
+        self.poll_bim_sim_bg();
     }
 
     pub(crate) fn draw_survey_engineering_windows(&mut self, ctx: &egui::Context) {
@@ -92,6 +96,7 @@ impl PccApp {
         self.draw_crop_segment_windows(ctx);
         self.draw_bim_audit_window(ctx);
         self.draw_bim_mesh_window(ctx);
+        self.draw_bim_sim_window(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {

@@ -131,6 +131,16 @@ impl PccApp {
                     self.survey.bim_audit.show_window = true;
                     ui.close_menu();
                 }
+                if ui
+                    .button("Sim / Robotics Export Pack…")
+                    .on_hover_text(
+                        "Export OpenUSD (.usda + UsdPhysics.CollisionAPI), .glb, ROS 2 Nav2 map(s), and anchor_static.laz",
+                    )
+                    .clicked()
+                {
+                    self.survey.bim_sim.show_window = true;
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui
                     .button("GCP Check-Shots…")

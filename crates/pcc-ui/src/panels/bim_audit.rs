@@ -120,8 +120,14 @@ impl PccApp {
             return;
         }
         let mut open = self.survey.bim_audit.show_window;
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(theme::PANEL_SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
         egui::Window::new("IFC / IDS 1.0 Pre-Flight Audit")
             .open(&mut open)
+            .fade_in(false)
+            .frame(frame)
+            .default_pos([260.0, 140.0])
             .resizable(true)
             .default_width(460.0)
             .show(ctx, |ui| {
@@ -273,6 +279,8 @@ impl PccApp {
         match self.run_ifc_audit_into_state(Path::new(ifc_str), ids_path, expected_unit) {
             Ok(rep) => {
                 self.survey.bim_audit.show_window = true;
+                self.survey.bim_mesh.show_window = false;
+                self.survey.bim_sim.show_window = false;
                 self.agent_toast = Some((
                     format!(
                         "IFC audit {}: {} failures",
