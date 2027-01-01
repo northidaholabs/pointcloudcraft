@@ -224,8 +224,9 @@ features:
       - "Helmert|ICP"
       - "ΔZ|datum"
 
+  # --- Shipped in v1.4.0 ---
   - id: "point_pair_picking_registration"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -289,7 +290,7 @@ features:
       - "new cloud|keep inside|keep outside"
 
   - id: "ascii_xyz_point_cloud_import"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -297,7 +298,7 @@ features:
       - "column mapping|\\.pts|\\.csv"
 
   - id: "ifc43_corridor_surface_export"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "bim/index.html"
       - "cad/pointcloudcraft/index.html"
@@ -306,7 +307,7 @@ features:
       - "IfcMapConversion|IfcAlignment|IfcTriangulatedFaceSet"
 
   - id: "mesh_diff_and_bcf_export"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "bim/index.html"
       - "cad/pointcloudcraft/index.html"
@@ -315,7 +316,7 @@ features:
       - "cloud-to-mesh|Cloud-to-Mesh|reference mesh"
 
   - id: "scene_tree_merge_transform"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "cad/pointcloudcraft/index.html"
     required_terms:
@@ -323,7 +324,7 @@ features:
       - "merge|transform"
 
   - id: "ifc_ids_audit_and_fix"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "bim/index.html"
       - "cad/pointcloudcraft/index.html"
@@ -332,7 +333,7 @@ features:
       - "ifc-fix|metadata fixer"
 
   - id: "sim_robotics_export_pack"
-    since: "unreleased"
+    since: "1.4.0"
     marketing_surfaces:
       - "bim/index.html"
       - "cad/pointcloudcraft/index.html"
