@@ -1910,6 +1910,310 @@ fn scalar_spatial_chunk_gradient_monotonic_x() {
         assert_monotonic_x("compute64 q16", &mut r64, &dev64, &queue64, true);
         assert!(r64.used_u64_compute_last_frame());
     }
+
+    // 20B upload_points path (hw + compute32 + compute64).
+    renderer.upload_points(&device, &pts);
+    renderer.set_scalar_aux(&device, &grad_aux, None).unwrap();
+    assert_monotonic_x("hw 20B", &mut renderer, &device, &queue, false);
+    assert_monotonic_x("compute32 20B", &mut renderer, &device, &queue, true);
+    if let Some((dev64, queue64)) = create_headless_device_u64() {
+        let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r64.upload_points(&dev64, &pts);
+        r64.set_scalar_aux(&dev64, &grad_aux, None).unwrap();
+        assert_monotonic_x("compute64 20B", &mut r64, &dev64, &queue64, true);
+        assert!(r64.used_u64_compute_last_frame());
+    }
+
+    // Spatial chunk > 64 m span falls back to 20B VBO inside upload_spatial_quantized_chunks.
+    let wide_pts: Vec<CloudPointGpu> = pts
+        .iter()
+        .map(|p| CloudPointGpu::new([p.pos[0] * 4.0, p.pos[1], p.pos[2]], 0.5, p.rgba, 2))
+        .collect();
+    let wide_grad: Vec<u32> = wide_pts
+        .iter()
+        .map(|p| ((p.pos[0] + 40.0) * 0.25).to_bits())
+        .collect();
+    let wide_index = pcc_core::build_spatial_index(&wide_pts, wide_pts.len());
+    let mut wide_cam = OrbitCamera::default();
+    wide_cam.fit_bounds([-40.0, -10.0, -1.0], [40.0, 10.0, 1.0]);
+    wide_cam.set_top_ortho_view();
+    let assert_wide_monotonic =
+        |label: &str, r: &mut PointCloudRenderer, d: &wgpu::Device, q: &wgpu::Queue, cs: bool| {
+            let params = scalar_test_params(
+                &wide_cam,
+                cs,
+                ColorMode::ScalarField,
+                0.0,
+                20.0,
+                ScalarColormap::Grayscale,
+            );
+            let mut enc = d.create_command_encoder(&Default::default());
+            r.render_offscreen(d, q, &mut enc, &params);
+            q.submit(Some(enc.finish()));
+            let (w, h, rgba) = r.readback_offscreen_rgba(d, q).unwrap();
+            let mut sums = [0f64; 4];
+            let mut counts = [0usize; 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let px = &rgba[off..off + 4];
+                    if is_bg_pixel(px) {
+                        continue;
+                    }
+                    let band = ((x * 4) / w).min(3) as usize;
+                    sums[band] += px[0] as f64;
+                    counts[band] += 1;
+                }
+            }
+            let means: Vec<f64> = (0..4)
+                .map(|b| {
+                    assert!(
+                        counts[b] > 10,
+                        "{label}: band {b} expected >10 lit pixels, got {}",
+                        counts[b]
+                    );
+                    sums[b] / counts[b] as f64
+                })
+                .collect();
+            assert!(
+            means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
+            "{label}: expected monotonic luminance across >64m 20B spatial fallback, got {means:?}"
+        );
+        };
+    let mut wide_renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    wide_renderer.upload_spatial_quantized_chunks(&device, &wide_pts, &wide_index);
+    assert_eq!(
+        wide_renderer.metrics().vram_bytes,
+        (wide_pts.len() * 20) as u64,
+        "span >64 m must fall back to 20B VBO"
+    );
+    wide_renderer
+        .set_scalar_aux(&device, &wide_grad, Some(&wide_index))
+        .unwrap();
+    assert_wide_monotonic(
+        "spatial 20B fallback hw",
+        &mut wide_renderer,
+        &device,
+        &queue,
+        false,
+    );
+    assert_wide_monotonic(
+        "spatial 20B fallback compute32",
+        &mut wide_renderer,
+        &device,
+        &queue,
+        true,
+    );
+    if let Some((dev64, queue64)) = create_headless_device_u64() {
+        let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r64.upload_spatial_quantized_chunks(&dev64, &wide_pts, &wide_index);
+        r64.set_scalar_aux(&dev64, &wide_grad, Some(&wide_index))
+            .unwrap();
+        assert_wide_monotonic(
+            "spatial 20B fallback compute64",
+            &mut r64,
+            &dev64,
+            &queue64,
+            true,
+        );
+        assert!(r64.used_u64_compute_last_frame());
+    }
+}
+
+#[test]
+fn scalar_linear_multi_append_gradient_monotonic() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let (pts, bmin, bmax) = build_flat_scalar_grid(64, 48);
+    let mid = pts.len() / 2;
+    let grad_aux: Vec<u32> = pts.iter().map(|p| (p.pos[0] + 10.0).to_bits()).collect();
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(bmin, bmax);
+    cam.set_top_ortho_view();
+
+    let assert_monotonic =
+        |label: &str, r: &mut PointCloudRenderer, d: &wgpu::Device, q: &wgpu::Queue, cs: bool| {
+            let params = scalar_test_params(
+                &cam,
+                cs,
+                ColorMode::ScalarField,
+                0.0,
+                20.0,
+                ScalarColormap::Grayscale,
+            );
+            let mut enc = d.create_command_encoder(&Default::default());
+            r.render_offscreen(d, q, &mut enc, &params);
+            q.submit(Some(enc.finish()));
+            let (w, h, rgba) = r.readback_offscreen_rgba(d, q).unwrap();
+            let mut sums = [0f64; 4];
+            let mut counts = [0usize; 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let px = &rgba[off..off + 4];
+                    if is_bg_pixel(px) {
+                        continue;
+                    }
+                    let band = ((x * 4) / w).min(3) as usize;
+                    sums[band] += px[0] as f64;
+                    counts[band] += 1;
+                }
+            }
+            let means: Vec<f64> = (0..4)
+                .map(|b| {
+                    assert!(counts[b] > 20, "{label}: band {b} lit={}", counts[b]);
+                    sums[b] / counts[b] as f64
+                })
+                .collect();
+            assert!(
+                means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
+                "{label}: multi-append linear gradient not monotonic: {means:?}"
+            );
+        };
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.append_point_chunk(&device, &pts[..mid]);
+    renderer.append_point_chunk(&device, &pts[mid..]);
+    renderer.set_scalar_aux(&device, &grad_aux, None).unwrap();
+    assert_monotonic("multi-append hw 20B", &mut renderer, &device, &queue, false);
+    assert_monotonic(
+        "multi-append compute32 20B",
+        &mut renderer,
+        &device,
+        &queue,
+        true,
+    );
+    if let Some((dev64, queue64)) = create_headless_device_u64() {
+        let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r64.append_point_chunk(&dev64, &pts[..mid]);
+        r64.append_point_chunk(&dev64, &pts[mid..]);
+        r64.set_scalar_aux(&dev64, &grad_aux, None).unwrap();
+        assert_monotonic(
+            "multi-append compute64 20B",
+            &mut r64,
+            &dev64,
+            &queue64,
+            true,
+        );
+        assert!(r64.used_u64_compute_last_frame());
+    }
+}
+
+#[test]
+fn scalar_nonfinite_bits_render_neutral_all_pipelines() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let expected_neutral = [
+        linear_to_srgb_u8(80.0 / 255.0),
+        linear_to_srgb_u8(84.0 / 255.0),
+        linear_to_srgb_u8(92.0 / 255.0),
+    ];
+    let (pts, bmin, bmax) = build_flat_scalar_grid(48, 48);
+    let patterns = [
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        0xFFC0_0000u32,
+    ];
+    let nonfinite_aux: Vec<u32> = (0..pts.len())
+        .map(|i| patterns[i % patterns.len()])
+        .collect();
+    let index = pcc_core::build_spatial_index(&pts, 512);
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(bmin, bmax);
+    cam.set_top_ortho_view();
+
+    let assert_neutral = |label: &str, rgba: &[u8]| {
+        let mut lit = 0usize;
+        for px in rgba.as_chunks::<4>().0 {
+            if is_bg_pixel(px) {
+                continue;
+            }
+            lit += 1;
+            assert!(
+                pixel_close(px, expected_neutral, 4),
+                "{label}: non-finite bit pattern must render neutral {expected_neutral:?}, got {:?}",
+                &px[..3]
+            );
+        }
+        assert!(lit > 100, "{label}: expected >100 lit pixels, got {lit}");
+    };
+
+    let p_hw = scalar_test_params(
+        &cam,
+        false,
+        ColorMode::ScalarField,
+        0.0,
+        1.0,
+        ScalarColormap::Turbo,
+    );
+    let p_cs = scalar_test_params(
+        &cam,
+        true,
+        ColorMode::ScalarField,
+        0.0,
+        1.0,
+        ScalarColormap::Turbo,
+    );
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    renderer.upload_points(&device, &pts);
+    renderer
+        .set_scalar_aux(&device, &nonfinite_aux, None)
+        .unwrap();
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &p_hw);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_neutral("nonfinite hw 20B", &rgba);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &p_cs);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_neutral("nonfinite compute32 20B", &rgba);
+
+    renderer.upload_spatial_quantized_chunks(&device, &pts, &index);
+    renderer
+        .set_scalar_aux(&device, &nonfinite_aux, Some(&index))
+        .unwrap();
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &p_hw);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_neutral("nonfinite hw q16", &rgba);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc, &p_cs);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    assert_neutral("nonfinite compute32 q16", &rgba);
+
+    if let Some((dev64, queue64)) = create_headless_device_u64() {
+        let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r64.upload_points(&dev64, &pts);
+        r64.set_scalar_aux(&dev64, &nonfinite_aux, None).unwrap();
+        let mut enc = dev64.create_command_encoder(&Default::default());
+        r64.render_offscreen(&dev64, &queue64, &mut enc, &p_cs);
+        queue64.submit(Some(enc.finish()));
+        assert!(r64.used_u64_compute_last_frame());
+        let (_, _, rgba) = r64.readback_offscreen_rgba(&dev64, &queue64).unwrap();
+        assert_neutral("nonfinite compute64 20B", &rgba);
+
+        r64.upload_spatial_quantized_chunks(&dev64, &pts, &index);
+        r64.set_scalar_aux(&dev64, &nonfinite_aux, Some(&index))
+            .unwrap();
+        let mut enc = dev64.create_command_encoder(&Default::default());
+        r64.render_offscreen(&dev64, &queue64, &mut enc, &p_cs);
+        queue64.submit(Some(enc.finish()));
+        assert!(r64.used_u64_compute_last_frame());
+        let (_, _, rgba) = r64.readback_offscreen_rgba(&dev64, &queue64).unwrap();
+        assert_neutral("nonfinite compute64 q16", &rgba);
+    }
 }
 
 #[test]

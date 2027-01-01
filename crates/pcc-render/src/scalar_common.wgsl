@@ -51,7 +51,7 @@ fn scalar_colormap(t: f32, cmap: u32) -> vec3<f32> {
 }
 
 fn scalar_color_from_u32(aux_raw: u32) -> vec3<f32> {
-    if (aux_raw == 0x7FC00001u) {
+    if (aux_raw == 0x7FC00001u || (aux_raw & 0x7F800000u) == 0x7F800000u) {
         return vec3<f32>(80.0 / 255.0, 84.0 / 255.0, 92.0 / 255.0);
     }
     let v = bitcast<f32>(aux_raw);

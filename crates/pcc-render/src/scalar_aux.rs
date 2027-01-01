@@ -187,13 +187,55 @@ pub(crate) fn gather_chunk_aux(
 }
 
 fn create_aux_buffer(device: &wgpu::Device, label: &str, values: &[u32]) -> (wgpu::Buffer, u64) {
-    let bytes = bytemuck::cast_slice(values);
+    // Sanitize all IEEE-754 NaN/Inf bit patterns to portable SCALAR_NODATA_U32 before upload.
+    let sanitized: Vec<u32> = values
+        .iter()
+        .map(|&raw| {
+            if (raw & 0x7F80_0000u32) == 0x7F80_0000u32 {
+                SCALAR_NODATA_U32
+            } else {
+                raw
+            }
+        })
+        .collect();
+    let bytes = bytemuck::cast_slice(&sanitized);
     let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytes,
         usage: wgpu::BufferUsages::STORAGE,
     });
     (buf, bytes.len() as u64)
+}
+
+pub(crate) fn validate_linear_coverage(sources: &[ChunkAuxSource], aux_len: usize) -> Result<()> {
+    let mut ranges: Vec<(usize, usize)> = sources
+        .iter()
+        .filter_map(|&src| match src {
+            ChunkAuxSource::Linear { start, len } => Some((start, len)),
+            _ => None,
+        })
+        .collect();
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    ranges.sort_by_key(|&(start, _)| start);
+    let mut cursor = 0usize;
+    for (start, len) in ranges {
+        if start != cursor {
+            return Err(PccError::InvalidData(format!(
+                "set_scalar_aux linear chunk range gap/overlap: expected start {cursor}, got {start}"
+            )));
+        }
+        cursor = cursor
+            .checked_add(len)
+            .ok_or_else(|| PccError::InvalidData("set_scalar_aux linear range overflow".into()))?;
+    }
+    if cursor != aux_len {
+        return Err(PccError::InvalidData(format!(
+            "set_scalar_aux length {aux_len} != contiguous linear point count {cursor}"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,8 +331,7 @@ impl PointCloudRenderer {
         spatial_index: Option<&SpatialIndex>,
     ) -> Result<()> {
         let mut has_spatial = false;
-        let mut has_linear = false;
-        let mut linear_expected = 0usize;
+        let mut linear_sources = Vec::new();
         for src in self
             .vertex_buffers
             .iter()
@@ -299,13 +340,11 @@ impl PointCloudRenderer {
         {
             match src {
                 ChunkAuxSource::SpatialChunk(_) => has_spatial = true,
-                ChunkAuxSource::Linear { start, len } => {
-                    has_linear = true;
-                    linear_expected = linear_expected.max(start.saturating_add(len));
-                }
+                ChunkAuxSource::Linear { .. } => linear_sources.push(src),
                 ChunkAuxSource::None | ChunkAuxSource::LodStride { .. } => {}
             }
         }
+        let has_linear = !linear_sources.is_empty();
         if has_spatial {
             let idx = spatial_index.ok_or_else(|| {
                 PccError::InvalidData(
@@ -320,12 +359,8 @@ impl PointCloudRenderer {
                 )));
             }
         }
-        if has_linear && aux_u32.len() != linear_expected {
-            return Err(PccError::InvalidData(format!(
-                "set_scalar_aux length {} != uploaded linear point count {}",
-                aux_u32.len(),
-                linear_expected
-            )));
+        if has_linear {
+            validate_linear_coverage(&linear_sources, aux_u32.len())?;
         }
         if let Some(lod) = &self.lod_vertex_buffer {
             if let ChunkAuxSource::LodStride { total_len, cap } = lod.aux_source {
@@ -619,5 +654,30 @@ mod tests {
             None
         );
         assert_eq!(gather_chunk_aux(ChunkAuxSource::None, 2, &aux, None), None);
+    }
+
+    #[test]
+    fn set_scalar_aux_rejects_linear_gap() {
+        let contiguous = [
+            ChunkAuxSource::Linear { start: 0, len: 3 },
+            ChunkAuxSource::Linear { start: 3, len: 2 },
+        ];
+        assert!(validate_linear_coverage(&contiguous, 5).is_ok());
+        assert!(validate_linear_coverage(&contiguous, 4).is_err());
+
+        let with_gap = [
+            ChunkAuxSource::Linear { start: 0, len: 2 },
+            ChunkAuxSource::Linear { start: 3, len: 2 },
+        ];
+        assert!(validate_linear_coverage(&with_gap, 5).is_err());
+
+        let with_overlap = [
+            ChunkAuxSource::Linear { start: 0, len: 3 },
+            ChunkAuxSource::Linear { start: 2, len: 3 },
+        ];
+        assert!(validate_linear_coverage(&with_overlap, 5).is_err());
+
+        let nonzero_start = [ChunkAuxSource::Linear { start: 1, len: 4 }];
+        assert!(validate_linear_coverage(&nonzero_start, 5).is_err());
     }
 }

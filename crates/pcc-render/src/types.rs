@@ -55,6 +55,12 @@ pub enum ColorMode {
     Intensity = 1,
     Elevation = 2,
     AsprsClass = 3,
+    /// Non-mutating scalar-field lens backed by lazy per-chunk `aux_u32` buffers.
+    ///
+    /// Contract: `PointCloudRenderer` does not retain a duplicate CPU copy of `aux_u32`; any
+    /// `upload_*`, `append_point_chunk`, `rebuild_lod_vbo`, or `clear_points` clears active
+    /// `aux_u32` bindings and bumps `aux_generation()`. Callers displaying `ScalarField` must
+    /// re-call `set_scalar_aux` whenever `aux_generation()` changes or `!has_scalar_aux()`.
     ScalarField = 4,
 }
 
