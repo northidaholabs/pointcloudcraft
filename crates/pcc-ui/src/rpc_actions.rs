@@ -48,10 +48,19 @@ impl PccApp {
                     }
                     Some(ColorMode::AsprsClass)
                 }
+                "scalar" => {
+                    if self.cloud.scalar_fields.is_empty() {
+                        return err(
+                            -32602,
+                            "Lens 'scalar' is unavailable: active cloud has no scalar fields",
+                        );
+                    }
+                    Some(ColorMode::ScalarField)
+                }
                 _ => {
                     return err(
                         -32602,
-                        "Invalid lens (expected rgb|intensity|elevation|asprs)",
+                        "Invalid lens (expected rgb|intensity|elevation|asprs|scalar)",
                     );
                 }
             },
@@ -401,6 +410,9 @@ impl PccApp {
         // Phase 2: Apply all validated changes atomically.
         let mut lines_dirty = false;
         if let Some(lens) = parsed_lens {
+            if lens == ColorMode::ScalarField {
+                self.sync_scalar_state_for_active_field(false);
+            }
             self.color_mode = lens;
         }
         if let Some(range) = parsed_intensity_range {

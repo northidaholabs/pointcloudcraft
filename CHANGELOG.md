@@ -4,6 +4,13 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Scalar Fields desktop UI, lazy GPU `aux_u32` wiring & live JSON-RPC (`Survey -> Scalar Fields…`, `Scalar` lens / shortcut `5`, `pcc.scalar_list`, `pcc.scalar_display`, `pcc.scalar_filter`, `pcc.scalar_calc`)**: attaches per-chunk `aux_u32` storage buffers lazily only in `ColorMode::ScalarField` (0% VRAM overhead in default modes, uniform-only clamp/colormap drags with zero buffer re-uploads), live 24-bin histogram with clamp guides, `Viridis`/`Cividis`/`Turbo`/`Diverging`/`Grayscale` colormaps, `f64` scalar arithmetic, range filtering to a new cloud or ASPRS class (`0..=31`), Tier-1 (0 B metadata) / Tier-2 (`Arc`-shared budgeted across undo & redo) undo accounting, COPC unmaterialized compute guard, and opt-in `"Bake active colormap into RGB on export"` checkbox / `bake_rgb` export option.
+- **Lossless Cloud-to-Mesh BIM diff scalar fields (`attach_mesh_diff_scalar_fields`)**: attaches `"mesh_diff_signed"` (`F32`, `"m"`), `"mesh_diff_abs"` (`F32`, `"m"`), and `"mesh_diff_element_idx"` (`U32`, unmatched masked via `valid_mask`) on Cloud-to-Mesh deviation runs, plus optional `out_cloud` and opt-in `bake_rgb` on headless `pcc_diff_mesh`.
+
+### Changed
+- **Non-mutating GPU deviation display for BIM Cloud-to-Mesh & C2C/C2S Diff UI**: running Cloud-to-Mesh BIM deviation (`Survey -> BIM Reference Mesh / Deviation…`, `pcc.diff_mesh`) and Surface/Epoch Change Detection (`Survey -> Surface / Epoch Diff…`) now attaches lossless `ScalarField`s (`"mesh_diff_signed"` / `"diff_delta"`) and switches to `ColorMode::ScalarField` with the `Diverging` colormap instead of overwriting `PointCloud::points` RGB channels. Persist deviation heatmaps to exported RGB only via explicit opt-in `"Bake active colormap into RGB on export"` / `bake_rgb: true`.
+
 ## [1.4.1] - 2027-01-01
 
 ### Added

@@ -5,11 +5,14 @@
 
 use crate::diff::{DiffHistogram, DIFF_HISTOGRAM_BINS};
 use crate::mesh::{MeshBvh, MeshImportWarning, ReferenceMesh};
-use crate::{PccError, PointCloud, QaFlag, QaStatus, Result};
+use crate::{
+    set_valid_bit, PccError, PointCloud, QaFlag, QaStatus, Result, ScalarField, ScalarValues,
+};
 use glam::DVec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Parameters controlling Cloud-to-Mesh deviation analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +329,85 @@ pub fn compute_cloud_to_mesh_diff(
     })
 }
 
+/// Attach Cloud-to-Mesh deviation outputs as lossless `ScalarField`s without mutating
+/// `PointCloud::points` RGB channels.
+///
+/// Inserts:
+/// - `"mesh_diff_signed"` (`F32`, unit `"m"`, unmatched = `NaN`)
+/// - `"mesh_diff_abs"` (`F32`, unit `"m"`, unmatched = `NaN`)
+/// - `"mesh_diff_element_idx"` (`U32`, unmatched `u32::MAX` masked via `valid_mask` bitset)
+///
+/// Sets `cloud.active_scalar_field = Some("mesh_diff_signed")`.
+pub fn attach_mesh_diff_scalar_fields(cloud: &mut PointCloud, res: &MeshDiffResult) -> Result<()> {
+    let n = cloud.points.len();
+    if res.per_point_signed.len() != n {
+        return Err(PccError::InvalidData(format!(
+            "mesh_diff_signed len {} != cloud point count {n}",
+            res.per_point_signed.len()
+        )));
+    }
+    if res.per_point_abs.len() != n {
+        return Err(PccError::InvalidData(format!(
+            "mesh_diff_abs len {} != cloud point count {n}",
+            res.per_point_abs.len()
+        )));
+    }
+    if res.per_point_element_idx.len() != n {
+        return Err(PccError::InvalidData(format!(
+            "mesh_diff_element_idx len {} != cloud point count {n}",
+            res.per_point_element_idx.len()
+        )));
+    }
+
+    let signed_sf = ScalarField::new(
+        "mesh_diff_signed",
+        ScalarValues::F32(Arc::new(res.per_point_signed.clone())),
+        None,
+        None,
+        None,
+        Some("m".into()),
+    )?;
+    let abs_sf = ScalarField::new(
+        "mesh_diff_abs",
+        ScalarValues::F32(Arc::new(res.per_point_abs.clone())),
+        None,
+        None,
+        None,
+        Some("m".into()),
+    )?;
+
+    let mut elem_vals = Vec::with_capacity(n);
+    let mut valid_bits = vec![0u8; n.div_ceil(8)];
+    let mut any_unmatched = false;
+    for (i, &eidx) in res.per_point_element_idx.iter().enumerate() {
+        if eidx == u32::MAX {
+            elem_vals.push(0);
+            any_unmatched = true;
+        } else {
+            elem_vals.push(eidx);
+            set_valid_bit(&mut valid_bits, i, true);
+        }
+    }
+    let elem_sf = ScalarField::new(
+        "mesh_diff_element_idx",
+        ScalarValues::U32(Arc::new(elem_vals)),
+        any_unmatched.then(|| Arc::new(valid_bits)),
+        None,
+        None,
+        None,
+    )?;
+
+    cloud
+        .scalar_fields
+        .insert("mesh_diff_signed".into(), signed_sf);
+    cloud.scalar_fields.insert("mesh_diff_abs".into(), abs_sf);
+    cloud
+        .scalar_fields
+        .insert("mesh_diff_element_idx".into(), elem_sf);
+    cloud.active_scalar_field = Some("mesh_diff_signed".into());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +485,103 @@ mod tests {
             res.summary.element_stats[0].guid.as_deref(),
             Some("3AbCdEfGhIjKlMnOpQrStU")
         );
+    }
+
+    #[test]
+    fn attach_mesh_diff_scalar_fields_is_lossless_and_non_mutating() {
+        let mut cloud = PointCloud {
+            id: 2,
+            source_path: None,
+            input_sha256: None,
+            name: "scan".into(),
+            is_demo: false,
+            origin_world: DVec3::ZERO,
+            bounds: CloudBounds {
+                min_world: [0.0, 0.0, 0.0],
+                max_world: [2.0, 0.0, 1.0],
+                min_local: [0.0, 0.0, 0.0],
+                max_local: [2.0, 0.0, 1.0],
+            },
+            crs: CrsInfo::default(),
+            has_rgb: true,
+            has_classifications: false,
+            points: Arc::new(vec![
+                CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [11, 22, 33, 255], 2),
+                CloudPointGpu::new([1.0, 0.0, 0.0], 0.5, [44, 55, 66, 255], 2),
+                CloudPointGpu::new([2.0, 0.0, 0.0], 0.5, [77, 88, 99, 255], 2),
+            ]),
+            registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
+        };
+        let orig_rgba: Vec<[u8; 4]> = cloud.points.iter().map(|p| p.rgba).collect();
+        let res = MeshDiffResult {
+            summary: MeshDiffSummary {
+                mesh_name: "m".into(),
+                mesh_format: "obj".into(),
+                evaluated_count: 3,
+                matched_count: 2,
+                unmatched_count: 1,
+                mean: 0.0,
+                std_dev: 0.0,
+                rmse: 0.0,
+                min: -0.05,
+                max: 0.12,
+                p50: 0.0,
+                p95_abs: 0.12,
+                tolerance: 0.05,
+                max_distance: 2.0,
+                within_tolerance_count: 1,
+                within_tolerance_pct: 50.0,
+                above_tolerance_count: 1,
+                below_tolerance_count: 0,
+                histogram: DiffHistogram {
+                    bin_edges: vec![-0.1, 0.1],
+                    counts: vec![2],
+                },
+                element_stats: Vec::new(),
+                mesh_warnings: Vec::new(),
+            },
+            per_point_signed: vec![-0.05, 0.12, f32::NAN],
+            per_point_abs: vec![0.05, 0.12, f32::NAN],
+            per_point_element_idx: vec![0, 3, u32::MAX],
+            qa_flags: Vec::new(),
+        };
+
+        attach_mesh_diff_scalar_fields(&mut cloud, &res).expect("attach");
+        let after_rgba: Vec<[u8; 4]> = cloud.points.iter().map(|p| p.rgba).collect();
+        assert_eq!(after_rgba, orig_rgba);
+        assert_eq!(
+            cloud.active_scalar_field.as_deref(),
+            Some("mesh_diff_signed")
+        );
+
+        let sf_s = &cloud.scalar_fields["mesh_diff_signed"];
+        assert!(matches!(sf_s.values, ScalarValues::F32(_)));
+        assert_eq!(sf_s.unit.as_deref(), Some("m"));
+        assert!((sf_s.physical_value(1).unwrap() - 0.12).abs() < 1e-6);
+        assert_eq!(sf_s.physical_value(2), None);
+        assert_eq!(sf_s.encode_aux_u32()[2], crate::SCALAR_NODATA_U32);
+
+        let sf_a = &cloud.scalar_fields["mesh_diff_abs"];
+        assert!(matches!(sf_a.values, ScalarValues::F32(_)));
+        assert_eq!(sf_a.unit.as_deref(), Some("m"));
+        assert_eq!(sf_a.physical_value(2), None);
+        assert_eq!(sf_a.encode_aux_u32()[2], crate::SCALAR_NODATA_U32);
+
+        let sf_e = &cloud.scalar_fields["mesh_diff_element_idx"];
+        assert!(matches!(sf_e.values, ScalarValues::U32(_)));
+        assert_eq!(sf_e.unit, None);
+        assert_eq!(sf_e.physical_value(0), Some(0.0));
+        assert_eq!(sf_e.physical_value(1), Some(3.0));
+        assert_eq!(sf_e.physical_value(2), None);
+        assert_eq!(sf_e.encode_aux_u32()[2], crate::SCALAR_NODATA_U32);
+        assert_eq!(sf_e.valid_count, 2);
+
+        let mut bad = res;
+        bad.per_point_element_idx.pop();
+        assert!(attach_mesh_diff_scalar_fields(&mut cloud, &bad).is_err());
     }
 }

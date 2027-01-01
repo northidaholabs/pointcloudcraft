@@ -1,4 +1,5 @@
 use crate::panels::fence_tool::FenceUndoEntry;
+use crate::panels::scalar_field_panel::{ScalarDisplayUndo, ScalarFieldUndo};
 use crate::viewport::{build_scene_lines, build_scene_lines_with_fence};
 use crate::PccApp;
 use pcc_core::{
@@ -57,6 +58,8 @@ pub(crate) struct UndoSnapshot {
     pub(crate) cloud_restore: Option<pcc_core::PointCloud>,
     pub(crate) cloud_edit_undo: Option<crate::panels::crop_segment::CloudEditUndo>,
     pub(crate) cloud_geom: Option<crate::panels::pair_pick_panel::CloudGeomUndo>,
+    pub(crate) scalar_display_undo: Option<ScalarDisplayUndo>,
+    pub(crate) scalar_field_undo: Option<ScalarFieldUndo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,37 +587,45 @@ impl PccApp {
         true
     }
 
+    fn apply_undo_entry(&mut self, entry: UndoSnapshot) -> UndoSnapshot {
+        let inv_fence = entry.fence_undo.map(|e| self.swap_fence_undo(e));
+        let inv_cloud = entry.cloud_edit_undo.map(|e| self.restore_cloud_edit(e));
+        let (inv_sdisp, inv_sfield) =
+            self.swap_scalar_undo_pair(entry.scalar_display_undo, entry.scalar_field_undo);
+        let mut inv = self.capture_undo_snapshot(inv_fence);
+        inv.cloud_edit_undo = inv_cloud;
+        inv.scalar_display_undo = inv_sdisp;
+        inv.scalar_field_undo = inv_sfield;
+        if entry.cloud_restore.is_some() {
+            inv.cloud_restore = Some(self.cloud.clone());
+        }
+        inv.cloud_geom = entry.cloud_geom.as_ref().map(|_| self.capture_cloud_geom());
+        if let Some(geom) = entry.cloud_geom {
+            self.restore_cloud_geom(geom);
+        }
+        self.restore_overlay(
+            entry.overlay_polylines,
+            entry.overlay_points,
+            entry.overlay_header_comment,
+        );
+        self.restore_subsample_undo(entry.cloud_restore);
+        self.survey.scalar.invalidate_gpu_aux();
+        self.inline_edit.clear_active_tools();
+        self.agent_toast = None;
+        self.drafted_polylines = entry.drafted_polylines;
+        self.added_points = entry.added_points;
+        self.qa_queue.flags = entry.qa_flags;
+        self.feature_reviews = entry.feature_reviews;
+        self.active_feature_id = entry.active_feature_id;
+        inv
+    }
+
     pub(crate) fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        let redo_fence = prev.fence_undo.map(|entry| self.swap_fence_undo(entry));
-        let redo_cloud = prev
-            .cloud_edit_undo
-            .map(|entry| self.restore_cloud_edit(entry));
-        let mut redo_snap = self.capture_undo_snapshot(redo_fence);
-        redo_snap.cloud_edit_undo = redo_cloud;
-        if prev.cloud_restore.is_some() {
-            redo_snap.cloud_restore = Some(self.cloud.clone());
-        }
-        redo_snap.cloud_geom = prev.cloud_geom.as_ref().map(|_| self.capture_cloud_geom());
+        let redo_snap = self.apply_undo_entry(prev);
         self.redo_stack.push(redo_snap);
-        if let Some(geom) = prev.cloud_geom {
-            self.restore_cloud_geom(geom);
-        }
-        self.restore_overlay(
-            prev.overlay_polylines,
-            prev.overlay_points,
-            prev.overlay_header_comment,
-        );
-        self.restore_subsample_undo(prev.cloud_restore);
-        self.inline_edit.clear_active_tools();
-        self.agent_toast = None;
-        self.drafted_polylines = prev.drafted_polylines;
-        self.added_points = prev.added_points;
-        self.qa_queue.flags = prev.qa_flags;
-        self.feature_reviews = prev.feature_reviews;
-        self.active_feature_id = prev.active_feature_id;
         self.enforce_app_undo_budget();
         self.refresh_lines();
         self.status_msg = "Undo applied".into();
@@ -625,33 +636,8 @@ impl PccApp {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        let undo_fence = next.fence_undo.map(|entry| self.swap_fence_undo(entry));
-        let undo_cloud = next
-            .cloud_edit_undo
-            .map(|entry| self.restore_cloud_edit(entry));
-        let mut undo_snap = self.capture_undo_snapshot(undo_fence);
-        undo_snap.cloud_edit_undo = undo_cloud;
-        if next.cloud_restore.is_some() {
-            undo_snap.cloud_restore = Some(self.cloud.clone());
-        }
-        undo_snap.cloud_geom = next.cloud_geom.as_ref().map(|_| self.capture_cloud_geom());
+        let undo_snap = self.apply_undo_entry(next);
         self.undo_stack.push(undo_snap);
-        if let Some(geom) = next.cloud_geom {
-            self.restore_cloud_geom(geom);
-        }
-        self.restore_overlay(
-            next.overlay_polylines,
-            next.overlay_points,
-            next.overlay_header_comment,
-        );
-        self.restore_subsample_undo(next.cloud_restore);
-        self.inline_edit.clear_active_tools();
-        self.agent_toast = None;
-        self.drafted_polylines = next.drafted_polylines;
-        self.added_points = next.added_points;
-        self.qa_queue.flags = next.qa_flags;
-        self.feature_reviews = next.feature_reviews;
-        self.active_feature_id = next.active_feature_id;
         self.enforce_app_undo_budget();
         self.refresh_lines();
         self.status_msg = "Redo applied".into();

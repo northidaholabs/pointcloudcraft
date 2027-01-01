@@ -7,9 +7,11 @@ use crate::theme;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    compute_cloud_diff, compute_cloud_to_surface_diff, diverging_delta_rgba, parse_landxml_surface,
-    write_diff_report_csv, write_diff_report_json, DiffMode, DiffParams, DiffResult, PointCloud,
+    attach_diff_scalar_field, compute_cloud_diff, compute_cloud_to_surface_diff,
+    diverging_delta_rgba, parse_landxml_surface, write_diff_report_csv, write_diff_report_json,
+    DiffMode, DiffParams, DiffResult, PointCloud, ScalarColormap,
 };
+use pcc_render::ColorMode;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -46,20 +48,26 @@ impl DiffPanelState {
 }
 
 impl PccApp {
-    /// Restore original `CloudPointGpu.rgba` bytes if diverging deviation coloring is active.
+    /// Exit non-mutating deviation scalar display (and restore any legacy RGBA backup if set).
     pub(crate) fn restore_diff_rgba_if_active(&mut self) {
-        let Some(backup) = self.survey.diff.original_rgba_backup.take() else {
-            self.survey.diff.color_overlay_active = false;
-            return;
-        };
-        if backup.len() == self.cloud.points.len() {
-            let pts = Arc::make_mut(&mut self.cloud.points);
-            for (pt, rgba) in pts.iter_mut().zip(backup) {
-                pt.rgba = rgba;
+        if let Some(backup) = self.survey.diff.original_rgba_backup.take() {
+            if backup.len() == self.cloud.points.len() {
+                let pts = Arc::make_mut(&mut self.cloud.points);
+                for (pt, rgba) in pts.iter_mut().zip(backup) {
+                    pt.rgba = rgba;
+                }
+                self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
             }
-            self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+        }
+        if self.color_mode == ColorMode::ScalarField {
+            self.color_mode = if self.cloud.has_rgb {
+                ColorMode::Rgb
+            } else {
+                ColorMode::Elevation
+            };
         }
         self.survey.diff.color_overlay_active = false;
+        self.survey.bim_mesh.color_by_deviation = false;
     }
 
     /// Return a `PointCloud` snapshot guaranteed to contain original (non-heatmap) RGBA colors
@@ -80,24 +88,17 @@ impl PccApp {
     }
 
     pub(crate) fn apply_diff_colormap(&mut self) {
-        let Some(res) = &self.survey.diff.result else {
-            return;
-        };
-        if res.per_point_delta.len() != self.cloud.points.len() {
+        if !self.cloud.scalar_fields.contains_key("diff_delta") {
             return;
         }
-        if self.survey.diff.original_rgba_backup.is_none() {
-            self.survey.diff.original_rgba_backup =
-                Some(self.cloud.points.iter().map(|p| p.rgba).collect());
-        }
-        let tol = self.survey.diff.params.tolerance as f32;
-        let deltas = res.per_point_delta.clone();
-        let pts = Arc::make_mut(&mut self.cloud.points);
-        for (pt, d) in pts.iter_mut().zip(deltas) {
-            pt.rgba = diverging_delta_rgba(d, tol);
-        }
-        self.color_mode = pcc_render::ColorMode::Rgb;
-        self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
+        let span = (self.survey.diff.params.tolerance * 3.0).max(1e-4);
+        let _ = self.activate_scalar_field_display(
+            "diff_delta",
+            Some(ScalarColormap::Diverging),
+            Some((-span, span)),
+            true,
+            false,
+        );
         self.survey.diff.color_overlay_active = true;
     }
 
@@ -158,6 +159,8 @@ impl PccApp {
             res.summary.tolerance,
             res.qa_flags.len()
         );
+        attach_diff_scalar_field(&mut self.cloud, &res).map_err(|e| e.to_string())?;
+        self.survey.scalar.invalidate_gpu_aux();
         self.survey.diff.params = params;
         self.survey.diff.status = msg.clone();
         self.survey.diff.last_error = None;
@@ -357,6 +360,10 @@ impl PccApp {
                             export_json = true;
                         }
                     });
+                    ui.checkbox(
+                        &mut self.survey.scalar.bake_rgb_on_export,
+                        "Bake active colormap into RGB on export",
+                    );
                 }
 
                 if let Some(err) = &self.survey.diff.last_error {
@@ -427,5 +434,35 @@ impl PccApp {
                 let _ = tx.send(p);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_panel_attaches_diff_delta_without_mutating_rgba() {
+        let mut app = crate::test_app(false);
+        let orig_rgba: Vec<[u8; 4]> = app.cloud.points.iter().map(|p| p.rgba).collect();
+        let ref_path =
+            std::env::temp_dir().join(format!("pcc_diff_panel_ref_{}.las", std::process::id()));
+        pcc_core::export_cloud_las_laz(&app.cloud, &ref_path, u32::MAX, None).expect("write ref");
+
+        let res = app
+            .run_diff_action(Some(ref_path.clone()), None, true)
+            .expect("run diff");
+        assert!(res.summary.matched_count > 0);
+        assert_eq!(app.color_mode, ColorMode::ScalarField);
+        assert_eq!(app.cloud.active_scalar_field.as_deref(), Some("diff_delta"));
+        assert!(app.cloud.scalar_fields.contains_key("diff_delta"));
+        assert!(app.survey.diff.original_rgba_backup.is_none());
+        let after_rgba: Vec<[u8; 4]> = app.cloud.points.iter().map(|p| p.rgba).collect();
+        assert_eq!(after_rgba, orig_rgba);
+
+        app.restore_diff_rgba_if_active();
+        assert_eq!(app.color_mode, ColorMode::Rgb);
+        assert!(!app.survey.diff.color_overlay_active);
+        let _ = std::fs::remove_file(&ref_path);
     }
 }

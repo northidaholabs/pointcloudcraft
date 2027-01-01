@@ -3,7 +3,7 @@
 use crate::bim_audit_cmd::{run_ifc_audit_core, run_ifc_fix_core, IfcAuditArgs, IfcFixArgs};
 use crate::bim_cmd::{run_export_ifc_core, ExportIfcArgs};
 use crate::bim_mesh_cmd::{
-    run_export_bcf_core, run_mesh_diff_core, ExportBcfArgs, MeshDiffRequest,
+    run_export_bcf_core, run_mesh_diff_core_with_export, ExportBcfArgs, MeshDiffRequest,
 };
 use crate::bim_sim_cmd::{run_export_sim_core, ExportSimArgs};
 use pcc_core::{load_reference_mesh, send_control_request, BcfVersion};
@@ -61,6 +61,8 @@ pub(crate) fn v14_mcp_tool_defs() -> Vec<Value> {
                     "bcf_version": { "type": "string", "enum": ["2.1", "3.0"], "description": "BCF version (default 2.1)" },
                     "max_topics": { "type": "integer", "description": "Maximum BCF topics emitted (default 50)" },
                     "author": { "type": "string", "description": "Author name written into markup.bcf" },
+                    "out_cloud": { "type": "string", "description": "Optional output point cloud path (.las/.laz/.ply/.xyz) with lossless mesh_diff_signed, mesh_diff_abs, and mesh_diff_element_idx scalar fields attached" },
+                    "bake_rgb": { "type": "boolean", "description": "Explicit opt-in: bake diverging deviation colormap [-3*tol, +3*tol] into exported RGB channels (default false)" },
                     "live": { "type": "boolean", "description": "Route diff to running PointCloudCraft window" }
                 }
             }
@@ -292,22 +294,40 @@ fn handle_diff_mesh(args: &Value, port: u16) -> Result<Value, String> {
 
     let cloud_path = PathBuf::from(cloud);
     let mesh_path = PathBuf::from(mesh);
-    let (res, bcf_summary, receipt_path) = run_mesh_diff_core(&MeshDiffRequest {
-        cloud_path: &cloud_path,
-        mesh_path: &mesh_path,
-        tolerance: tol,
-        max_dist: max_d,
-        bcf_out: bcf_out.as_deref(),
-        bcf_version: ver,
-        out_json: out_json.as_deref(),
-        author,
-        max_topics,
-    })
+    let out_cloud = args
+        .get("out_cloud")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
+    let bake_rgb = args
+        .get("bake_rgb")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if bake_rgb && out_cloud.is_none() {
+        return Err("Invalid params: 'bake_rgb: true' requires 'out_cloud'".into());
+    }
+    let (res, bcf_summary, receipt_path) = run_mesh_diff_core_with_export(
+        &MeshDiffRequest {
+            cloud_path: &cloud_path,
+            mesh_path: &mesh_path,
+            tolerance: tol,
+            max_dist: max_d,
+            bcf_out: bcf_out.as_deref(),
+            bcf_version: ver,
+            out_json: out_json.as_deref(),
+            author,
+            max_topics,
+        },
+        out_cloud.as_deref(),
+        bake_rgb,
+    )
     .map_err(|e| e.to_string())?;
     Ok(json!({
         "summary": res.summary,
         "qa_flag_count": res.qa_flags.len(),
         "bcf": bcf_summary,
+        "out_cloud": out_cloud.as_ref().map(|p| p.display().to_string()),
+        "bake_rgb": bake_rgb,
+        "scalar_fields": out_cloud.as_ref().map(|_| vec!["mesh_diff_signed", "mesh_diff_abs", "mesh_diff_element_idx"]),
         "receipt_path": receipt_path.display().to_string(),
     }))
 }

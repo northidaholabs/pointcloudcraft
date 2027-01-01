@@ -608,48 +608,8 @@ impl PccApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
-                        // Segmented Terrain Lens switcher (Keys 1-4)
-                        let rgb_label = if self.cloud.has_rgb {
-                            "RGB"
-                        } else {
-                            "RGB (n/a)"
-                        };
-                        let rgb_tip = if self.cloud.has_rgb {
-                            "RGB Color Lens (1)"
-                        } else {
-                            "RGB Color Lens (1) — this scan has no RGB channels"
-                        };
-                        let asprs_label = if self.cloud.has_classifications {
-                            "ASPRS"
-                        } else {
-                            "ASPRS (n/a)"
-                        };
-                        let asprs_tip = if self.cloud.has_classifications {
-                            "ASPRS Classification Lens (4)"
-                        } else {
-                            "ASPRS Classification Lens (4) — unclassified scan (all Class 0)"
-                        };
-                        for (mode, label, tip) in [
-                            (ColorMode::Rgb, rgb_label, rgb_tip),
-                            (ColorMode::Intensity, "Int", "LiDAR Intensity Lens (2)"),
-                            (ColorMode::Elevation, "Elev", "Elevation Heatmap Lens (3)"),
-                            (ColorMode::AsprsClass, asprs_label, asprs_tip),
-                        ] {
-                            let active = self.color_mode == mode;
-                            let enabled = crate::viewport::color_mode_available(
-                                mode,
-                                self.cloud.has_rgb,
-                                self.cloud.has_classifications,
-                            );
-                            if ui
-                                .add_enabled(enabled, theme::pill_button(label, active))
-                                .on_hover_text(tip)
-                                .on_disabled_hover_text(tip)
-                                .clicked()
-                            {
-                                self.color_mode = mode;
-                            }
-                        }
+                        // Segmented Terrain Lens switcher (Keys 1-5)
+                        self.draw_color_mode_pills(ui);
 
                         ui.separator();
 

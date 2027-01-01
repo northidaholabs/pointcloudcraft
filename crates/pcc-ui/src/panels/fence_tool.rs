@@ -204,6 +204,8 @@ impl PccApp {
             cloud_restore: None,
             cloud_edit_undo: None,
             cloud_geom: None,
+            scalar_display_undo: None,
+            scalar_field_undo: None,
         }
     }
 

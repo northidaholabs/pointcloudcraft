@@ -1,12 +1,12 @@
 use crate::PccApp;
 use pcc_core::{
-    convert_scale_factor, export_cloud_las_laz, export_geojson, export_scope_for_cloud,
-    export_survey_csv, feature_id_for_point, feature_id_for_polyline, receipt_path_for_export,
-    receipt_tile_inputs, try_scale_dxf_document, validate_export_dxf_path, validate_export_path,
-    write_export_receipt_with_meta, CsvCoordOrder, DxfDocument, DxfPoint3d, DxfPolyline3d,
-    ExportReceiptMeta, FeatureReviewStatus, LinearUnit, PointCloud, QaQueue, Receipt,
-    ReceiptTileInput, SurveyExportFormat, ERR_EMPTY_DXF_EXPORT,
-    ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT,
+    convert_scale_factor, export_cloud_las_laz, export_cloud_las_laz_with_scalars, export_geojson,
+    export_scope_for_cloud, export_survey_csv, feature_id_for_point, feature_id_for_polyline,
+    receipt_path_for_export, receipt_tile_inputs, try_scale_dxf_document, validate_export_dxf_path,
+    validate_export_path, write_export_receipt_with_meta, CsvCoordOrder, DxfDocument, DxfPoint3d,
+    DxfPolyline3d, ExportReceiptMeta, FeatureReviewStatus, LinearUnit, PointCloud, QaQueue,
+    Receipt, ReceiptTileInput, ScalarColormap, ScalarExportOptions, SurveyExportFormat,
+    ERR_EMPTY_DXF_EXPORT, ERR_UNKNOWN_SOURCE_UNITS_FOR_EXPORT,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -209,6 +209,7 @@ impl PccApp {
         gcp_summary: Option<&pcc_core::GcpSummary>,
         source_unit: Option<LinearUnit>,
         export_unit: Option<LinearUnit>,
+        bake_rgb: Option<(String, ScalarColormap, f64, f64)>,
     ) -> Result<(usize, PathBuf, Receipt), String> {
         let mut receipt_meta = ExportReceiptMeta {
             format: Some(fmt),
@@ -245,8 +246,28 @@ impl PccApp {
                 doc.polylines.len() + doc.points.len()
             }
             SurveyExportFormat::Laz | SurveyExportFormat::Las => {
-                let exported = export_cloud_las_laz(cloud, out_path, class_mask, slice_bounds)
+                let exported = if !cloud.scalar_fields.is_empty()
+                    || cloud.opaque_extra_bytes.is_some()
+                    || bake_rgb.is_some()
+                {
+                    let opts = ScalarExportOptions {
+                        bake_rgb,
+                        ..Default::default()
+                    };
+                    let report = export_cloud_las_laz_with_scalars(
+                        cloud,
+                        out_path,
+                        class_mask,
+                        slice_bounds,
+                        &opts,
+                    )
                     .map_err(|e| format!("LAS/LAZ export failed: {}", e))?;
+                    receipt_meta.warnings.extend(report.warnings);
+                    report.point_count
+                } else {
+                    export_cloud_las_laz(cloud, out_path, class_mask, slice_bounds)
+                        .map_err(|e| format!("LAS/LAZ export failed: {}", e))?
+                };
                 receipt_meta.exported_point_count = Some(exported);
                 receipt_meta.export_scope =
                     Some(export_scope_for_cloud(class_mask, slice_bounds).into());
@@ -361,6 +382,7 @@ impl PccApp {
         let gcp_summary = self.gcp.report.as_ref().map(|r| r.summary.clone());
         let source_unit = self.units.effective_source_unit();
         let export_unit = self.units.export_unit;
+        let bake_rgb = self.active_scalar_bake_rgb();
         let class_mask = if apply_class_mask {
             self.class_mask
         } else {
@@ -393,6 +415,7 @@ impl PccApp {
                 gcp_summary.as_ref(),
                 source_unit,
                 export_unit,
+                bake_rgb,
             )
             .map(|(count, receipt_path, _)| {
                 let unit = match fmt {

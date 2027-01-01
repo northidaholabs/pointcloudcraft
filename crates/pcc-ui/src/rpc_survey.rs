@@ -370,6 +370,7 @@ impl PccApp {
                 }
             }
             other if other.starts_with("pcc.scene_") => self.handle_scene_rpc(id, other, params),
+            other if other.starts_with("pcc.scalar_") => self.handle_scalar_rpc(id, other, params),
             _ => err(-32601, "Method not found"),
         }
     }

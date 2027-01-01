@@ -14,7 +14,8 @@ impl PccApp {
             || self.survey.corridor.show_window
             || self.survey.clearance.show_window
             || self.survey.raster.show_window
-            || self.survey.subsample.show_window;
+            || self.survey.subsample.show_window
+            || self.survey.scalar.show_window;
         ui.menu_button(
             egui::RichText::new("Survey").small().color(if active {
                 theme::ACCENT_CYAN
@@ -184,6 +185,16 @@ impl PccApp {
                     .clicked()
                 {
                     self.crop.show_scene_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Scalar Fields…")
+                    .on_hover_text(
+                        "Inspect lossless typed scalar fields, live histogram, colormap/clamp sliders, arithmetic, and range filtering",
+                    )
+                    .clicked()
+                {
+                    self.survey.scalar.show_window = true;
                     ui.close_menu();
                 }
                 if ui

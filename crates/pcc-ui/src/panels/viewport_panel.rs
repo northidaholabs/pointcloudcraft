@@ -309,6 +309,29 @@ impl PccApp {
                 }
 
                 let view_proj = self.camera.view_proj(aspect);
+                let pending_upload = if self.crop.active_visible {
+                    self.pending_gpu_upload.take()
+                } else {
+                    None
+                };
+                let pending_spatial_upload = if self.crop.active_visible {
+                    self.spatial.pending_gpu_upload.take()
+                } else {
+                    None
+                };
+                let clear_gpu_points =
+                    std::mem::take(&mut self.pending_gpu_clear) || !self.crop.active_visible;
+                let pending_chunks = std::mem::take(&mut self.pending_gpu_chunks);
+                let pending_lod_rebuild = self.pending_gpu_lod_rebuild.take();
+                let points_reuploading = pending_upload.is_some()
+                    || pending_spatial_upload.is_some()
+                    || clear_gpu_points
+                    || !pending_chunks.is_empty()
+                    || pending_lod_rebuild.is_some();
+                let (pending_scalar_aux, clear_scalar_aux) =
+                    self.prepare_scalar_aux_for_frame(points_reuploading);
+                let (scalar_min, scalar_max, scalar_colormap) = self.scalar_render_uniforms();
+
                 let params = RenderParams {
                     view_proj,
                     viewport_size: [w, h],
@@ -324,9 +347,9 @@ impl PccApp {
                     intensity_min: self.intensity_range[0],
                     intensity_max: self.intensity_range[1],
                     intensity_colormap: self.practitioner_fx.intensity_colormap,
-                    scalar_min: 0.0,
-                    scalar_max: 1.0,
-                    scalar_colormap: pcc_core::ScalarColormap::Viridis,
+                    scalar_min,
+                    scalar_max,
+                    scalar_colormap,
                     hide_sor_outliers: self.practitioner_fx.hide_sor_outliers,
                     ortho_edl_scale: self.camera.ortho_edl_scale(),
                     slice: self.slice,
@@ -336,23 +359,16 @@ impl PccApp {
 
                 let callback = ViewportCallback {
                     params,
-                    pending_upload: if self.crop.active_visible {
-                        self.pending_gpu_upload.take()
-                    } else {
-                        None
-                    },
-                    pending_spatial_upload: if self.crop.active_visible {
-                        self.spatial.pending_gpu_upload.take()
-                    } else {
-                        None
-                    },
+                    pending_upload,
+                    pending_spatial_upload,
                     clear_copc: std::mem::take(&mut self.copc.pending_clear),
                     pending_copc_evicts: std::mem::take(&mut self.copc.pending_evicts),
                     pending_copc_upserts: std::mem::take(&mut self.copc.pending_upserts),
-                    clear_gpu_points: std::mem::take(&mut self.pending_gpu_clear)
-                        || !self.crop.active_visible,
-                    pending_chunks: std::mem::take(&mut self.pending_gpu_chunks),
-                    pending_lod_rebuild: self.pending_gpu_lod_rebuild.take(),
+                    clear_gpu_points,
+                    pending_chunks,
+                    pending_lod_rebuild,
+                    pending_scalar_aux,
+                    clear_scalar_aux,
                     pending_lines: self.pending_lines_upload.take(),
                 };
                 ui.painter()

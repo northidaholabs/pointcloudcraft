@@ -347,3 +347,11 @@ features:
       - "cad/pointcloudcraft/index.html"
     required_terms:
       - "update notice|Check for updates|update check"
+
+  - id: "scalar_fields_gpu"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "Scalar Field|scalar field"
+      - "histogram|colormap"

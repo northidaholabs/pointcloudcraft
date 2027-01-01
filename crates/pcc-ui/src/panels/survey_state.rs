@@ -13,6 +13,7 @@ use crate::panels::corridor_panel::{append_corridor_overlay_lines, CorridorPanel
 use crate::panels::diff_panel::DiffPanelState;
 use crate::panels::ground_panel::GroundPanelState;
 use crate::panels::raster_panel::RasterPanelState;
+use crate::panels::scalar_field_panel::ScalarFieldPanelState;
 use crate::panels::subsample_panel::SubsamplePanelState;
 use crate::panels::volume_panel::{append_volume_heatmap_lines, VolumePanelState};
 use crate::PccApp;
@@ -34,6 +35,7 @@ pub(crate) struct SurveyEngineeringState {
     pub(crate) bim_export: BimExportState,
     pub(crate) bim_mesh: BimMeshState,
     pub(crate) bim_sim: BimSimState,
+    pub(crate) scalar: ScalarFieldPanelState,
 }
 
 impl SurveyEngineeringState {
@@ -58,6 +60,7 @@ impl SurveyEngineeringState {
         self.corridor.reset_for_new_cloud();
         self.clearance.reset_for_new_cloud();
         self.bim_mesh.reset_for_new_cloud();
+        self.scalar.reset_for_new_cloud();
     }
 
     pub(crate) fn refresh_pair_pick_after_cloud_change(&mut self) {
@@ -97,6 +100,7 @@ impl PccApp {
         self.draw_bim_audit_window(ctx);
         self.draw_bim_mesh_window(ctx);
         self.draw_bim_sim_window(ctx);
+        self.draw_scalar_field_window(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {

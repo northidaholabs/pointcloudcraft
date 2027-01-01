@@ -5,10 +5,61 @@ use eframe::egui;
 use pcc_render::ColorMode;
 
 impl PccApp {
+    pub(crate) fn draw_color_mode_pills(&mut self, ui: &mut egui::Ui) {
+        let rgb_label = if self.cloud.has_rgb {
+            "RGB"
+        } else {
+            "RGB (n/a)"
+        };
+        let rgb_tip = if self.cloud.has_rgb {
+            "RGB Color Lens (1)"
+        } else {
+            "RGB Color Lens (1) — this scan has no RGB channels"
+        };
+        let asprs_label = if self.cloud.has_classifications {
+            "ASPRS"
+        } else {
+            "ASPRS (n/a)"
+        };
+        let asprs_tip = if self.cloud.has_classifications {
+            "ASPRS Classification Lens (4)"
+        } else {
+            "ASPRS Classification Lens (4) — unclassified scan (all Class 0)"
+        };
+        let scalar_has = !self.cloud.scalar_fields.is_empty();
+        let scalar_label = if scalar_has { "Scalar" } else { "Scalar (n/a)" };
+        let scalar_tip = if scalar_has {
+            "Scalar Field Lens (5) — click to inspect active scalar field"
+        } else {
+            "Scalar Field Lens (5) — no scalar fields attached"
+        };
+        for (mode, label, tip) in [
+            (ColorMode::Rgb, rgb_label, rgb_tip),
+            (ColorMode::Intensity, "Int", "LiDAR Intensity Lens (2)"),
+            (ColorMode::Elevation, "Elev", "Elevation Heatmap Lens (3)"),
+            (ColorMode::AsprsClass, asprs_label, asprs_tip),
+            (ColorMode::ScalarField, scalar_label, scalar_tip),
+        ] {
+            let active = self.color_mode == mode;
+            let enabled = crate::viewport::color_mode_available_for_cloud(mode, &self.cloud);
+            if ui
+                .add_enabled(enabled, theme::pill_button(label, active))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip)
+                .clicked()
+            {
+                if mode == ColorMode::ScalarField {
+                    self.sync_scalar_state_for_active_field(false);
+                }
+                self.color_mode = mode;
+            }
+        }
+    }
+
     pub(crate) fn draw_lens_legend(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
         let show = matches!(
             self.color_mode,
-            ColorMode::AsprsClass | ColorMode::Elevation
+            ColorMode::AsprsClass | ColorMode::Elevation | ColorMode::ScalarField
         ) || (self.color_mode == ColorMode::Rgb && !self.cloud.has_rgb);
         if !show {
             return;
@@ -111,6 +162,60 @@ impl PccApp {
                                 }
                             }
                         }
+                    } else if self.color_mode == ColorMode::ScalarField {
+                        let title = self
+                            .cloud
+                            .active_scalar_field
+                            .as_deref()
+                            .unwrap_or("SCALAR");
+                        let unit = self
+                            .cloud
+                            .active_scalar_field
+                            .as_deref()
+                            .and_then(|k| self.cloud.scalar_fields.get(k))
+                            .and_then(|sf| sf.unit.as_deref())
+                            .unwrap_or("");
+                        ui.label(
+                            egui::RichText::new(format!("SCALAR · {title}"))
+                                .small()
+                                .strong()
+                                .color(theme::ACCENT_CYAN),
+                        );
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(140.0, 10.0), egui::Sense::hover());
+                        let painter = ui.painter_at(bar_rect);
+                        let steps = 28usize;
+                        let step_w = bar_rect.width() / steps as f32;
+                        for i in 0..steps {
+                            let t = i as f32 / (steps - 1).max(1) as f32;
+                            let rgba = self.survey.scalar.colormap.sample_rgba(t);
+                            let seg = egui::Rect::from_min_max(
+                                egui::pos2(bar_rect.left() + i as f32 * step_w, bar_rect.top()),
+                                egui::pos2(
+                                    bar_rect.left() + (i + 1) as f32 * step_w + 0.5,
+                                    bar_rect.bottom(),
+                                ),
+                            );
+                            painter.rect_filled(
+                                seg,
+                                0.0,
+                                egui::Color32::from_rgb(rgba[0], rgba[1], rgba[2]),
+                            );
+                        }
+                        let suffix = if unit.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {unit}")
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.3} – {:.3}{}",
+                                self.survey.scalar.clamp_min, self.survey.scalar.clamp_max, suffix
+                            ))
+                            .small()
+                            .monospace()
+                            .color(theme::TEXT_SECONDARY),
+                        );
                     } else {
                         let z0 = self.cloud.origin_world.z + self.cloud.bounds.min_local[2] as f64;
                         let z1 = self.cloud.origin_world.z + self.cloud.bounds.max_local[2] as f64;

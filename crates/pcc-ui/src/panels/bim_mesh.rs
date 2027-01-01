@@ -5,11 +5,11 @@ use crate::theme;
 use crate::PccApp;
 use eframe::egui;
 use pcc_core::{
-    bcf_topics_from_mesh_diff, bcf_topics_from_qa_queue, compute_cloud_to_mesh_diff,
-    diverging_delta_rgba, export_bcfzip, load_reference_mesh, receipt_path_for_export,
-    write_file_atomic, BcfVersion, MeshDiffParams, MeshDiffResult, ReferenceMesh,
+    attach_mesh_diff_scalar_fields, bcf_topics_from_mesh_diff, bcf_topics_from_qa_queue,
+    compute_cloud_to_mesh_diff, export_bcfzip, load_reference_mesh, receipt_path_for_export,
+    write_file_atomic, BcfVersion, MeshDiffParams, MeshDiffResult, ReferenceMesh, ScalarColormap,
 };
-use pcc_render::{build_reference_mesh_wireframe, LineVertexGpu};
+use pcc_render::{build_reference_mesh_wireframe, ColorMode, LineVertexGpu};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -226,6 +226,8 @@ impl PccApp {
         };
         let res =
             compute_cloud_to_mesh_diff(&self.cloud, &mesh, &params).map_err(|e| e.to_string())?;
+        attach_mesh_diff_scalar_fields(&mut self.cloud, &res).map_err(|e| e.to_string())?;
+        self.survey.scalar.invalidate_gpu_aux();
         self.survey.bim_mesh.tolerance = tolerance;
         self.survey.bim_mesh.max_distance = max_distance;
         self.survey.bim_mesh.status = format!(
@@ -248,21 +250,19 @@ impl PccApp {
         let Some(res) = &self.survey.bim_mesh.diff_result else {
             return;
         };
-        if res.per_point_signed.len() != self.cloud.points.len() {
+        if !self.cloud.scalar_fields.contains_key("mesh_diff_signed") {
             return;
         }
-        if self.survey.diff.original_rgba_backup.is_none() {
-            self.survey.diff.original_rgba_backup =
-                Some(self.cloud.points.iter().map(|p| p.rgba).collect());
-        }
-        let tol = res.summary.tolerance as f32;
-        let pts = Arc::make_mut(&mut self.cloud.points);
-        for (pt, &d) in pts.iter_mut().zip(res.per_point_signed.iter()) {
-            pt.rgba = diverging_delta_rgba(d, tol);
-        }
+        let span = (res.summary.tolerance * 3.0).max(1e-4);
+        let _ = self.activate_scalar_field_display(
+            "mesh_diff_signed",
+            Some(ScalarColormap::Diverging),
+            Some((-span, span)),
+            true,
+            false,
+        );
         self.survey.bim_mesh.color_by_deviation = true;
         self.survey.diff.color_overlay_active = true;
-        self.pending_gpu_upload = Some(Arc::clone(&self.cloud.points));
     }
 
     fn run_active_bcf_export(
@@ -379,6 +379,10 @@ impl PccApp {
                         self.export_bcf_dialog();
                     }
                 });
+                ui.checkbox(
+                    &mut self.survey.scalar.bake_rgb_on_export,
+                    "Bake active colormap into RGB on export",
+                );
                 if !self.survey.bim_mesh.status.is_empty() {
                     ui.label(
                         egui::RichText::new(&self.survey.bim_mesh.status)
@@ -490,6 +494,15 @@ impl PccApp {
                 "summary": res.summary,
                 "qa_flag_count": res.qa_flags.len(),
                 "bcf": bcf,
+                "scalar_fields": ["mesh_diff_signed", "mesh_diff_abs", "mesh_diff_element_idx"],
+                "active_scalar_field": self.cloud.active_scalar_field,
+                "color_mode": match self.color_mode {
+                    ColorMode::ScalarField => "scalar",
+                    ColorMode::Rgb => "rgb",
+                    ColorMode::Intensity => "intensity",
+                    ColorMode::Elevation => "elevation",
+                    ColorMode::AsprsClass => "asprs",
+                },
             }),
         )
     }
@@ -564,6 +577,7 @@ mod tests {
         assert!(load_resp["error"].is_null(), "{}", load_resp);
         assert_eq!(load_resp["result"]["triangle_count"], 2);
 
+        let orig_rgba: Vec<[u8; 4]> = app.cloud.points.iter().map(|p| p.rgba).collect();
         let bcf_path = dir.join("out.bcfzip");
         let diff_resp = app
             .handle_rpc_diff_mesh(
@@ -583,6 +597,23 @@ mod tests {
                 .unwrap()
                 > 0
         );
+        assert_eq!(app.color_mode, ColorMode::ScalarField);
+        assert_eq!(
+            app.cloud.active_scalar_field.as_deref(),
+            Some("mesh_diff_signed")
+        );
+        assert!(app.cloud.scalar_fields.contains_key("mesh_diff_signed"));
+        assert!(app.cloud.scalar_fields.contains_key("mesh_diff_abs"));
+        assert!(app
+            .cloud
+            .scalar_fields
+            .contains_key("mesh_diff_element_idx"));
+        let after_rgba: Vec<[u8; 4]> = app.cloud.points.iter().map(|p| p.rgba).collect();
+        assert_eq!(
+            after_rgba, orig_rgba,
+            "mesh diff must not mutate live cloud RGB"
+        );
+        assert_eq!(diff_resp["result"]["color_mode"], "scalar");
         assert!(bcf_path.exists());
 
         let bcf2 = dir.join("out2.bcfzip");
