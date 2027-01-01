@@ -46,7 +46,7 @@ body:
     id: app_version
     attributes:
       label: App Version
-      placeholder: "1.4.1"
+      placeholder: "1.4.2"
     validations:
       required: true
 
