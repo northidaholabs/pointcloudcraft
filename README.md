@@ -49,7 +49,7 @@ On desktop startup, PointCloudCraft performs at most one non-blocking HTTPS GET 
 
 PointCloudCraft makes no network call for model updates. On launch, and every hour while it runs, it reads `update-status.json` from the nilabs config folder (`~/.config/nilabs/`, or next to `NILABS_CONFIG`). nilabs writes that file when you run `nilabs update --check` or turn on the daily check.
 
-When a newer model is available, a small banner says "New model available (vX)." with an Update button. Update runs `nilabs update`, shows progress and the result, and reloads the installed model. When model updates end within 30 days, the banner shows the date and a Renew link that opens the renewal page in your browser. If the status file is missing, no banner shows. Dismiss hides the banner for that model version only.
+When a newer model is available, a small banner says "New model available (vX)." with an Update button. Update runs `nilabs update`, shows progress and the result, and reloads the installed model. When model updates end within 30 days, the banner shows the date, plus a renewal link when the license server sends one. If the status file is missing, no banner shows. Dismiss hides the banner for that model version only.
 
 PointCloudCraft shows one update notice at a time in the update banner. An expired model update entitlement comes first, then a PointCloudCraft app update, then a model update, then an upcoming renewal reminder. "+1 more" shows the next notice. Dismiss removes the current notice and shows the next.
 

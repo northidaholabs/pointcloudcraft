@@ -478,4 +478,89 @@ mod tests {
         }
         assert_eq!(app.notice_queue(), vec![Notice::Model]);
     }
+
+    #[test]
+    fn renew_button_hidden_without_payment_link() {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(items) => {
+                    for item in items {
+                        collect(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Civil date from days since 1970-01-01.
+        fn date_from_days(days: i64) -> String {
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z.rem_euclid(146_097);
+            let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            format!("{y:04}-{m:02}-{d:02}")
+        }
+
+        let mut app = crate::test_app(false);
+        let today = now_unix().div_euclid(86_400);
+        let cases = [
+            (
+                date_from_days(today + 10),
+                Notice::Renewal,
+                "Model updates end on",
+            ),
+            (
+                "2020-01-01".to_string(),
+                Notice::Expired,
+                "Model updates ended on",
+            ),
+        ];
+        for (date, notice, label) in cases {
+            for extra in [
+                "",
+                r#","payment_link":null"#,
+                r#","payment_link":"""#,
+                r#","payment_link":"https://northidaholabs.com/pay/local""#,
+            ] {
+                let json = format!(r#"{{"local_expires_at":"{date}"{extra}}}"#);
+                app.model_update.status =
+                    Some(pcc_core::model_update_status::parse_status(&json).expect("status"));
+                assert!(app.notice_queue().contains(&notice));
+
+                let ctx = egui::Context::default();
+                crate::theme::apply_spatial_studio_theme(&ctx);
+                let mut texts = Vec::new();
+                for _ in 0..2 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(input, |ctx| app.draw_model_notice(ctx, notice, 0));
+                    texts.clear();
+                    for clipped in &out.shapes {
+                        collect(&clipped.shape, &mut texts);
+                    }
+                }
+                let expected = format!("{label} {date}.");
+                assert!(
+                    texts.contains(&expected),
+                    "renewal date missing for {json}: {texts:?}"
+                );
+                assert_eq!(
+                    texts.iter().any(|t| t == "Renew"),
+                    extra.contains("https://"),
+                    "unexpected Renew button visibility for {json}: {texts:?}"
+                );
+            }
+        }
+    }
 }
