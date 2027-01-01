@@ -186,19 +186,18 @@ pub(crate) fn gather_chunk_aux(
     }
 }
 
-fn create_aux_buffer(device: &wgpu::Device, label: &str, values: &[u32]) -> (wgpu::Buffer, u64) {
-    // Sanitize all IEEE-754 NaN/Inf bit patterns to portable SCALAR_NODATA_U32 before upload.
-    let sanitized: Vec<u32> = values
-        .iter()
-        .map(|&raw| {
-            if (raw & 0x7F80_0000u32) == 0x7F80_0000u32 {
-                SCALAR_NODATA_U32
-            } else {
-                raw
-            }
-        })
-        .collect();
-    let bytes = bytemuck::cast_slice(&sanitized);
+fn create_aux_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    values: &mut [u32],
+) -> (wgpu::Buffer, u64) {
+    // Sanitize all IEEE-754 NaN/Inf bit patterns in place to portable SCALAR_NODATA_U32.
+    for raw in values.iter_mut() {
+        if (*raw & 0x7F80_0000u32) == 0x7F80_0000u32 {
+            *raw = SCALAR_NODATA_U32;
+        }
+    }
+    let bytes = bytemuck::cast_slice(values);
     let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
         contents: bytes,
@@ -358,9 +357,57 @@ impl PointCloudRenderer {
                     idx.point_indices.len()
                 )));
             }
+            for (ci, (src, count)) in self
+                .vertex_buffers
+                .iter()
+                .map(|c| (c.aux_source, c.count))
+                .chain(
+                    self.quantized_chunks
+                        .iter()
+                        .map(|c| (c.aux_source, c.count)),
+                )
+                .enumerate()
+            {
+                if let ChunkAuxSource::SpatialChunk(chunk_i) = src {
+                    let meta = idx.chunks.get(chunk_i).ok_or_else(|| {
+                        PccError::InvalidData(format!(
+                            "set_scalar_aux spatial chunk {chunk_i} missing from index (slot {ci})"
+                        ))
+                    })?;
+                    let slice =
+                        idx.point_indices
+                            .get(meta.index_range.clone())
+                            .ok_or_else(|| {
+                                PccError::InvalidData(format!(
+                                "set_scalar_aux spatial chunk {chunk_i} index_range out of bounds"
+                            ))
+                            })?;
+                    if slice.len() != count as usize {
+                        return Err(PccError::InvalidData(format!(
+                            "set_scalar_aux spatial chunk {chunk_i} len {} != chunk count {count}",
+                            slice.len()
+                        )));
+                    }
+                    if slice.iter().any(|&pt_i| (pt_i as usize) >= aux_u32.len()) {
+                        return Err(PccError::InvalidData(format!(
+                            "set_scalar_aux spatial chunk {chunk_i} references out-of-bounds point index"
+                        )));
+                    }
+                }
+            }
         }
         if has_linear {
             validate_linear_coverage(&linear_sources, aux_u32.len())?;
+            for (i, c) in self.vertex_buffers.iter().enumerate() {
+                if let ChunkAuxSource::Linear { len, .. } = c.aux_source {
+                    if len != c.count as usize {
+                        return Err(PccError::InvalidData(format!(
+                            "set_scalar_aux linear vbo chunk {i} len {len} != chunk count {}",
+                            c.count
+                        )));
+                    }
+                }
+            }
         }
         if let Some(lod) = &self.lod_vertex_buffer {
             if let ChunkAuxSource::LodStride { total_len, cap } = lod.aux_source {
@@ -391,30 +438,6 @@ impl PointCloudRenderer {
     ) -> Result<()> {
         self.validate_scalar_aux_inputs(aux_u32, spatial_index)?;
 
-        let mut vbo_vals = Vec::with_capacity(self.vertex_buffers.len());
-        for (i, c) in self.vertex_buffers.iter().enumerate() {
-            let v = gather_chunk_aux(c.aux_source, c.count, aux_u32, spatial_index).ok_or_else(
-                || PccError::InvalidData(format!("set_scalar_aux gather failed for vbo chunk {i}")),
-            )?;
-            vbo_vals.push(v);
-        }
-        let mut q16_vals = Vec::with_capacity(self.quantized_chunks.len());
-        for (i, c) in self.quantized_chunks.iter().enumerate() {
-            let v = gather_chunk_aux(c.aux_source, c.count, aux_u32, spatial_index).ok_or_else(
-                || PccError::InvalidData(format!("set_scalar_aux gather failed for q16 chunk {i}")),
-            )?;
-            q16_vals.push(v);
-        }
-        let lod_vals = if let Some(lod) = &self.lod_vertex_buffer {
-            Some(
-                gather_chunk_aux(lod.aux_source, lod.count, aux_u32, spatial_index).ok_or_else(
-                    || PccError::InvalidData("set_scalar_aux gather failed for LOD chunk".into()),
-                )?,
-            )
-        } else {
-            None
-        };
-
         let mut uploaded_bytes = 0u64;
         let aux_bgl = &self.aux_bgl;
         let cs32_chunk_bgl = &self.compute.chunk_bgl;
@@ -424,9 +447,15 @@ impl PointCloudRenderer {
         let q16_bgl = &self.quantized.chunk_bgl;
         let dummy = &self.dummy_aux_buffer;
 
-        for (i, (chunk, vals)) in self.vertex_buffers.iter_mut().zip(vbo_vals).enumerate() {
+        // Stream one chunk at a time (gather -> sanitize in place -> upload -> drop)
+        // so peak temporary CPU memory stays bounded to a single chunk.
+        for (i, chunk) in self.vertex_buffers.iter_mut().enumerate() {
+            let mut vals = gather_chunk_aux(chunk.aux_source, chunk.count, aux_u32, spatial_index)
+                .ok_or_else(|| {
+                    PccError::InvalidData(format!("set_scalar_aux gather failed for vbo chunk {i}"))
+                })?;
             let label = format!("pcc_vbo_aux_{i}");
-            let (buf, len) = create_aux_buffer(device, &label, &vals);
+            let (buf, len) = create_aux_buffer(device, &label, &mut vals);
             uploaded_bytes += len;
             rebind_point_chunk_aux(
                 device,
@@ -439,9 +468,16 @@ impl PointCloudRenderer {
                 dummy,
             );
         }
-        for (i, (qchunk, vals)) in self.quantized_chunks.iter_mut().zip(q16_vals).enumerate() {
+        for (i, qchunk) in self.quantized_chunks.iter_mut().enumerate() {
+            let mut vals =
+                gather_chunk_aux(qchunk.aux_source, qchunk.count, aux_u32, spatial_index)
+                    .ok_or_else(|| {
+                        PccError::InvalidData(format!(
+                            "set_scalar_aux gather failed for q16 chunk {i}"
+                        ))
+                    })?;
             let label = format!("pcc_q16_aux_{i}");
-            let (buf, len) = create_aux_buffer(device, &label, &vals);
+            let (buf, len) = create_aux_buffer(device, &label, &mut vals);
             uploaded_bytes += len;
             rebind_q16_chunk_aux(
                 device,
@@ -454,8 +490,12 @@ impl PointCloudRenderer {
                 dummy,
             );
         }
-        if let (Some(lod), Some(vals)) = (self.lod_vertex_buffer.as_mut(), lod_vals) {
-            let (buf, len) = create_aux_buffer(device, "pcc_lod_aux", &vals);
+        if let Some(lod) = self.lod_vertex_buffer.as_mut() {
+            let mut vals = gather_chunk_aux(lod.aux_source, lod.count, aux_u32, spatial_index)
+                .ok_or_else(|| {
+                    PccError::InvalidData("set_scalar_aux gather failed for LOD chunk".into())
+                })?;
+            let (buf, len) = create_aux_buffer(device, "pcc_lod_aux", &mut vals);
             uploaded_bytes += len;
             rebind_point_chunk_aux(
                 device,
@@ -537,9 +577,9 @@ impl PointCloudRenderer {
         }
         if cleared_any {
             self.aux_generation = self.aux_generation.wrapping_add(1);
+            self.points_revision = self.points_revision.wrapping_add(1);
+            self.last_render_key = None;
         }
-        self.points_revision = self.points_revision.wrapping_add(1);
-        self.last_render_key = None;
     }
 
     /// True if any chunk currently owns a lazily allocated `aux_u32` GPU buffer.

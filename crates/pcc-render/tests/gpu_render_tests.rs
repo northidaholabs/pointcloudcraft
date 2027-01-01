@@ -26,14 +26,24 @@ fn block_on_simple<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+fn require_gpu_env() -> bool {
+    std::env::var("PCC_REQUIRE_GPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::default();
-    let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
-    }))?;
-    block_on_simple(adapter.request_device(
+    })) else {
+        assert!(
+            !require_gpu_env(),
+            "PCC_REQUIRE_GPU=1 set but no usable wgpu adapter found"
+        );
+        return None;
+    };
+    let dev = block_on_simple(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("pcc_headless_test_device"),
             required_features: wgpu::Features::empty(),
@@ -42,7 +52,14 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         },
         None,
     ))
-    .ok()
+    .ok();
+    if dev.is_none() {
+        assert!(
+            !require_gpu_env(),
+            "PCC_REQUIRE_GPU=1 set but wgpu request_device failed"
+        );
+    }
+    dev
 }
 
 fn readback_texture_rgba(
@@ -1330,18 +1347,28 @@ fn headless_copc_lru_flythrough_enforces_vram_budget() {
 
 fn create_headless_device_u64() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::default();
-    let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let Some(adapter) = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
-    }))?;
+    })) else {
+        assert!(
+            !require_gpu_env(),
+            "PCC_REQUIRE_GPU=1 set but no usable wgpu adapter found for u64 compute"
+        );
+        return None;
+    };
     let sup = adapter.features();
     if !(sup.contains(wgpu::Features::SHADER_INT64)
         && sup.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX))
     {
+        assert!(
+            !require_gpu_env(),
+            "PCC_REQUIRE_GPU=1 set but SHADER_INT64_ATOMIC_MIN_MAX is unavailable"
+        );
         return None;
     }
-    block_on_simple(adapter.request_device(
+    let dev = block_on_simple(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("pcc_headless_test_device_u64"),
             required_features: wgpu::Features::SHADER_INT64
@@ -1351,7 +1378,14 @@ fn create_headless_device_u64() -> Option<(wgpu::Device, wgpu::Queue)> {
         },
         None,
     ))
-    .ok()
+    .ok();
+    if dev.is_none() {
+        assert!(
+            !require_gpu_env(),
+            "PCC_REQUIRE_GPU=1 set but 64-bit atomic wgpu request_device failed"
+        );
+    }
+    dev
 }
 
 fn linear_to_srgb_u8(c: f32) -> u8 {
@@ -1552,10 +1586,25 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
         "narrowing scalar clamp must change rendered scalar pixels"
     );
 
-    // Clearing aux restores exact baseline VRAM.
+    // Clearing aux restores exact baseline VRAM, and a repeat no-op clear preserves the render cache.
     renderer.clear_scalar_aux(&device);
     assert_eq!(renderer.aux_vram_bytes(), 0);
     assert_eq!(renderer.metrics().vram_bytes, baseline_vram);
+    let mut enc_rgb = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_rgb, &rgb_params);
+    queue.submit(Some(enc_rgb.finish()));
+    let passes_after_rgb = renderer.render_pass_count();
+    let gen_after_clear = renderer.aux_generation();
+    renderer.clear_scalar_aux(&device);
+    assert_eq!(renderer.aux_generation(), gen_after_clear);
+    let mut enc_noop = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut enc_noop, &rgb_params);
+    queue.submit(Some(enc_noop.finish()));
+    assert_eq!(
+        renderer.render_pass_count(),
+        passes_after_rgb,
+        "no-op clear_scalar_aux must not invalidate render cache"
+    );
 
     // Re-uploading points after setting aux cleanly drops aux and bumps aux_generation.
     renderer.set_scalar_aux(&device, &aux, None).unwrap();
