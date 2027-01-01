@@ -459,6 +459,29 @@ pub fn compute_cloud_to_surface_diff(
     finalize_diff_result(cloud, DiffMode::CloudToSurfaceDz, params, deltas, evaluated)
 }
 
+/// Attach a `DiffResult`'s signed `per_point_delta` to `cloud` as the non-mutating
+/// `"diff_delta"` `ScalarField` (`F32`) without mutating `PointCloud::points` RGB.
+pub fn attach_diff_scalar_field(cloud: &mut PointCloud, res: &DiffResult) -> Result<()> {
+    if res.per_point_delta.len() != cloud.points.len() {
+        return Err(PccError::InvalidData(format!(
+            "diff_delta len {} != cloud point count {}",
+            res.per_point_delta.len(),
+            cloud.points.len()
+        )));
+    }
+    let sf = crate::ScalarField::new(
+        "diff_delta",
+        crate::ScalarValues::F32(std::sync::Arc::new(res.per_point_delta.clone())),
+        None,
+        None,
+        None,
+        Some(cloud.crs.units.clone()),
+    )?;
+    cloud.scalar_fields.insert("diff_delta".into(), sf);
+    cloud.active_scalar_field = Some("diff_delta".into());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +527,10 @@ mod tests {
             has_classifications: true,
             points: Arc::new(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         }
     }
 

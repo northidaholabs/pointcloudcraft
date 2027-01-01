@@ -544,6 +544,10 @@ mod tests {
             has_classifications: true,
             points: Arc::new(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         };
 
         let dir = std::env::temp_dir().join(format!("pcc_raster_test_{}", std::process::id()));

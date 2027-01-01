@@ -491,6 +491,10 @@ pub fn stream_merge_las_files(
         has_classifications: false,
         points: std::sync::Arc::new(Vec::new()),
         registration: None,
+        scalar_fields: Default::default(),
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
+        las_roundtrip: None,
     };
     let qa = QaQueue::default();
     let meta = ExportReceiptMeta {
@@ -541,6 +545,72 @@ pub fn write_transformed_las_laz(
     write_export_receipt_with_meta(cloud, out_path, &qa, &receipt_path, &meta)?;
     let sha = sha256_file(out_path)?;
     Ok((receipt_path, sha))
+}
+
+/// Parse and affine-validate a JSON object containing `"matrix"` (4×4 nested array,
+/// 16-element flat array, or whitespace/comma string) or `"matrix_file"` (file path).
+pub fn parse_matrix4x4_json(params: &serde_json::Value) -> Result<[[f64; 4]; 4]> {
+    if let Some(arr) = params.get("matrix").and_then(|v| v.as_array()) {
+        if arr.len() == 4 && arr[0].is_array() {
+            let mut m = [[0.0f64; 4]; 4];
+            for (r, row_v) in arr.iter().enumerate() {
+                let row = row_v.as_array().ok_or_else(|| {
+                    PccError::InvalidData("matrix rows must be arrays of 4 numbers".into())
+                })?;
+                if row.len() != 4 {
+                    return Err(PccError::InvalidData(
+                        "matrix rows must have exactly 4 entries".into(),
+                    ));
+                }
+                for (c, val) in row.iter().enumerate() {
+                    m[r][c] = val.as_f64().ok_or_else(|| {
+                        PccError::InvalidData("matrix entries must be numbers".into())
+                    })?;
+                }
+            }
+            let _ = crate::scene::validate_affine_matrix4x4(&m)?;
+            return Ok(m);
+        }
+        if arr.len() == 16 {
+            let mut m = [[0.0f64; 4]; 4];
+            for (i, val) in arr.iter().enumerate() {
+                m[i / 4][i % 4] = val.as_f64().ok_or_else(|| {
+                    PccError::InvalidData("matrix entries must be numbers".into())
+                })?;
+            }
+            let _ = crate::scene::validate_affine_matrix4x4(&m)?;
+            return Ok(m);
+        }
+        return Err(PccError::InvalidData(
+            "matrix must be a 4x4 nested array or 16-element flat array".into(),
+        ));
+    }
+    if let Some(raw) = params.get("matrix").and_then(|v| v.as_str()) {
+        return crate::scene::parse_matrix4x4_str(raw);
+    }
+    if let Some(path) = params.get("matrix_file").and_then(|v| v.as_str()) {
+        return crate::scene::parse_matrix4x4_file(Path::new(path));
+    }
+    Err(PccError::InvalidData(
+        "Missing 'matrix' or 'matrix_file' parameter".into(),
+    ))
+}
+
+pub(crate) fn apply_registration_receipt_defaults(
+    receipt: &mut crate::Receipt,
+    cloud: &PointCloud,
+) {
+    let Some(reg) = cloud.registration.as_ref() else {
+        return;
+    };
+    if receipt.worst_case_f32_error_m.is_none() {
+        receipt.worst_case_f32_error_m = reg.worst_case_f32_error_m;
+    }
+    if receipt.input_tiles.is_empty() {
+        if let Some(tiles) = reg.input_tiles.as_ref().filter(|t| !t.is_empty()) {
+            receipt.input_tiles = tiles.clone();
+        }
+    }
 }
 
 #[cfg(test)]

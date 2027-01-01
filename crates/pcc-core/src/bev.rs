@@ -213,6 +213,10 @@ mod tests {
             has_classifications: false,
             points: Arc::new(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         };
 
         let metric_cloud = make_cloud(DVec3::new(500_000.0, 4_900_000.0, 650.0), "m", metric_pts);

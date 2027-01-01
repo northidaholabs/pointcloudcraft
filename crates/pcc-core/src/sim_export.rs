@@ -507,6 +507,10 @@ mod tests {
             has_classifications: true,
             points: Arc::from(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         };
         let ref_mesh = ReferenceMesh {
             name: "slab".into(),

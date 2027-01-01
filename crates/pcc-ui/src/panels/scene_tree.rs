@@ -493,6 +493,7 @@ impl PccApp {
                 name: self.crop.scene_ui.merge_name.clone(),
                 allow_coarse_origin: self.crop.scene_ui.merge_allow_coarse,
                 allow_mixed_crs: self.crop.scene_ui.merge_allow_mixed_crs,
+                allow_lossy_scalar_widen: false,
             };
             match self.scene_merge_clouds(&ids, opts) {
                 Ok((_, res)) => {

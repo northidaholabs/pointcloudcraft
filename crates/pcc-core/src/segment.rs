@@ -440,9 +440,39 @@ fn cloud_from_points(source: &PointCloud, points: Vec<CloudPointGpu>, name: Stri
         has_classifications,
         points: Arc::new(points),
         registration: source.registration.clone(),
+        scalar_fields: Default::default(),
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
+        las_roundtrip: None,
     };
     recompute_cloud_bounds(&mut cloud);
     cloud
+}
+
+fn slice_cloud_from_mask(
+    source: &PointCloud,
+    mask: &[bool],
+    keep: bool,
+    points: Vec<CloudPointGpu>,
+    name: String,
+) -> Result<PointCloud> {
+    crate::scalar_las_vlr::validate_cloud_sidecar_lengths(source)?;
+    let mut cloud = cloud_from_points(source, points, name);
+    for (k, sf) in &source.scalar_fields {
+        cloud
+            .scalar_fields
+            .insert(k.clone(), sf.slice_by_mask(mask, keep)?);
+    }
+    cloud.active_scalar_field = source.active_scalar_field.clone();
+    cloud.opaque_extra_bytes = source
+        .opaque_extra_bytes
+        .as_ref()
+        .map(|op| op.slice_by_mask(mask, keep));
+    cloud.las_roundtrip = source
+        .las_roundtrip
+        .as_ref()
+        .map(|m| Arc::new(m.slice_by_mask(mask, keep)));
+    Ok(cloud)
 }
 
 /// Copy points whose mask bit is true into a new cloud. Packed attributes are preserved.
@@ -458,7 +488,7 @@ pub fn subset_cloud(
     if kept.is_empty() {
         return Err(PccError::InvalidData(ERR_SEGMENT_EMPTY.into()));
     }
-    Ok(cloud_from_points(source, kept, name.into()))
+    slice_cloud_from_mask(source, mask, true, kept, name.into())
 }
 
 /// Split `source` into `(remaining, extracted)` using `extract_mask`.
@@ -476,8 +506,20 @@ pub fn split_cloud(
         return Err(PccError::InvalidData(ERR_SEGMENT_EMPTY.into()));
     }
     let remaining_pts = collect_masked_points(&source.points, extract_mask, false);
-    let extracted = cloud_from_points(source, extracted_pts, extracted_name.into());
-    let remaining = cloud_from_points(source, remaining_pts, source.name.clone());
+    let extracted = slice_cloud_from_mask(
+        source,
+        extract_mask,
+        true,
+        extracted_pts,
+        extracted_name.into(),
+    )?;
+    let remaining = slice_cloud_from_mask(
+        source,
+        extract_mask,
+        false,
+        remaining_pts,
+        source.name.clone(),
+    )?;
     Ok((remaining, extracted))
 }
 
@@ -553,6 +595,10 @@ mod tests {
             has_classifications: true,
             points: Arc::new(pts),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         };
         recompute_cloud_bounds(&mut cloud);
         cloud

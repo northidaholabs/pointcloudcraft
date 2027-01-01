@@ -293,6 +293,10 @@ impl PccApp {
                         has_classifications: false,
                         points: Arc::new(Vec::new()),
                         registration: None,
+                        scalar_fields: Default::default(),
+                        active_scalar_field: None,
+                        opaque_extra_bytes: None,
+                        las_roundtrip: None,
                     };
                     self.reset_crop_scene_for_cloud();
                     self.refresh_lines();

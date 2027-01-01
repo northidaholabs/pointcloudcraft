@@ -161,6 +161,17 @@ pub fn load_ascii_path_with_mapping(
     mapping: &AsciiMapping,
     cancel: &AtomicBool,
 ) -> Result<PointCloud> {
+    let (cloud, _) = load_ascii_path_with_mapping_and_warnings(path, mapping, cancel)?;
+    Ok(cloud)
+}
+
+/// Load an ASCII cloud with explicit column mapping and surface any scalar-import warnings
+/// (dropping misaligned or unreadable scalar columns rather than failing a valid XYZ load).
+pub fn load_ascii_path_with_mapping_and_warnings(
+    path: &Path,
+    mapping: &AsciiMapping,
+    cancel: &AtomicBool,
+) -> Result<(PointCloud, Vec<String>)> {
     mapping.validate()?;
     let (tx, rx) = std::sync::mpsc::channel();
     stream_from_ascii_path_with_mapping(path, mapping, cancel, &tx);
@@ -202,7 +213,30 @@ pub fn load_ascii_path_with_mapping(
             "ASCII load produced no points".into(),
         ));
     };
-    Ok(PointCloud {
+    let mut warnings = Vec::new();
+    let scalar_fields = if mapping.has_header {
+        match crate::load_ascii_scalar_fields_with_mapping(&source_path, Some(mapping), true) {
+            Ok((fields, sf_warnings)) => {
+                warnings.extend(sf_warnings);
+                if fields.values().all(|f| f.values.len() == points.len()) {
+                    fields
+                } else {
+                    warnings.push(format!(
+                        "ascii_scalar_fields_dropped: row count mismatch vs {} loaded points",
+                        points.len()
+                    ));
+                    Default::default()
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("ascii_scalar_fields_dropped: {err}"));
+                Default::default()
+            }
+        }
+    } else {
+        Default::default()
+    };
+    let cloud = PointCloud {
         id: next_cloud_id(),
         source_path: Some(source_path),
         input_sha256: Some(input_sha256),
@@ -215,7 +249,12 @@ pub fn load_ascii_path_with_mapping(
         has_classifications,
         points: Arc::new(points),
         registration: None,
-    })
+        scalar_fields,
+        active_scalar_field: None,
+        opaque_extra_bytes: None,
+        las_roundtrip: None,
+    };
+    Ok((cloud, warnings))
 }
 
 pub fn stream_from_ascii_path_with_mapping(
@@ -256,7 +295,7 @@ impl ScanStats {
     }
 }
 
-struct ParsedRow {
+pub(crate) struct ParsedRow {
     xyz: [f64; 3],
     rgb: Option<[f64; 3]>,
     intensity: Option<f64>,
@@ -424,7 +463,11 @@ fn scan_ascii_bounds(
     Ok(stats)
 }
 
-fn parse_mapped_row(line: &str, mapping: &AsciiMapping, line_no: usize) -> Result<ParsedRow> {
+pub(crate) fn parse_mapped_row(
+    line: &str,
+    mapping: &AsciiMapping,
+    line_no: usize,
+) -> Result<ParsedRow> {
     let tokens = split_ascii_line(line, mapping.delimiter);
     let needed = mapping
         .columns

@@ -153,6 +153,14 @@ pub struct PointCloud {
     pub points: Arc<Vec<CloudPointGpu>>,
     /// Active datum shift / Helmert / ICP registration provenance inherited by exports.
     pub registration: Option<crate::RegistrationProvenance>,
+    /// Lossless 10-variant typed scalar fields attached 1:1 with `points`.
+    pub scalar_fields: std::collections::BTreeMap<String, crate::ScalarField>,
+    /// Currently selected scalar field for non-mutating display coloring.
+    pub active_scalar_field: Option<String>,
+    /// Undocumented LAS Extra Bytes (`data_type == 0`) preserved verbatim across LAS -> LAS.
+    pub opaque_extra_bytes: Option<crate::OpaqueExtraBytes>,
+    /// Source LAS header and per-point metadata for byte-identical LAS -> LAS round-trips.
+    pub las_roundtrip: Option<Arc<crate::LasRoundtripMeta>>,
 }
 
 /// Incremental events emitted by `PointCloud::stream_from_las_path` so desktop UIs
@@ -324,10 +332,43 @@ impl PointCloud {
                 let initial_cap = expected.min(max_plausible).min(MAX_INITIAL_CAPACITY) as usize;
 
                 let crs = extract_crs_from_header(&header);
+                let extra_descs = crate::parse_las_extra_bytes_vlr(&header);
+                let extra_stride = header.point_format().extra_bytes as usize;
+                let has_extra = !extra_descs.is_empty() && extra_stride > 0;
+                let src_pf = *header.point_format();
+                let src_version = (header.version().major, header.version().minor);
+                let src_fmt_id = src_pf.to_u8().unwrap_or(7);
+                let src_tf = header.transforms();
+                let src_transforms = [
+                    (src_tf.x.scale, src_tf.x.offset),
+                    (src_tf.y.scale, src_tf.y.offset),
+                    (src_tf.z.scale, src_tf.z.offset),
+                ];
 
                 const CHUNK_SIZE: usize = 65_536;
                 let mut points: Vec<CloudPointGpu> = Vec::with_capacity(initial_cap);
                 let mut has_color_flags: Vec<bool> = Vec::with_capacity(initial_cap);
+                let mut extra_bytes_warnings: Vec<String> = Vec::new();
+                let mut extra_decoder = if has_extra {
+                    match crate::LasExtraChunkDecoder::new(&extra_descs, extra_stride, initial_cap)
+                    {
+                        Ok(dec) => Some(dec),
+                        Err(err) => {
+                            extra_bytes_warnings.push(format!("las_extra_bytes_ignored: {err}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut point_attrs = extra_decoder.is_some().then(|| {
+                    crate::LasPointAttrs::with_capacity(
+                        initial_cap,
+                        src_pf.has_gps_time,
+                        src_pf.has_nir,
+                        src_pf.has_color,
+                    )
+                });
                 let mut raw_chunk: Vec<las::Point> = Vec::with_capacity(CHUNK_SIZE);
                 let mut is_16bit_color = false;
                 let mut max_intensity: u16 = 0;
@@ -418,6 +459,14 @@ impl PointCloud {
                         points.push(pt);
                         has_color_flags.push(had_color);
                     }
+                    if let Some(dec) = &mut extra_decoder {
+                        dec.push_rows(raw_chunk.iter().map(|p| p.extra_bytes.as_slice()));
+                    }
+                    if let Some(attrs) = &mut point_attrs {
+                        for p in &raw_chunk {
+                            attrs.push_from_point(p);
+                        }
+                    }
                 }
 
                 let Some(origin_world) = origin_world else {
@@ -457,6 +506,18 @@ impl PointCloud {
                             pt.rgba = [v, v, v, 255];
                         }
                     });
+                if let Some(attrs) = &mut point_attrs {
+                    attrs.loaded_norm_intensity =
+                        points.iter().map(|pt| pt.raw_intensity()).collect();
+                    if attrs.color16.is_some() {
+                        attrs.loaded_rgb8 = Some(
+                            points
+                                .iter()
+                                .map(|pt| [pt.rgba[0], pt.rgba[1], pt.rgba[2]])
+                                .collect(),
+                        );
+                    }
+                }
 
                 let min_local = [
                     (min_w[0] - origin_world.x) as f32,
@@ -482,6 +543,26 @@ impl PointCloud {
                     .unwrap_or("pointcloud.laz")
                     .to_string();
 
+                let (scalar_fields, opaque_extra_bytes, extra_layout) = match extra_decoder {
+                    Some(dec) => match dec.finish(true) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            extra_bytes_warnings.push(format!("las_extra_bytes_ignored: {err}"));
+                            point_attrs = None;
+                            (Default::default(), None, Vec::new())
+                        }
+                    },
+                    None => (Default::default(), None, Vec::new()),
+                };
+                let las_roundtrip = Some(Arc::new(crate::LasRoundtripMeta {
+                    version: src_version,
+                    point_format_id: src_fmt_id,
+                    transforms: src_transforms,
+                    extra_layout,
+                    point_attrs: point_attrs.map(Arc::new),
+                    extra_bytes_warnings,
+                }));
+
                 Ok(Self {
                     id: next_cloud_id(),
                     source_path: Some(path.to_path_buf()),
@@ -495,6 +576,10 @@ impl PointCloud {
                     has_classifications,
                     points: Arc::new(points),
                     registration: None,
+                    scalar_fields,
+                    active_scalar_field: None,
+                    opaque_extra_bytes,
+                    las_roundtrip,
                 })
             })();
 
@@ -1000,6 +1085,26 @@ impl PointCloud {
         let mut raw_rgb: Vec<Option<[u8; 3]>> = Vec::new();
         let mut raw_rgb_f: Vec<Option<[f64; 3]>> = Vec::new();
         let mut rgb_is_float = false;
+        let reserved_ply = ["x", "y", "z", "red", "green", "blue", "r", "g", "b"];
+        let extra_ply_props: Vec<(usize, String, String)> = props
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, n))| !reserved_ply.contains(&n.as_str()))
+            .map(|(i, (ty, n))| (i, ty.clone(), n.clone()))
+            .collect();
+        let mut ply_extra_cols: Vec<(String, crate::scalar_io::TypedColBuf, Vec<u8>, bool)> =
+            extra_ply_props
+                .iter()
+                .map(|(_, ty, name)| {
+                    (
+                        name.clone(),
+                        crate::scalar_io::TypedColBuf::from_ply_type(ty, 0),
+                        Vec::new(),
+                        false,
+                    )
+                })
+                .collect();
+        let mut ply_ascii_row_idx = 0usize;
         let mut min_w = [f64::INFINITY; 3];
         let mut max_w = [f64::NEG_INFINITY; 3];
 
@@ -1097,6 +1202,22 @@ impl PointCloud {
                     };
                     raw_rgb.push(rgb);
                 }
+                let row_idx = ply_ascii_row_idx;
+                ply_ascii_row_idx += 1;
+                if row_idx.is_multiple_of(8) {
+                    for (_, _, m, _) in &mut ply_extra_cols {
+                        m.push(0);
+                    }
+                }
+                for (ei, &(ci, _, _)) in extra_ply_props.iter().enumerate() {
+                    let s = cols.get(ci).copied().unwrap_or("");
+                    let col = &mut ply_extra_cols[ei];
+                    if col.1.push_str_value(s) {
+                        crate::set_valid_bit(&mut col.2, row_idx, true);
+                    } else {
+                        col.3 = true;
+                    }
+                }
             }
         } else {
             let prop_size = |ty: &str| -> Result<usize> {
@@ -1104,7 +1225,7 @@ impl PointCloud {
                     "char" | "uchar" | "int8" | "uint8" => Ok(1),
                     "short" | "ushort" | "int16" | "uint16" => Ok(2),
                     "int" | "uint" | "int32" | "uint32" | "float" | "float32" => Ok(4),
-                    "double" | "float64" => Ok(8),
+                    "double" | "float64" | "int64" | "uint64" => Ok(8),
                     _ => Err(PccError::InvalidData(format!(
                         "Unsupported PLY property type: {}",
                         ty
@@ -1150,6 +1271,8 @@ impl PointCloud {
                     "double" | "float64" => {
                         f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
                     }
+                    "int64" => i64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f64,
+                    "uint64" => u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f64,
                     _ => 0.0,
                 }
             };
@@ -1231,6 +1354,20 @@ impl PointCloud {
                         _ => None,
                     };
                     raw_rgb.push(rgb);
+                }
+                if idx.is_multiple_of(8) {
+                    for (_, _, m, _) in &mut ply_extra_cols {
+                        m.push(0);
+                    }
+                }
+                for (ei, &(pi, _, _)) in extra_ply_props.iter().enumerate() {
+                    let off = offsets[pi].2;
+                    let col = &mut ply_extra_cols[ei];
+                    if col.1.push_from_row(&row, off, false, &[0; 8]) {
+                        crate::set_valid_bit(&mut col.2, idx, true);
+                    } else {
+                        col.3 = true;
+                    }
                 }
             }
         }
@@ -1315,6 +1452,16 @@ impl PointCloud {
             .unwrap_or("cloud.ply")
             .to_string();
 
+        let mut scalar_fields = std::collections::BTreeMap::new();
+        for (name, buf, parsed_mask, parsed_any_invalid) in ply_extra_cols {
+            let sv = buf.into_values();
+            let vm = (parsed_any_invalid && !parsed_mask.is_empty()).then(|| Arc::new(parsed_mask));
+            if let Ok(sf) = crate::ScalarField::new(name.clone(), sv, vm, None, None, None) {
+                scalar_fields.insert(name, sf);
+            }
+        }
+        crate::attach_paired_valid_masks(&mut scalar_fields);
+
         Ok(Self {
             id: next_cloud_id(),
             source_path: Some(path.to_path_buf()),
@@ -1328,6 +1475,10 @@ impl PointCloud {
             has_classifications: false,
             points: Arc::new(points),
             registration: None,
+            scalar_fields,
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         })
     }
 
@@ -1475,6 +1626,10 @@ impl PointCloud {
             has_classifications: true,
             points: Arc::new(points),
             registration: None,
+            scalar_fields: Default::default(),
+            active_scalar_field: None,
+            opaque_extra_bytes: None,
+            las_roundtrip: None,
         }
     }
 
