@@ -103,6 +103,10 @@ impl PccApp {
             self.export_bcf_dialog();
             ui.close_menu();
         }
+        if ui.button("Sim / Robotics Pack (.usda + Nav2)…").clicked() {
+            self.survey.bim_sim.show_window = true;
+            ui.close_menu();
+        }
     }
 
     pub(crate) fn build_export_dxf_document(

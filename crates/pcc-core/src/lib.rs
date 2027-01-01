@@ -60,6 +60,8 @@ pub mod scene_merge_io;
 pub mod section;
 pub mod segment;
 pub mod sensor_profile;
+pub mod sim_export;
+pub mod sim_nav2;
 pub mod sor;
 pub mod spatial_index;
 pub mod subsample;
@@ -307,6 +309,10 @@ pub use sensor_profile::{
     detect_continuous_intensity_scene, detect_sensor_profile, detect_sensor_profile_cloud,
     detect_sensor_profile_scene, inspect_intensity_continuity, ResolvedProfile, SensorProfile,
     SensorProfileDecision, SensorProfileMetrics, MLS_MIN_DENSITY_PTS_PER_M2, MLS_MIN_OCC_10CM_PCT,
+};
+pub use sim_export::{export_sim_robotics_pack, SimExportOptions, SimExportSummary};
+pub use sim_nav2::{
+    generate_nav2_maps, Nav2MapArtifact, Nav2SliceOptions, NAV2_FREE, NAV2_OCCUPIED, NAV2_UNKNOWN,
 };
 pub use sor::{
     clear_sor_outliers, flag_statistical_outliers, SorStats, DEFAULT_SOR_K, DEFAULT_SOR_STD_RATIO,

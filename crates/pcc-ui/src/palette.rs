@@ -68,6 +68,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "export:bcf",
     "bim:mesh",
     "bim:audit",
+    "export:sim",
     "open dxf",
     "save workspace",
     "load workspace",
@@ -520,6 +521,8 @@ impl PccApp {
             self.survey.bim_mesh.show_window = true;
         } else if c == "bim:audit" || c == "ifc audit" {
             self.survey.bim_audit.show_window = true;
+        } else if c == "export:sim" || c == "sim export" {
+            self.survey.bim_sim.show_window = true;
         } else if !c.is_empty() {
             self.status_msg = format!("Unknown command: '{}'", c);
         }

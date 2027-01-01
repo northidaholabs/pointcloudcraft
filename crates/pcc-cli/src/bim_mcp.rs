@@ -5,6 +5,7 @@ use crate::bim_cmd::{run_export_ifc_core, ExportIfcArgs};
 use crate::bim_mesh_cmd::{
     run_export_bcf_core, run_mesh_diff_core, ExportBcfArgs, MeshDiffRequest,
 };
+use crate::bim_sim_cmd::{run_export_sim_core, ExportSimArgs};
 use pcc_core::{load_reference_mesh, send_control_request, BcfVersion};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -122,6 +123,29 @@ pub(crate) fn v14_mcp_tool_defs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "pcc_export_sim",
+            "description": "Export a survey-locked Sim & Robotics pack into out_dir: plain-text OpenUSD (scene.usda with UsdPhysics.CollisionAPI), binary glTF 2.0 (scene.glb preserving extras.ifc_guid), ROS 2 / Nav2 occupancy grid(s) (map.pgm + map.yaml or multi-floor slices), voxelized anchor_static.laz (excluding noise classes 7, 18), sim_manifest.json, and receipt.json. Pass live:true to export the active PointCloudCraft scene.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["out_dir"],
+                "properties": {
+                    "out_dir": { "type": "string", "description": "Destination output directory" },
+                    "cloud": { "type": "string", "description": "Optional headless point cloud path" },
+                    "mesh": { "type": "string", "description": "Optional 3D reference mesh path (.obj/.glb/.gltf/.ifc)" },
+                    "surface_xml": { "type": "string", "description": "Optional LandXML 1.2 TIN surface path" },
+                    "build_surface": { "type": "boolean", "description": "Build bare-earth TIN surface from cloud" },
+                    "z_min": { "type": "number", "description": "Nav2 lower slice bound above ground (m, default 0.15)" },
+                    "z_max": { "type": "number", "description": "Nav2 upper slice bound above ground (m, default 2.0)" },
+                    "resolution": { "type": "number", "description": "Nav2 map resolution (m/px, default 0.05)" },
+                    "floor_z": { "type": "string", "description": "Optional comma-separated multi-floor elevations" },
+                    "anchor_voxel": { "type": "number", "description": "Anchor cloud voxel size (m, default 0.10)" },
+                    "exclude_classes": { "type": "string", "description": "Comma-separated excluded ASPRS classes (default 7,18)" },
+                    "scene_name": { "type": "string", "description": "OpenUSD scene name" },
+                    "live": { "type": "boolean", "description": "Route export to running PointCloudCraft window" }
+                }
+            }
+        }),
     ]
 }
 
@@ -137,6 +161,7 @@ pub(crate) fn try_handle_v14_mcp_tool(
         "pcc_export_bcf" => Some(handle_export_bcf(args, port)),
         "pcc_ifc_audit" => Some(handle_ifc_audit(args, port)),
         "pcc_ifc_fix" => Some(handle_ifc_fix(args)),
+        "pcc_export_sim" => Some(handle_export_sim(args, port)),
         _ => None,
     }
 }
@@ -415,4 +440,56 @@ fn handle_ifc_fix(args: &Value) -> Result<Value, String> {
         "patch_log": log,
         "receipt_path": receipt_path.display().to_string(),
     }))
+}
+
+fn handle_export_sim(args: &Value, port: u16) -> Result<Value, String> {
+    if args.get("live").and_then(|v| v.as_bool()) == Some(true) {
+        return send_control_request(port, "pcc.export_sim", args.clone())
+            .map_err(|e| e.to_string());
+    }
+    let Some(out_dir) = args.get("out_dir").and_then(|v| v.as_str()) else {
+        return Err("Invalid params: expected string 'out_dir'".into());
+    };
+    let parsed = ExportSimArgs {
+        out_dir: PathBuf::from(out_dir),
+        cloud: args
+            .get("cloud")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        mesh: args.get("mesh").and_then(|v| v.as_str()).map(PathBuf::from),
+        surface_xml: args
+            .get("surface_xml")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from),
+        build_surface: args
+            .get("build_surface")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        z_min: args.get("z_min").and_then(|v| v.as_f64()).unwrap_or(0.15),
+        z_max: args.get("z_max").and_then(|v| v.as_f64()).unwrap_or(2.0),
+        resolution: args
+            .get("resolution")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.05),
+        floor_z: args
+            .get("floor_z")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        anchor_voxel: args
+            .get("anchor_voxel")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.10),
+        exclude_classes: args
+            .get("exclude_classes")
+            .and_then(|v| v.as_str())
+            .unwrap_or("7,18")
+            .to_string(),
+        scene_name: args
+            .get("scene_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("PointCloudCraftSim")
+            .to_string(),
+    };
+    let summary = run_export_sim_core(&parsed).map_err(|e| e.to_string())?;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
 }
