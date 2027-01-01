@@ -207,7 +207,7 @@ fn run_hygiene_checks(model: &IfcModelIndex, opts: &IfcAuditOptions) -> Vec<Hygi
             rule: "orphan_element".into(),
             severity: "warning".into(),
             message: format!(
-                "{} element(s) lack an IfcRelContainedInSpatialStructure or IfcRelAggregates parent",
+                "{} element(s) lack an IfcRelContainedInSpatialStructure, IfcRelAggregates, or IfcRelNests parent",
                 orphans.len()
             ),
             count: orphans.len(),

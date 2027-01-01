@@ -4,6 +4,11 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **OpenUSD `.usda` prim metadata syntax (`sim_export.rs`)**: moved `customData = { string ifcGuid = "..." }` into the `def Mesh (...)` metadata header so `pxr.Usd.Stage.Open` parses exported scenes cleanly.
+- **BCF 2.1 / 3.0 XML schema conformance (`bcf_export.rs`)**: BCF 3.0 now emits empty `<Version VersionId="3.0"/>`, nests `<Viewpoints><ViewPoint Guid="...">` inside `<Topic>`, and includes `<AspectRatio>` in `<PerspectiveCamera>`; both BCF 2.1 and 3.0 emit `<Visibility DefaultVisibility="true"/>` inside `<Components>`.
+- **`IFCRELNESTS` parent tracking in IFC auditor (`ifc_step_read.rs`, `ids_audit.rs`)**: nested alignment segments (`IfcAlignmentSegment` under `IfcAlignmentHorizontal` via `IfcRelNests`) are no longer falsely reported as `orphan_element` warnings.
+
 ## [1.4.0] - 2026-12-31
 
 ### Added

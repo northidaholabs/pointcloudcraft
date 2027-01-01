@@ -182,11 +182,17 @@ pub fn export_bcfzip(
     version: BcfVersion,
 ) -> Result<BcfExportSummary> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(topics.len() * 3 + 1);
-    let version_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Version VersionId=\"{}\">\n  <DetailedVersion>{}</DetailedVersion>\n</Version>\n",
-        version.as_str(),
-        version.as_str()
-    );
+    let version_xml = match version {
+        BcfVersion::V3_0 => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Version VersionId=\"{}\"/>\n",
+            version.as_str()
+        ),
+        BcfVersion::V2_1 => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Version VersionId=\"{}\">\n  <DetailedVersion>{}</DetailedVersion>\n</Version>\n",
+            version.as_str(),
+            version.as_str()
+        ),
+    };
     entries.push(("bcf.version".into(), version_xml.into_bytes()));
 
     for topic in topics {
@@ -196,7 +202,7 @@ pub fn export_bcfzip(
             topic.guid.trim().to_string()
         };
         let markup = render_markup_xml(topic, &uuid, version);
-        let viewpoint = render_viewpoint_xml(topic, &uuid);
+        let viewpoint = render_viewpoint_xml(topic, &uuid, version);
         let snap = match &topic.snapshot_png {
             Some(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => bytes.clone(),
             _ => render_placeholder_snapshot_png(topic.deviation_m),
@@ -217,7 +223,8 @@ pub fn export_bcfzip(
     })
 }
 
-fn render_markup_xml(topic: &BcfTopicInput, uuid: &str, _version: BcfVersion) -> String {
+fn render_markup_xml(topic: &BcfTopicInput, uuid: &str, version: BcfVersion) -> String {
+    let vp_guid = deterministic_uuid(&format!("vp:{}", uuid));
     let topic_tag = format!(
         "  <Topic Guid=\"{}\" TopicType=\"Issue\" TopicStatus=\"{}\">\n",
         xml_escape(uuid),
@@ -240,16 +247,29 @@ fn render_markup_xml(topic: &BcfTopicInput, uuid: &str, _version: BcfVersion) ->
         "    <Description>{}</Description>\n",
         xml_escape(&topic.description)
     ));
-    xml.push_str("  </Topic>\n");
-    xml.push_str(&format!(
-        "  <Viewpoints Guid=\"{}\">\n    <Viewpoint>viewpoint.bcfv</Viewpoint>\n    <Snapshot>snapshot.png</Snapshot>\n  </Viewpoints>\n",
-        xml_escape(&deterministic_uuid(&format!("vp:{}", uuid)))
-    ));
+    match version {
+        BcfVersion::V3_0 => {
+            xml.push_str("    <Viewpoints>\n");
+            xml.push_str(&format!(
+                "      <ViewPoint Guid=\"{}\">\n        <Viewpoint>viewpoint.bcfv</Viewpoint>\n        <Snapshot>snapshot.png</Snapshot>\n      </ViewPoint>\n",
+                xml_escape(&vp_guid)
+            ));
+            xml.push_str("    </Viewpoints>\n");
+            xml.push_str("  </Topic>\n");
+        }
+        BcfVersion::V2_1 => {
+            xml.push_str("  </Topic>\n");
+            xml.push_str(&format!(
+                "  <Viewpoints Guid=\"{}\">\n    <Viewpoint>viewpoint.bcfv</Viewpoint>\n    <Snapshot>snapshot.png</Snapshot>\n  </Viewpoints>\n",
+                xml_escape(&vp_guid)
+            ));
+        }
+    }
     xml.push_str("</Markup>\n");
     xml
 }
 
-fn render_viewpoint_xml(topic: &BcfTopicInput, uuid: &str) -> String {
+fn render_viewpoint_xml(topic: &BcfTopicInput, uuid: &str, version: BcfVersion) -> String {
     let cam = topic.camera;
     let vp_guid = deterministic_uuid(&format!("vp:{}", uuid));
     let mut xml = String::new();
@@ -266,7 +286,9 @@ fn render_viewpoint_xml(topic: &BcfTopicInput, uuid: &str) -> String {
                 xml_escape(g)
             ));
         }
-        xml.push_str("    </Selection>\n  </Components>\n");
+        xml.push_str("    </Selection>\n");
+        xml.push_str("    <Visibility DefaultVisibility=\"true\"/>\n");
+        xml.push_str("  </Components>\n");
     }
     xml.push_str("  <PerspectiveCamera>\n");
     xml.push_str(&format!(
@@ -285,6 +307,9 @@ fn render_viewpoint_xml(topic: &BcfTopicInput, uuid: &str) -> String {
         "    <FieldOfView>{:.2}</FieldOfView>\n",
         cam.fov_deg
     ));
+    if version == BcfVersion::V3_0 {
+        xml.push_str("    <AspectRatio>1.333333</AspectRatio>\n");
+    }
     xml.push_str("  </PerspectiveCamera>\n</VisualizationInfo>\n");
     xml
 }
@@ -505,19 +530,70 @@ mod tests {
         std::fs::remove_file(&tmp).ok();
         let files = unzip_all(&raw);
         let ver = String::from_utf8(files["bcf.version"].clone()).unwrap();
-        assert!(ver.contains("VersionId=\"3.0\""));
+        assert!(ver.contains("<Version VersionId=\"3.0\"/>"));
+        assert!(!ver.contains("<DetailedVersion>"));
 
         let markup =
             String::from_utf8(files[&format!("{}/markup.bcf", topic.guid)].clone()).unwrap();
         assert!(markup.contains("Slab &lt;North&gt; +0.12m"));
         assert!(markup.contains("Check slab &amp; beam clearance"));
+        let vp_elem = markup.find("<Viewpoints>").unwrap();
+        let topic_close = markup.find("</Topic>").unwrap();
+        assert!(
+            vp_elem < topic_close,
+            "BCF 3.0 Viewpoints must sit inside Topic"
+        );
+        assert!(markup.contains("<ViewPoint Guid="));
 
         let vp =
             String::from_utf8(files[&format!("{}/viewpoint.bcfv", topic.guid)].clone()).unwrap();
         assert!(vp.contains("IfcGuid=\"3AbCdEfGhIjKlMnOpQrStU\""));
+        assert!(vp.contains("<Visibility DefaultVisibility=\"true\"/>"));
+        assert!(vp.contains("<AspectRatio>1.333333</AspectRatio>"));
         assert!(vp.contains("<X>1006.000000</X>"));
 
         let png = &files[&format!("{}/snapshot.png", topic.guid)];
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn bcfzip_v21_includes_visibility_and_top_level_viewpoints_without_aspect_ratio() {
+        let tmp =
+            std::env::temp_dir().join(format!("pcc_bcf21_test_{}.bcfzip", std::process::id()));
+        let topic = BcfTopicInput {
+            guid: deterministic_uuid("test-topic-v21"),
+            title: "Curb check".into(),
+            description: "Offset check".into(),
+            status: "Open".into(),
+            author: "tester@northidaholabs.com".into(),
+            element_guids: vec!["3AbCdEfGhIjKlMnOpQrStU".into()],
+            deviation_m: Some(-0.08),
+            camera: BcfCameraPose {
+                position_world: [10.0, 20.0, 5.0],
+                direction: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 55.0,
+            },
+            snapshot_png: None,
+        };
+        let summary = export_bcfzip(&tmp, std::slice::from_ref(&topic), BcfVersion::V2_1)
+            .expect("export bcf 2.1");
+        assert_eq!(summary.version, "2.1");
+
+        let raw = std::fs::read(&tmp).expect("read bcfzip");
+        std::fs::remove_file(&tmp).ok();
+        let files = unzip_all(&raw);
+        let ver = String::from_utf8(files["bcf.version"].clone()).unwrap();
+        assert!(ver.contains("VersionId=\"2.1\""));
+        assert!(ver.contains("<DetailedVersion>2.1</DetailedVersion>"));
+
+        let markup =
+            String::from_utf8(files[&format!("{}/markup.bcf", topic.guid)].clone()).unwrap();
+        assert!(markup.find("</Topic>").unwrap() < markup.find("<Viewpoints Guid=").unwrap());
+
+        let vp =
+            String::from_utf8(files[&format!("{}/viewpoint.bcfv", topic.guid)].clone()).unwrap();
+        assert!(vp.contains("<Visibility DefaultVisibility=\"true\"/>"));
+        assert!(!vp.contains("<AspectRatio>"));
     }
 }
