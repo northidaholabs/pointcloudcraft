@@ -1470,12 +1470,15 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
     let aux: Vec<u32> = (0..pts.len())
         .map(|i| ((i as f32) / ((pts.len() - 1) as f32) * 10.0).to_bits())
         .collect();
-    renderer.set_scalar_aux(&device, &aux, None);
-    assert_eq!(renderer.aux_vram_bytes(), (pts.len() * 4) as u64);
+    renderer.set_scalar_aux(&device, &aux, None).unwrap();
+    let expected_aux_bytes = (pts.len() * 4) as u64;
+    let gen_after_set = renderer.aux_generation();
+    assert_eq!(renderer.aux_vram_bytes(), expected_aux_bytes);
     assert_eq!(renderer.aux_upload_count(), 1);
+    assert_eq!(renderer.aux_bytes_uploaded(), expected_aux_bytes);
     assert_eq!(
         renderer.metrics().vram_bytes,
-        baseline_vram + (pts.len() * 4) as u64
+        baseline_vram + expected_aux_bytes
     );
 
     let passes_before = renderer.render_pass_count();
@@ -1492,7 +1495,12 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
     queue.submit(Some(enc1.finish()));
     let (_, _, px_viridis) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
     assert_eq!(renderer.render_pass_count(), passes_before + 1);
-    assert_eq!(renderer.aux_upload_count(), 1);
+    assert_eq!(renderer.aux_bytes_uploaded(), expected_aux_bytes);
+    assert_eq!(renderer.aux_generation(), gen_after_set);
+    assert_eq!(
+        renderer.metrics().vram_bytes,
+        baseline_vram + expected_aux_bytes
+    );
 
     // Switching colormap updates uniforms ONLY (zero aux buffer re-upload).
     let p_turbo = scalar_test_params(
@@ -1508,7 +1516,12 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
     queue.submit(Some(enc2.finish()));
     let (_, _, px_turbo) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
     assert_eq!(renderer.render_pass_count(), passes_before + 2);
-    assert_eq!(renderer.aux_upload_count(), 1);
+    assert_eq!(renderer.aux_bytes_uploaded(), expected_aux_bytes);
+    assert_eq!(renderer.aux_generation(), gen_after_set);
+    assert_eq!(
+        renderer.metrics().vram_bytes,
+        baseline_vram + expected_aux_bytes
+    );
     assert!(
         count_diff_pixels(&px_viridis, &px_turbo) > 20,
         "switching colormap must change rendered scalar pixels"
@@ -1528,7 +1541,12 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
     queue.submit(Some(enc3.finish()));
     let (_, _, px_clamp) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
     assert_eq!(renderer.render_pass_count(), passes_before + 3);
-    assert_eq!(renderer.aux_upload_count(), 1);
+    assert_eq!(renderer.aux_bytes_uploaded(), expected_aux_bytes);
+    assert_eq!(renderer.aux_generation(), gen_after_set);
+    assert_eq!(
+        renderer.metrics().vram_bytes,
+        baseline_vram + expected_aux_bytes
+    );
     assert!(
         count_diff_pixels(&px_turbo, &px_clamp) > 20,
         "narrowing scalar clamp must change rendered scalar pixels"
@@ -1539,12 +1557,14 @@ fn scalar_aux_zero_vram_regression_and_uniform_only_updates() {
     assert_eq!(renderer.aux_vram_bytes(), 0);
     assert_eq!(renderer.metrics().vram_bytes, baseline_vram);
 
-    // Re-uploading points after setting aux cleanly drops aux and resets linear cursor.
-    renderer.set_scalar_aux(&device, &aux, None);
-    assert_eq!(renderer.aux_vram_bytes(), (pts.len() * 4) as u64);
+    // Re-uploading points after setting aux cleanly drops aux and bumps aux_generation.
+    renderer.set_scalar_aux(&device, &aux, None).unwrap();
+    let gen_before_reupload = renderer.aux_generation();
+    assert_eq!(renderer.aux_vram_bytes(), expected_aux_bytes);
     renderer.upload_points(&device, &pts);
     assert_eq!(renderer.aux_vram_bytes(), 0);
     assert_eq!(renderer.metrics().vram_bytes, baseline_vram);
+    assert!(renderer.aux_generation() > gen_before_reupload);
 }
 
 #[test]
@@ -1602,7 +1622,7 @@ fn scalar_nodata_sentinel_renders_neutral_across_all_four_pipelines() {
     );
 
     renderer.upload_points(&device, &pts);
-    renderer.set_scalar_aux(&device, &nodata_aux, None);
+    renderer.set_scalar_aux(&device, &nodata_aux, None).unwrap();
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.render_offscreen(&device, &queue, &mut enc, &p_hw);
     queue.submit(Some(enc.finish()));
@@ -1616,7 +1636,9 @@ fn scalar_nodata_sentinel_renders_neutral_across_all_four_pipelines() {
     assert_all_lit_neutral("compute_raster.wgsl (20B)", &cs_20);
 
     renderer.upload_spatial_quantized_chunks(&device, &pts, &index);
-    renderer.set_scalar_aux(&device, &nodata_aux, Some(&index));
+    renderer
+        .set_scalar_aux(&device, &nodata_aux, Some(&index))
+        .unwrap();
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.render_offscreen(&device, &queue, &mut enc, &p_hw);
     queue.submit(Some(enc.finish()));
@@ -1649,7 +1671,9 @@ fn scalar_nodata_sentinel_renders_neutral_across_all_four_pipelines() {
         1.0,
         ScalarColormap::Diverging,
     );
-    renderer.set_scalar_aux(&device, &mixed_aux, Some(&index));
+    renderer
+        .set_scalar_aux(&device, &mixed_aux, Some(&index))
+        .unwrap();
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.render_offscreen(&device, &queue, &mut enc, &p_mixed);
     queue.submit(Some(enc.finish()));
@@ -1697,7 +1721,7 @@ fn scalar_nodata_sentinel_renders_neutral_across_all_four_pipelines() {
         let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
         assert!(r64.has_u64_compute());
         r64.upload_points(&dev64, &pts);
-        r64.set_scalar_aux(&dev64, &nodata_aux, None);
+        r64.set_scalar_aux(&dev64, &nodata_aux, None).unwrap();
         let mut enc = dev64.create_command_encoder(&Default::default());
         r64.render_offscreen(&dev64, &queue64, &mut enc, &p_cs);
         queue64.submit(Some(enc.finish()));
@@ -1706,7 +1730,8 @@ fn scalar_nodata_sentinel_renders_neutral_across_all_four_pipelines() {
         assert_all_lit_neutral("compute_raster_u64.wgsl (20B)", &u64_20);
 
         r64.upload_spatial_quantized_chunks(&dev64, &pts, &index);
-        r64.set_scalar_aux(&dev64, &nodata_aux, Some(&index));
+        r64.set_scalar_aux(&dev64, &nodata_aux, Some(&index))
+            .unwrap();
         let mut enc = dev64.create_command_encoder(&Default::default());
         r64.render_offscreen(&dev64, &queue64, &mut enc, &p_cs);
         queue64.submit(Some(enc.finish()));
@@ -1747,7 +1772,7 @@ fn scalar_lod_stride_alignment() {
             }
         })
         .collect();
-    renderer.set_scalar_aux(&device, &aux, None);
+    renderer.set_scalar_aux(&device, &aux, None).unwrap();
     assert_eq!(
         renderer.aux_vram_bytes(),
         ((pts.len() + lod_cap) * 4) as u64,
@@ -1824,47 +1849,107 @@ fn scalar_spatial_chunk_gradient_monotonic_x() {
 
     let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
     renderer.upload_spatial_quantized_chunks(&device, &pts, &index);
-    renderer.set_scalar_aux(&device, &grad_aux, Some(&index));
+    renderer
+        .set_scalar_aux(&device, &grad_aux, Some(&index))
+        .unwrap();
 
-    let params = scalar_test_params(
-        &cam,
-        false,
-        ColorMode::ScalarField,
-        0.0,
-        20.0,
-        ScalarColormap::Grayscale,
-    );
-    let mut enc = device.create_command_encoder(&Default::default());
-    renderer.render_offscreen(&device, &queue, &mut enc, &params);
-    queue.submit(Some(enc.finish()));
-    let (w, h, rgba) = renderer.readback_offscreen_rgba(&device, &queue).unwrap();
+    let assert_monotonic_x = |label: &str,
+                              r: &mut PointCloudRenderer,
+                              d: &wgpu::Device,
+                              q: &wgpu::Queue,
+                              use_compute: bool| {
+        let params = scalar_test_params(
+            &cam,
+            use_compute,
+            ColorMode::ScalarField,
+            0.0,
+            20.0,
+            ScalarColormap::Grayscale,
+        );
+        let mut enc = d.create_command_encoder(&Default::default());
+        r.render_offscreen(d, q, &mut enc, &params);
+        q.submit(Some(enc.finish()));
+        let (w, h, rgba) = r.readback_offscreen_rgba(d, q).unwrap();
 
-    let mut sums = [0f64; 4];
-    let mut counts = [0usize; 4];
-    for y in 0..h {
-        for x in 0..w {
-            let off = ((y * w + x) * 4) as usize;
-            let px = &rgba[off..off + 4];
-            if is_bg_pixel(px) {
-                continue;
+        let mut sums = [0f64; 4];
+        let mut counts = [0usize; 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let px = &rgba[off..off + 4];
+                if is_bg_pixel(px) {
+                    continue;
+                }
+                let band = ((x * 4) / w).min(3) as usize;
+                sums[band] += px[0] as f64;
+                counts[band] += 1;
             }
-            let band = ((x * 4) / w).min(3) as usize;
-            sums[band] += px[0] as f64;
-            counts[band] += 1;
         }
+        let means: Vec<f64> = (0..4)
+            .map(|b| {
+                assert!(
+                    counts[b] > 20,
+                    "{label}: band {b} expected >20 lit pixels, got {}",
+                    counts[b]
+                );
+                sums[b] / counts[b] as f64
+            })
+            .collect();
+        assert!(
+            means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
+            "{label}: expected monotonic increasing luminance across shuffled spatial chunks, got {means:?}"
+        );
+    };
+
+    assert_monotonic_x("hw q16", &mut renderer, &device, &queue, false);
+    assert_monotonic_x("compute32 q16", &mut renderer, &device, &queue, true);
+    if let Some((dev64, queue64)) = create_headless_device_u64() {
+        let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r64.upload_spatial_quantized_chunks(&dev64, &pts, &index);
+        r64.set_scalar_aux(&dev64, &grad_aux, Some(&index)).unwrap();
+        assert_monotonic_x("compute64 q16", &mut r64, &dev64, &queue64, true);
+        assert!(r64.used_u64_compute_last_frame());
     }
-    let means: Vec<f64> = (0..4)
-        .map(|b| {
-            assert!(
-                counts[b] > 20,
-                "band {b} expected >20 lit pixels, got {}",
-                counts[b]
-            );
-            sums[b] / counts[b] as f64
-        })
-        .collect();
-    assert!(
-        means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
-        "expected monotonic increasing luminance across shuffled spatial chunks, got {means:?}"
-    );
+}
+
+#[test]
+fn set_scalar_aux_validation_and_lod_rebuild_generation() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, _queue)) = create_headless_device() else {
+        return;
+    };
+    let (pts, _, _) = build_flat_scalar_grid(40, 40);
+    let aux_ok = vec![1.0f32.to_bits(); pts.len()];
+    let aux_short = vec![1.0f32.to_bits(); pts.len() - 1];
+    let aux_long = vec![1.0f32.to_bits(); pts.len() + 1];
+
+    // Linear length mismatch rejected fail-closed without mutating existing aux.
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.set_lod_budget(400);
+    renderer.upload_points(&device, &pts);
+    renderer.set_scalar_aux(&device, &aux_ok, None).unwrap();
+    let gen0 = renderer.aux_generation();
+    let bytes0 = renderer.aux_vram_bytes();
+    assert!(renderer.set_scalar_aux(&device, &aux_short, None).is_err());
+    assert!(renderer.set_scalar_aux(&device, &aux_long, None).is_err());
+    assert_eq!(renderer.aux_generation(), gen0);
+    assert_eq!(renderer.aux_vram_bytes(), bytes0);
+
+    // rebuild_lod_vbo clears aux and bumps aux_generation so callers know to re-upload.
+    renderer.rebuild_lod_vbo(&device, &pts);
+    assert!(!renderer.has_scalar_aux());
+    assert!(renderer.aux_generation() > gen0);
+
+    // Spatial chunks reject missing SpatialIndex and length mismatch fail-closed.
+    let index = pcc_core::build_spatial_index(&pts, 256);
+    renderer.upload_spatial_quantized_chunks(&device, &pts, &index);
+    assert!(renderer.set_scalar_aux(&device, &aux_ok, None).is_err());
+    assert!(renderer
+        .set_scalar_aux(&device, &aux_short, Some(&index))
+        .is_err());
+    assert!(!renderer.has_scalar_aux());
+    assert!(renderer
+        .set_scalar_aux(&device, &aux_ok, Some(&index))
+        .is_ok());
+    assert!(renderer.has_scalar_aux());
 }

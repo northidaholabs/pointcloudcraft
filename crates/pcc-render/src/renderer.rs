@@ -39,6 +39,8 @@ pub struct PointCloudRenderer {
     pub(crate) aux_bgl: wgpu::BindGroupLayout,
     pub(crate) dummy_aux_buffer: wgpu::Buffer,
     pub(crate) aux_upload_count: u64,
+    pub(crate) aux_bytes_uploaded: u64,
+    pub(crate) aux_generation: u64,
     pub(crate) linear_point_cursor: usize,
     pub(crate) blit_uniform_buffer: wgpu::Buffer,
     pub(crate) blit_bind_group_layout: wgpu::BindGroupLayout,
@@ -345,6 +347,8 @@ impl PointCloudRenderer {
             aux_bgl,
             dummy_aux_buffer,
             aux_upload_count: 0,
+            aux_bytes_uploaded: 0,
+            aux_generation: 0,
             linear_point_cursor: 0,
             blit_uniform_buffer,
             blit_bind_group_layout,
@@ -446,6 +450,9 @@ impl PointCloudRenderer {
 
     /// Clear all uploaded point VBOs (used at the start of a progressive streaming load).
     pub fn clear_points(&mut self) {
+        if self.has_scalar_aux() {
+            self.aux_generation = self.aux_generation.wrapping_add(1);
+        }
         self.vertex_buffers.clear();
         self.quantized_chunks.clear();
         self.copc_chunks.clear();

@@ -3,9 +3,10 @@
 //! Default RGB/Intensity/Elevation/ASPRS modes bind one shared 4-byte dummy buffer containing
 //! `SCALAR_NODATA_U32` (`0x7FC0_0001u32`) so default rendering incurs 0 B/pt VRAM overhead.
 
+use crate::quantized::QuantizedChunkVbo;
 use crate::renderer::PointCloudRenderer;
-use crate::types::ChunkAuxSource;
-use pcc_core::{SpatialIndex, SCALAR_NODATA_U32};
+use crate::types::{ChunkAuxSource, PointVboChunk};
+use pcc_core::{PccError, Result, SpatialIndex, SCALAR_NODATA_U32};
 use wgpu::util::DeviceExt;
 
 pub(crate) fn create_aux_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -148,14 +149,9 @@ pub(crate) fn gather_chunk_aux(
             if len != n {
                 return None;
             }
-            let end = start.saturating_add(n);
+            let end = start.checked_add(n)?;
             if end <= aux_u32.len() {
                 Some(aux_u32[start..end].to_vec())
-            } else if start < aux_u32.len() {
-                let mut out = vec![SCALAR_NODATA_U32; n];
-                let copy_len = aux_u32.len() - start;
-                out[..copy_len].copy_from_slice(&aux_u32[start..]);
-                Some(out)
             } else {
                 None
             }
@@ -169,20 +165,15 @@ pub(crate) fn gather_chunk_aux(
             if slice.len() != n {
                 return None;
             }
-            let out: Vec<u32> = slice
-                .iter()
-                .map(|&pt_i| {
-                    aux_u32
-                        .get(pt_i as usize)
-                        .copied()
-                        .unwrap_or(SCALAR_NODATA_U32)
-                })
-                .collect();
+            let mut out = Vec::with_capacity(n);
+            for &pt_i in slice {
+                out.push(*aux_u32.get(pt_i as usize)?);
+            }
             Some(out)
         }
         ChunkAuxSource::LodStride { total_len, cap } => {
             // Matches `build_lod_points` stride formula exactly.
-            if cap != n || total_len == 0 || aux_u32.len() < total_len {
+            if cap != n || total_len == 0 || aux_u32.len() != total_len {
                 return None;
             }
             let mut out = Vec::with_capacity(n);
@@ -205,17 +196,191 @@ fn create_aux_buffer(device: &wgpu::Device, label: &str, values: &[u32]) -> (wgp
     (buf, bytes.len() as u64)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rebind_point_chunk_aux(
+    device: &wgpu::Device,
+    chunk: &mut PointVboChunk,
+    label: &str,
+    new_aux: Option<(wgpu::Buffer, u64)>,
+    aux_bgl: &wgpu::BindGroupLayout,
+    cs32_chunk_bgl: &wgpu::BindGroupLayout,
+    cs64_chunk_bgl: Option<&wgpu::BindGroupLayout>,
+    dummy: &wgpu::Buffer,
+) {
+    let (buf, len) = match new_aux {
+        Some((b, l)) => (Some(b), l),
+        None => (None, 0),
+    };
+    chunk.aux_buffer = buf;
+    chunk.aux_byte_len = len;
+    let active = chunk.aux_buffer.as_ref().unwrap_or(dummy);
+    chunk.aux_bg = build_point_aux_bg(device, aux_bgl, &format!("{label}_bg"), active);
+    chunk.storage_bg = build_cs_chunk_bg(
+        device,
+        cs32_chunk_bgl,
+        &format!("{label}_cs32_bg"),
+        &chunk.buffer,
+        &chunk.meta_buffer,
+        active,
+    );
+    chunk.storage_u64_bg = cs64_chunk_bgl.map(|bgl| {
+        build_cs_chunk_bg(
+            device,
+            bgl,
+            &format!("{label}_cs64_bg"),
+            &chunk.buffer,
+            &chunk.meta_buffer,
+            active,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebind_q16_chunk_aux(
+    device: &wgpu::Device,
+    chunk: &mut QuantizedChunkVbo,
+    label: &str,
+    new_aux: Option<(wgpu::Buffer, u64)>,
+    q16_bgl: &wgpu::BindGroupLayout,
+    cs32_q16_bgl: &wgpu::BindGroupLayout,
+    cs64_q16_bgl: Option<&wgpu::BindGroupLayout>,
+    dummy: &wgpu::Buffer,
+) {
+    let (buf, len) = match new_aux {
+        Some((b, l)) => (Some(b), l),
+        None => (None, 0),
+    };
+    chunk.aux_buffer = buf;
+    chunk.aux_byte_len = len;
+    let active = chunk.aux_buffer.as_ref().unwrap_or(dummy);
+    chunk.uniform_bind_group = build_q16_chunk_bg(
+        device,
+        q16_bgl,
+        &format!("{label}_bg"),
+        &chunk.uniform_buffer,
+        active,
+    );
+    chunk.storage_bg = build_q16_cs_bg(
+        device,
+        cs32_q16_bgl,
+        &format!("{label}_cs32_bg"),
+        &chunk.buffer,
+        &chunk.meta_buffer,
+        &chunk.uniform_buffer,
+        active,
+    );
+    chunk.storage_u64_bg = cs64_q16_bgl.map(|bgl| {
+        build_q16_cs_bg(
+            device,
+            bgl,
+            &format!("{label}_cs64_bg"),
+            &chunk.buffer,
+            &chunk.meta_buffer,
+            &chunk.uniform_buffer,
+            active,
+        )
+    });
+}
+
 impl PointCloudRenderer {
+    fn validate_scalar_aux_inputs(
+        &self,
+        aux_u32: &[u32],
+        spatial_index: Option<&SpatialIndex>,
+    ) -> Result<()> {
+        let mut has_spatial = false;
+        let mut has_linear = false;
+        let mut linear_expected = 0usize;
+        for src in self
+            .vertex_buffers
+            .iter()
+            .map(|c| c.aux_source)
+            .chain(self.quantized_chunks.iter().map(|c| c.aux_source))
+        {
+            match src {
+                ChunkAuxSource::SpatialChunk(_) => has_spatial = true,
+                ChunkAuxSource::Linear { start, len } => {
+                    has_linear = true;
+                    linear_expected = linear_expected.max(start.saturating_add(len));
+                }
+                ChunkAuxSource::None | ChunkAuxSource::LodStride { .. } => {}
+            }
+        }
+        if has_spatial {
+            let idx = spatial_index.ok_or_else(|| {
+                PccError::InvalidData(
+                    "set_scalar_aux requires SpatialIndex for spatial chunks".into(),
+                )
+            })?;
+            if aux_u32.len() != idx.point_indices.len() {
+                return Err(PccError::InvalidData(format!(
+                    "set_scalar_aux length {} != spatial index point count {}",
+                    aux_u32.len(),
+                    idx.point_indices.len()
+                )));
+            }
+        }
+        if has_linear && aux_u32.len() != linear_expected {
+            return Err(PccError::InvalidData(format!(
+                "set_scalar_aux length {} != uploaded linear point count {}",
+                aux_u32.len(),
+                linear_expected
+            )));
+        }
+        if let Some(lod) = &self.lod_vertex_buffer {
+            if let ChunkAuxSource::LodStride { total_len, cap } = lod.aux_source {
+                if aux_u32.len() != total_len || cap != lod.count as usize {
+                    return Err(PccError::InvalidData(format!(
+                        "set_scalar_aux length {} != LOD source point count {total_len}",
+                        aux_u32.len()
+                    )));
+                }
+            }
+        }
+        if !has_spatial && !has_linear && self.lod_vertex_buffer.is_none() && !aux_u32.is_empty() {
+            return Err(PccError::InvalidData(
+                "set_scalar_aux called with no non-COPC uploaded chunks".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Lazily attach offset-shifted `aux_u32` scalar buffers (`4 B/pt`) matching each chunk.
-    /// Chunks without a mapping (e.g. unmaterialized COPC octree nodes) stay bound to the
-    /// shared 4-byte `SCALAR_NODATA_U32` dummy buffer.
+    /// Fails closed before mutating any GPU binding if lengths mismatch or a required
+    /// `SpatialIndex` is missing.
     pub fn set_scalar_aux(
         &mut self,
         device: &wgpu::Device,
         aux_u32: &[u32],
         spatial_index: Option<&SpatialIndex>,
-    ) {
-        let mut uploaded_any = false;
+    ) -> Result<()> {
+        self.validate_scalar_aux_inputs(aux_u32, spatial_index)?;
+
+        let mut vbo_vals = Vec::with_capacity(self.vertex_buffers.len());
+        for (i, c) in self.vertex_buffers.iter().enumerate() {
+            let v = gather_chunk_aux(c.aux_source, c.count, aux_u32, spatial_index).ok_or_else(
+                || PccError::InvalidData(format!("set_scalar_aux gather failed for vbo chunk {i}")),
+            )?;
+            vbo_vals.push(v);
+        }
+        let mut q16_vals = Vec::with_capacity(self.quantized_chunks.len());
+        for (i, c) in self.quantized_chunks.iter().enumerate() {
+            let v = gather_chunk_aux(c.aux_source, c.count, aux_u32, spatial_index).ok_or_else(
+                || PccError::InvalidData(format!("set_scalar_aux gather failed for q16 chunk {i}")),
+            )?;
+            q16_vals.push(v);
+        }
+        let lod_vals = if let Some(lod) = &self.lod_vertex_buffer {
+            Some(
+                gather_chunk_aux(lod.aux_source, lod.count, aux_u32, spatial_index).ok_or_else(
+                    || PccError::InvalidData("set_scalar_aux gather failed for LOD chunk".into()),
+                )?,
+            )
+        } else {
+            None
+        };
+
+        let mut uploaded_bytes = 0u64;
         let aux_bgl = &self.aux_bgl;
         let cs32_chunk_bgl = &self.compute.chunk_bgl;
         let cs32_q16_bgl = &self.compute.q16_chunk_bgl;
@@ -224,139 +389,64 @@ impl PointCloudRenderer {
         let q16_bgl = &self.quantized.chunk_bgl;
         let dummy = &self.dummy_aux_buffer;
 
-        for (i, chunk) in self.vertex_buffers.iter_mut().enumerate() {
+        for (i, (chunk, vals)) in self.vertex_buffers.iter_mut().zip(vbo_vals).enumerate() {
             let label = format!("pcc_vbo_aux_{i}");
-            let (new_buf, new_len, bind_ref) =
-                match gather_chunk_aux(chunk.aux_source, chunk.count, aux_u32, spatial_index) {
-                    Some(vals) => {
-                        let (buf, len) = create_aux_buffer(device, &label, &vals);
-                        uploaded_any = true;
-                        (Some(buf), len, true)
-                    }
-                    None => (None, 0, false),
-                };
-            chunk.aux_buffer = new_buf;
-            chunk.aux_byte_len = new_len;
-            let active = if bind_ref {
-                chunk.aux_buffer.as_ref().unwrap_or(dummy)
-            } else {
-                dummy
-            };
-            chunk.aux_bg = build_point_aux_bg(device, aux_bgl, &format!("{label}_bg"), active);
-            chunk.storage_bg = build_cs_chunk_bg(
+            let (buf, len) = create_aux_buffer(device, &label, &vals);
+            uploaded_bytes += len;
+            rebind_point_chunk_aux(
                 device,
+                chunk,
+                &label,
+                Some((buf, len)),
+                aux_bgl,
                 cs32_chunk_bgl,
-                &format!("{label}_cs32_bg"),
-                &chunk.buffer,
-                &chunk.meta_buffer,
-                active,
+                cs64_chunk_bgl,
+                dummy,
             );
-            chunk.storage_u64_bg = cs64_chunk_bgl.map(|bgl| {
-                build_cs_chunk_bg(
-                    device,
-                    bgl,
-                    &format!("{label}_cs64_bg"),
-                    &chunk.buffer,
-                    &chunk.meta_buffer,
-                    active,
-                )
-            });
         }
-
-        for (i, qchunk) in self.quantized_chunks.iter_mut().enumerate() {
+        for (i, (qchunk, vals)) in self.quantized_chunks.iter_mut().zip(q16_vals).enumerate() {
             let label = format!("pcc_q16_aux_{i}");
-            let (new_buf, new_len, bind_ref) =
-                match gather_chunk_aux(qchunk.aux_source, qchunk.count, aux_u32, spatial_index) {
-                    Some(vals) => {
-                        let (buf, len) = create_aux_buffer(device, &label, &vals);
-                        uploaded_any = true;
-                        (Some(buf), len, true)
-                    }
-                    None => (None, 0, false),
-                };
-            qchunk.aux_buffer = new_buf;
-            qchunk.aux_byte_len = new_len;
-            let active = if bind_ref {
-                qchunk.aux_buffer.as_ref().unwrap_or(dummy)
-            } else {
-                dummy
-            };
-            qchunk.uniform_bind_group = build_q16_chunk_bg(
+            let (buf, len) = create_aux_buffer(device, &label, &vals);
+            uploaded_bytes += len;
+            rebind_q16_chunk_aux(
                 device,
+                qchunk,
+                &label,
+                Some((buf, len)),
                 q16_bgl,
-                &format!("{label}_bg"),
-                &qchunk.uniform_buffer,
-                active,
-            );
-            qchunk.storage_bg = build_q16_cs_bg(
-                device,
                 cs32_q16_bgl,
-                &format!("{label}_cs32_bg"),
-                &qchunk.buffer,
-                &qchunk.meta_buffer,
-                &qchunk.uniform_buffer,
-                active,
+                cs64_q16_bgl,
+                dummy,
             );
-            qchunk.storage_u64_bg = cs64_q16_bgl.map(|bgl| {
-                build_q16_cs_bg(
-                    device,
-                    bgl,
-                    &format!("{label}_cs64_bg"),
-                    &qchunk.buffer,
-                    &qchunk.meta_buffer,
-                    &qchunk.uniform_buffer,
-                    active,
-                )
-            });
         }
-
-        if let Some(lod) = self.lod_vertex_buffer.as_mut() {
-            let (new_buf, new_len, bind_ref) =
-                match gather_chunk_aux(lod.aux_source, lod.count, aux_u32, spatial_index) {
-                    Some(vals) => {
-                        let (buf, len) = create_aux_buffer(device, "pcc_lod_aux", &vals);
-                        uploaded_any = true;
-                        (Some(buf), len, true)
-                    }
-                    None => (None, 0, false),
-                };
-            lod.aux_buffer = new_buf;
-            lod.aux_byte_len = new_len;
-            let active = if bind_ref {
-                lod.aux_buffer.as_ref().unwrap_or(dummy)
-            } else {
-                dummy
-            };
-            lod.aux_bg = build_point_aux_bg(device, aux_bgl, "pcc_lod_aux_bg", active);
-            lod.storage_bg = build_cs_chunk_bg(
+        if let (Some(lod), Some(vals)) = (self.lod_vertex_buffer.as_mut(), lod_vals) {
+            let (buf, len) = create_aux_buffer(device, "pcc_lod_aux", &vals);
+            uploaded_bytes += len;
+            rebind_point_chunk_aux(
                 device,
+                lod,
+                "pcc_lod_aux",
+                Some((buf, len)),
+                aux_bgl,
                 cs32_chunk_bgl,
-                "pcc_lod_aux_cs32_bg",
-                &lod.buffer,
-                &lod.meta_buffer,
-                active,
+                cs64_chunk_bgl,
+                dummy,
             );
-            lod.storage_u64_bg = cs64_chunk_bgl.map(|bgl| {
-                build_cs_chunk_bg(
-                    device,
-                    bgl,
-                    "pcc_lod_aux_cs64_bg",
-                    &lod.buffer,
-                    &lod.meta_buffer,
-                    active,
-                )
-            });
         }
 
-        if uploaded_any {
+        if uploaded_bytes > 0 {
             self.aux_upload_count = self.aux_upload_count.wrapping_add(1);
+            self.aux_bytes_uploaded = self.aux_bytes_uploaded.wrapping_add(uploaded_bytes);
         }
+        self.aux_generation = self.aux_generation.wrapping_add(1);
         self.points_revision = self.points_revision.wrapping_add(1);
         self.last_render_key = None;
+        Ok(())
     }
 
     /// Release all per-chunk `aux_u32` buffers and rebind every chunk to the shared 4-byte dummy.
     pub fn clear_scalar_aux(&mut self, device: &wgpu::Device) {
+        let mut cleared_any = false;
         let aux_bgl = &self.aux_bgl;
         let cs32_chunk_bgl = &self.compute.chunk_bgl;
         let cs32_q16_bgl = &self.compute.q16_chunk_bgl;
@@ -367,90 +457,59 @@ impl PointCloudRenderer {
 
         for (i, chunk) in self.vertex_buffers.iter_mut().enumerate() {
             if chunk.aux_buffer.is_some() {
-                chunk.aux_buffer = None;
-                chunk.aux_byte_len = 0;
-                chunk.aux_bg =
-                    build_point_aux_bg(device, aux_bgl, &format!("pcc_vbo_{i}_dummy_bg"), dummy);
-                chunk.storage_bg = build_cs_chunk_bg(
+                cleared_any = true;
+                rebind_point_chunk_aux(
                     device,
+                    chunk,
+                    &format!("pcc_vbo_{i}_dummy"),
+                    None,
+                    aux_bgl,
                     cs32_chunk_bgl,
-                    &format!("pcc_vbo_{i}_cs32_dummy_bg"),
-                    &chunk.buffer,
-                    &chunk.meta_buffer,
+                    cs64_chunk_bgl,
                     dummy,
                 );
-                chunk.storage_u64_bg = cs64_chunk_bgl.map(|bgl| {
-                    build_cs_chunk_bg(
-                        device,
-                        bgl,
-                        &format!("pcc_vbo_{i}_cs64_dummy_bg"),
-                        &chunk.buffer,
-                        &chunk.meta_buffer,
-                        dummy,
-                    )
-                });
             }
         }
         for (i, qchunk) in self.quantized_chunks.iter_mut().enumerate() {
             if qchunk.aux_buffer.is_some() {
-                qchunk.aux_buffer = None;
-                qchunk.aux_byte_len = 0;
-                qchunk.uniform_bind_group = build_q16_chunk_bg(
+                cleared_any = true;
+                rebind_q16_chunk_aux(
                     device,
+                    qchunk,
+                    &format!("pcc_q16_{i}_dummy"),
+                    None,
                     q16_bgl,
-                    &format!("pcc_q16_{i}_dummy_bg"),
-                    &qchunk.uniform_buffer,
-                    dummy,
-                );
-                qchunk.storage_bg = build_q16_cs_bg(
-                    device,
                     cs32_q16_bgl,
-                    &format!("pcc_q16_{i}_cs32_dummy_bg"),
-                    &qchunk.buffer,
-                    &qchunk.meta_buffer,
-                    &qchunk.uniform_buffer,
+                    cs64_q16_bgl,
                     dummy,
                 );
-                qchunk.storage_u64_bg = cs64_q16_bgl.map(|bgl| {
-                    build_q16_cs_bg(
-                        device,
-                        bgl,
-                        &format!("pcc_q16_{i}_cs64_dummy_bg"),
-                        &qchunk.buffer,
-                        &qchunk.meta_buffer,
-                        &qchunk.uniform_buffer,
-                        dummy,
-                    )
-                });
             }
         }
         if let Some(lod) = self.lod_vertex_buffer.as_mut() {
             if lod.aux_buffer.is_some() {
-                lod.aux_buffer = None;
-                lod.aux_byte_len = 0;
-                lod.aux_bg = build_point_aux_bg(device, aux_bgl, "pcc_lod_dummy_bg", dummy);
-                lod.storage_bg = build_cs_chunk_bg(
+                cleared_any = true;
+                rebind_point_chunk_aux(
                     device,
+                    lod,
+                    "pcc_lod_dummy",
+                    None,
+                    aux_bgl,
                     cs32_chunk_bgl,
-                    "pcc_lod_cs32_dummy_bg",
-                    &lod.buffer,
-                    &lod.meta_buffer,
+                    cs64_chunk_bgl,
                     dummy,
                 );
-                lod.storage_u64_bg = cs64_chunk_bgl.map(|bgl| {
-                    build_cs_chunk_bg(
-                        device,
-                        bgl,
-                        "pcc_lod_cs64_dummy_bg",
-                        &lod.buffer,
-                        &lod.meta_buffer,
-                        dummy,
-                    )
-                });
             }
+        }
+        if cleared_any {
+            self.aux_generation = self.aux_generation.wrapping_add(1);
         }
         self.points_revision = self.points_revision.wrapping_add(1);
         self.last_render_key = None;
+    }
+
+    /// True if any chunk currently owns a lazily allocated `aux_u32` GPU buffer.
+    pub fn has_scalar_aux(&self) -> bool {
+        self.aux_vram_bytes() > 0
     }
 
     /// Total VRAM bytes currently allocated for lazy per-chunk `aux_u32` buffers.
@@ -470,6 +529,17 @@ impl PointCloudRenderer {
     /// Number of `set_scalar_aux` calls that actually uploaded one or more GPU buffers.
     pub fn aux_upload_count(&self) -> u64 {
         self.aux_upload_count
+    }
+
+    /// Cumulative bytes uploaded into lazy `aux_u32` GPU buffers over the renderer's lifetime.
+    pub fn aux_bytes_uploaded(&self) -> u64 {
+        self.aux_bytes_uploaded
+    }
+
+    /// Monotonic counter bumped whenever `aux_u32` state is set or cleared (including implicitly
+    /// by `clear_points`, `append_point_chunk`, or `rebuild_lod_vbo`).
+    pub fn aux_generation(&self) -> u64 {
+        self.aux_generation
     }
 }
 
@@ -534,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn gather_linear_and_bounds_safety() {
+    fn gather_linear_rejects_short_and_oob() {
         let aux = vec![10u32, 20, 30, 40];
         assert_eq!(
             gather_chunk_aux(ChunkAuxSource::Linear { start: 1, len: 2 }, 2, &aux, None),
@@ -542,7 +612,7 @@ mod tests {
         );
         assert_eq!(
             gather_chunk_aux(ChunkAuxSource::Linear { start: 2, len: 4 }, 4, &aux, None),
-            Some(vec![30, 40, SCALAR_NODATA_U32, SCALAR_NODATA_U32])
+            None
         );
         assert_eq!(
             gather_chunk_aux(ChunkAuxSource::Linear { start: 4, len: 2 }, 2, &aux, None),
