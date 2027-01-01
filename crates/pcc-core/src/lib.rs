@@ -248,8 +248,8 @@ pub use measure::{
 };
 pub use mesh::{ClosestTriangleHit, MeshBvh, MeshElementMeta, MeshImportWarning, ReferenceMesh};
 pub use mesh_diff::{
-    compute_cloud_to_mesh_diff, MeshDiffParams, MeshDiffResult, MeshDiffSummary,
-    MeshElementDiffStats,
+    attach_mesh_diff_scalar_fields, compute_cloud_to_mesh_diff, MeshDiffParams, MeshDiffResult,
+    MeshDiffSummary, MeshElementDiffStats,
 };
 pub use mesh_io::{
     load_glb_mesh, load_gltf_mesh, load_obj_mesh, load_reference_mesh, parse_glb_bytes,

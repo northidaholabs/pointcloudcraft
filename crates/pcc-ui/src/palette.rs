@@ -23,6 +23,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "color:intensity",
     "color:elevation",
     "color:asprs",
+    "color:scalar",
     "measure",
     "draft",
     "draft:close",
@@ -35,6 +36,7 @@ pub(crate) const PALETTE_COMMANDS: &[&str] = &[
     "segment",
     "crop box",
     "scene clouds",
+    "scalar fields",
     "qa",
     "extract",
     "gcp",
@@ -154,6 +156,15 @@ impl PccApp {
                 } else {
                     self.status_msg =
                         "ASPRS lens unavailable: scan has no ASPRS classifications".into();
+                }
+            }
+            egui::Key::Num5 => {
+                if !self.cloud.scalar_fields.is_empty() {
+                    self.sync_scalar_state_for_active_field(false);
+                    self.color_mode = ColorMode::ScalarField;
+                } else {
+                    self.status_msg =
+                        "Scalar lens unavailable: active cloud has no scalar fields".into();
                 }
             }
             egui::Key::OpenBracket => {
@@ -394,6 +405,16 @@ impl PccApp {
                 self.status_msg =
                     "ASPRS lens unavailable: scan has no ASPRS classifications".into();
             }
+        } else if c == "color:scalar" {
+            if !self.cloud.scalar_fields.is_empty() {
+                self.sync_scalar_state_for_active_field(false);
+                self.color_mode = ColorMode::ScalarField;
+            } else {
+                self.status_msg =
+                    "Scalar lens unavailable: active cloud has no scalar fields".into();
+            }
+        } else if c == "scalar fields" {
+            self.survey.scalar.show_window = true;
         } else if c == "measure" {
             self.measure_mode = !self.measure_mode;
             if self.measure_mode {

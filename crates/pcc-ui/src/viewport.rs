@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) type PendingScalarAux = (Arc<Vec<u32>>, Option<Arc<pcc_core::SpatialIndex>>);
+
 pub(crate) struct ViewportCallback {
     pub(crate) params: RenderParams,
     pub(crate) pending_upload: Option<Arc<Vec<CloudPointGpu>>>,
@@ -25,6 +27,8 @@ pub(crate) struct ViewportCallback {
     pub(crate) clear_gpu_points: bool,
     pub(crate) pending_chunks: Vec<Vec<CloudPointGpu>>,
     pub(crate) pending_lod_rebuild: Option<Arc<Vec<CloudPointGpu>>>,
+    pub(crate) pending_scalar_aux: Option<PendingScalarAux>,
+    pub(crate) clear_scalar_aux: bool,
     pub(crate) pending_lines: Option<Arc<[LineVertexGpu]>>,
 }
 
@@ -61,6 +65,13 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             }
             if let Some(lod_src) = &self.pending_lod_rebuild {
                 renderer.rebuild_lod_vbo(device, lod_src);
+            }
+            if self.clear_scalar_aux {
+                renderer.clear_scalar_aux(device);
+            } else if let Some((aux, spatial_idx)) = &self.pending_scalar_aux {
+                if let Err(err) = renderer.set_scalar_aux(device, aux, spatial_idx.as_deref()) {
+                    eprintln!("pcc: set_scalar_aux failed: {err}");
+                }
             }
             if let Some(lines) = &self.pending_lines {
                 renderer.upload_lines(device, lines);
@@ -629,8 +640,15 @@ pub(crate) fn color_mode_available(
         ColorMode::Rgb => has_rgb,
         ColorMode::AsprsClass => has_classifications,
         ColorMode::Intensity | ColorMode::Elevation => true,
-        // Enabled in PR 2b-2 once Scalar Fields panel and set_scalar_aux are wired.
+        // Use `color_mode_available_for_cloud` when checking whether scalar fields are attached.
         ColorMode::ScalarField => false,
+    }
+}
+
+pub(crate) fn color_mode_available_for_cloud(mode: ColorMode, cloud: &PointCloud) -> bool {
+    match mode {
+        ColorMode::ScalarField => !cloud.scalar_fields.is_empty(),
+        other => color_mode_available(other, cloud.has_rgb, cloud.has_classifications),
     }
 }
 

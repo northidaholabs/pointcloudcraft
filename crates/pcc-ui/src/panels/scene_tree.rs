@@ -51,18 +51,47 @@ impl Default for SceneTreeUiState {
     }
 }
 
-fn collect_snapshot_buffers(snap: &UndoSnapshot) -> Vec<(usize, usize)> {
+fn push_scalar_field_buffers(sf: &pcc_core::ScalarField, out: &mut Vec<(usize, usize)>) {
+    let ptr = sf.values.ptr_usize();
+    let bytes = sf.values.byte_size();
+    if ptr != 0 && bytes != 0 {
+        out.push((ptr, bytes));
+    }
+    if let Some(vm) = &sf.valid_mask {
+        out.push((vm.as_ptr() as usize, vm.len()));
+    }
+}
+
+fn push_cloud_scalar_buffers(cloud: &PointCloud, out: &mut Vec<(usize, usize)>) {
+    for sf in cloud.scalar_fields.values() {
+        push_scalar_field_buffers(sf, out);
+    }
+}
+
+fn insert_cloud_live_ptrs(cloud: &PointCloud, live_ptrs: &mut HashSet<usize>) {
+    live_ptrs.insert(cloud.points.as_ptr() as usize);
+    for sf in cloud.scalar_fields.values() {
+        live_ptrs.insert(sf.values.ptr_usize());
+        if let Some(vm) = &sf.valid_mask {
+            live_ptrs.insert(vm.as_ptr() as usize);
+        }
+    }
+}
+
+pub(crate) fn collect_snapshot_buffers(snap: &UndoSnapshot) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if let Some(edit) = &snap.cloud_edit_undo {
         out.push((
             edit.active_cloud.points.as_ptr() as usize,
             point_buffer_bytes(edit.active_cloud.points.len()),
         ));
+        push_cloud_scalar_buffers(&edit.active_cloud, &mut out);
         for ent in &edit.scene {
             out.push((
                 ent.cloud.points.as_ptr() as usize,
                 point_buffer_bytes(ent.cloud.points.len()),
             ));
+            push_cloud_scalar_buffers(&ent.cloud, &mut out);
         }
         if let Some(sel) = &edit.selection {
             out.push((sel.as_ptr() as usize, sel.len()));
@@ -73,6 +102,7 @@ fn collect_snapshot_buffers(snap: &UndoSnapshot) -> Vec<(usize, usize)> {
             rest.points.as_ptr() as usize,
             point_buffer_bytes(rest.points.len()),
         ));
+        push_cloud_scalar_buffers(rest, &mut out);
     }
     if let Some(geom) = &snap.cloud_geom {
         out.push((
@@ -80,15 +110,20 @@ fn collect_snapshot_buffers(snap: &UndoSnapshot) -> Vec<(usize, usize)> {
             point_buffer_bytes(geom.points.len()),
         ));
     }
+    if let Some(sf_undo) = &snap.scalar_field_undo {
+        if let Some(sf) = &sf_undo.prev_field {
+            push_scalar_field_buffers(sf, &mut out);
+        }
+    }
     out
 }
 
 impl PccApp {
     pub(crate) fn enforce_app_undo_budget(&mut self) {
         let mut live_ptrs = HashSet::new();
-        live_ptrs.insert(self.cloud.points.as_ptr() as usize);
+        insert_cloud_live_ptrs(&self.cloud, &mut live_ptrs);
         for ent in &self.crop.scene {
-            live_ptrs.insert(ent.cloud.points.as_ptr() as usize);
+            insert_cloud_live_ptrs(&ent.cloud, &mut live_ptrs);
         }
         let budget = default_undo_budget_bytes();
         let report = enforce_tier2_undo_budget(
@@ -101,10 +136,11 @@ impl PccApp {
         if let Some(warn) = report.warning {
             self.status_msg = warn.clone();
             self.crop.scene_ui.message = warn;
+            self.survey.scalar.status = self.status_msg.clone();
         }
     }
 
-    fn snapshot_scene_tree(&self) -> SceneTree {
+    pub(crate) fn snapshot_scene_tree(&self) -> SceneTree {
         let mut clouds = Vec::with_capacity(self.crop.scene.len() + 1);
         clouds.push(SceneCloud {
             id: self.cloud.id,
@@ -121,7 +157,7 @@ impl PccApp {
         SceneTree::from_parts(clouds, self.cloud.id)
     }
 
-    fn apply_scene_tree(&mut self, tree: SceneTree, activate_changed: bool) {
+    pub(crate) fn apply_scene_tree(&mut self, tree: SceneTree, activate_changed: bool) {
         let (clouds, active_id) = tree.into_parts();
         let prev_active_id = self.cloud.id;
         let mut next_active: Option<SceneCloud> = None;

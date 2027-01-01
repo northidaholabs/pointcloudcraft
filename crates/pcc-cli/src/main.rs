@@ -14,6 +14,7 @@ mod crop_cmd;
 mod crop_mcp;
 mod gcp_cmd;
 mod ground_align_cmd;
+mod scalar_mcp;
 mod scene_cmd;
 mod scene_mcp;
 mod subsample_cmd;
@@ -474,6 +475,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 arr.extend(bim_mcp::v14_mcp_tool_defs());
                 arr.push(subsample_mcp::subsample_mcp_tool_def());
                 arr.extend(crop_mcp::crop_mcp_tool_defs());
+                arr.extend(scalar_mcp::scalar_mcp_tool_defs());
                 arr.extend(scene_mcp::scene_mcp_tool_defs());
             }
             resp
@@ -717,6 +719,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             subsample_mcp::try_handle_subsample_mcp_tool(other, &args_val, port)
                         })
                         .or_else(|| crop_mcp::try_handle_crop_mcp_tool(other, &args_val, port))
+                        .or_else(|| scalar_mcp::try_handle_scalar_mcp_tool(other, &args_val, port))
                         .or_else(|| scene_mcp::try_handle_scene_mcp_tool(other, &args_val, port))
                     {
                         Some(res) => mcp_tool_result(id, res),
@@ -831,7 +834,11 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 54);
+        assert_eq!(tools.len(), 58);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_list"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_display"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_filter"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_calc"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scene_list"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scene_select"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scene_mutate"));

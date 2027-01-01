@@ -16,6 +16,7 @@ struct PreparedRpcExport {
     class_mask: u32,
     slice_bounds: Option<([f32; 3], [f32; 3])>,
     include_polyline_vertices: bool,
+    bake_rgb: Option<(String, pcc_core::ScalarColormap, f64, f64)>,
 }
 
 fn validate_export_path(path_str: &str, fmt: SurveyExportFormat) -> Result<PathBuf, String> {
@@ -106,6 +107,36 @@ impl PccApp {
             DEFAULT_INCLUDE_POLYLINE_VERTICES,
         )
         .map_err(|e| rpc_err_json(id.clone(), -32602, &e))?;
+        let bake_rgb_flag = parse_opt_bool("bake_rgb", self.survey.scalar.bake_rgb_on_export)
+            .map_err(|e| rpc_err_json(id.clone(), -32602, &e))?;
+        let bake_rgb = if bake_rgb_flag {
+            match self.cloud.active_scalar_field.clone() {
+                Some(name) if self.cloud.scalar_fields.contains_key(&name) => {
+                    let lo = self.survey.scalar.clamp_min;
+                    let hi = self.survey.scalar.clamp_max;
+                    if !lo.is_finite() || !hi.is_finite() || hi < lo {
+                        return Err(rpc_err_json(
+                            id.clone(),
+                            -32602,
+                            "Invalid scalar clamp bounds for bake_rgb",
+                        ));
+                    }
+                    Some((name, self.survey.scalar.colormap, lo, hi))
+                }
+                _ => {
+                    if params.get("bake_rgb").and_then(|v| v.as_bool()) == Some(true) {
+                        return Err(rpc_err_json(
+                            id.clone(),
+                            -32602,
+                            "bake_rgb requires an active scalar field on the cloud",
+                        ));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let class_mask = if apply_class_mask {
             self.class_mask
@@ -122,6 +153,7 @@ impl PccApp {
             class_mask,
             slice_bounds,
             include_polyline_vertices,
+            bake_rgb,
         })
     }
 
@@ -202,6 +234,7 @@ impl PccApp {
                 gcp_summary.as_ref(),
                 source_unit,
                 target_export_unit,
+                prep.bake_rgb,
             );
             let status_res = res
                 .as_ref()
@@ -258,6 +291,7 @@ impl PccApp {
             self.gcp.report.as_ref().map(|r| &r.summary),
             self.units.effective_source_unit(),
             self.units.export_unit,
+            prep.bake_rgb,
         );
         if let Ok((count, ref receipt_path, _)) = res {
             self.exported_once = true;

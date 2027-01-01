@@ -4,6 +4,13 @@ All notable changes to PointCloudCraft are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Scalar Fields panel (`Survey -> Scalar Fields…`, `Scalar` lens, shortcut `5`):** view LAS Extra Bytes, PLY and ASCII scalar fields with a live histogram, five colormaps and clamp sliders. Do `f64` math on fields and filter a value range to a new cloud or an ASPRS class, with Undo. Colors go into exported RGB only if you tick "Bake active colormap into RGB on export" (`bake_rgb`). JSON-RPC and MCP: `pcc.scalar_list`, `pcc.scalar_display`, `pcc.scalar_filter`, `pcc.scalar_calc`.
+- **Cloud-to-Mesh deviation as scalar fields:** BIM deviation runs attach `mesh_diff_signed` and `mesh_diff_abs` (meters) plus `mesh_diff_element_idx`. Headless `pcc_diff_mesh` can write them with `out_cloud` and bake colors with `bake_rgb`.
+
+### Changed
+- **Deviation colors no longer overwrite RGB:** Cloud-to-Mesh BIM deviation and Surface / Epoch Diff now keep results as scalar fields (`mesh_diff_signed`, `diff_delta`) and show them with the Diverging colormap. Your original colors stay unless you opt in with `bake_rgb: true`.
+
 ## [1.4.1] - 2027-01-01
 
 ### Added

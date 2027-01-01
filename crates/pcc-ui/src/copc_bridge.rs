@@ -40,6 +40,8 @@ pub(crate) struct CopcStreamState {
     pub(crate) pending_evicts: Vec<u64>,
     pub(crate) pending_clear: bool,
     pub(crate) last_cam_sig: Option<[u32; 6]>,
+    #[cfg(test)]
+    pub(crate) force_active_for_test: bool,
 }
 
 impl Default for CopcStreamState {
@@ -56,12 +58,18 @@ impl Default for CopcStreamState {
             pending_evicts: Vec::new(),
             pending_clear: false,
             last_cam_sig: None,
+            #[cfg(test)]
+            force_active_for_test: false,
         }
     }
 }
 
 impl CopcStreamState {
     pub(crate) fn is_active(&self) -> bool {
+        #[cfg(test)]
+        if self.force_active_for_test {
+            return true;
+        }
         self.source.is_some()
     }
 
