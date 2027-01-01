@@ -42,6 +42,7 @@ impl PccApp {
                     ColorMode::Intensity => "intensity",
                     ColorMode::Elevation => "elevation",
                     ColorMode::AsprsClass => "asprs",
+                    ColorMode::ScalarField => "scalar",
                 };
                 let mut state = json!({
                     "cloud_name": self.cloud.name,

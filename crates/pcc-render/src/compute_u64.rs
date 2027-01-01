@@ -100,6 +100,7 @@ impl ComputeRasterizerU64 {
             entries: &[
                 s_entry(0, wgpu::ShaderStages::COMPUTE, true),
                 u_entry(1, wgpu::ShaderStages::COMPUTE),
+                s_entry(3, wgpu::ShaderStages::COMPUTE, true),
             ],
         });
         let q16_chunk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -108,6 +109,7 @@ impl ComputeRasterizerU64 {
                 s_entry(0, wgpu::ShaderStages::COMPUTE, true),
                 u_entry(1, wgpu::ShaderStages::COMPUTE),
                 u_entry(2, wgpu::ShaderStages::COMPUTE),
+                s_entry(3, wgpu::ShaderStages::COMPUTE, true),
             ],
         });
         let dilate_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -628,7 +628,7 @@ pub(crate) fn color_mode_available(
     match mode {
         ColorMode::Rgb => has_rgb,
         ColorMode::AsprsClass => has_classifications,
-        ColorMode::Intensity | ColorMode::Elevation => true,
+        ColorMode::Intensity | ColorMode::Elevation | ColorMode::ScalarField => true,
     }
 }
 

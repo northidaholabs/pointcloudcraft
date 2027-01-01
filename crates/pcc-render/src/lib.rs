@@ -10,6 +10,7 @@ pub mod mesh_overlay;
 pub mod metrics;
 pub mod quantized;
 pub mod renderer;
+pub mod scalar_aux;
 pub mod targets;
 pub mod types;
 
@@ -22,6 +23,7 @@ pub use lines::{
 pub use lod::compute_sse_draw_count;
 pub use mesh_overlay::build_reference_mesh_wireframe;
 pub use metrics::{GpuTimer, RenderMetrics, TimerSlot};
+pub use pcc_core::{ScalarColormap, SCALAR_NODATA_U32};
 pub use renderer::PointCloudRenderer;
 pub use types::{
     build_lod_points, ColorMode, IntensityColormap, RenderParams, EARLY_Z_FAST_POINT_SIZE_PX,

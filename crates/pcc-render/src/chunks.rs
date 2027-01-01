@@ -2,7 +2,8 @@
 
 use crate::frustum::plan_vbo_chunks;
 use crate::renderer::PointCloudRenderer;
-use crate::types::{build_lod_points, ChunkMetaGpu, PointVboChunk};
+use crate::scalar_aux::{build_cs_chunk_bg, build_point_aux_bg};
+use crate::types::{build_lod_points, ChunkAuxSource, ChunkMetaGpu, PointVboChunk};
 use pcc_core::{materialize_chunk_points, CloudPointGpu, SpatialIndex};
 use wgpu::util::DeviceExt;
 
@@ -14,6 +15,7 @@ impl PointCloudRenderer {
         slice: &[CloudPointGpu],
         spacing_est: f32,
         is_shuffled: bool,
+        aux_source: ChunkAuxSource,
     ) -> PointVboChunk {
         let mut aabb_min = [f32::INFINITY; 3];
         let mut aabb_max = [f32::NEG_INFINITY; 3];
@@ -48,41 +50,39 @@ impl PointCloudRenderer {
             contents: bytemuck::bytes_of(&init_meta),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let storage_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("{label}_bg")),
-            layout: &self.compute.chunk_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: meta_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let aux_bg = build_point_aux_bg(
+            device,
+            &self.aux_bgl,
+            &format!("{label}_aux_bg"),
+            &self.dummy_aux_buffer,
+        );
+        let storage_bg = build_cs_chunk_bg(
+            device,
+            &self.compute.chunk_bgl,
+            &format!("{label}_bg"),
+            &buffer,
+            &meta_buffer,
+            &self.dummy_aux_buffer,
+        );
         let storage_u64_bg = self.compute_u64.as_ref().map(|cs64| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("{label}_u64_bg")),
-                layout: &cs64.chunk_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: meta_buffer.as_entire_binding(),
-                    },
-                ],
-            })
+            build_cs_chunk_bg(
+                device,
+                &cs64.chunk_bgl,
+                &format!("{label}_u64_bg"),
+                &buffer,
+                &meta_buffer,
+                &self.dummy_aux_buffer,
+            )
         });
         PointVboChunk {
             buffer,
             meta_buffer,
+            aux_buffer: None,
+            aux_byte_len: 0,
+            aux_bg,
             storage_bg,
             storage_u64_bg,
+            aux_source,
             count: slice.len() as u32,
             byte_len: bytes.len() as u64,
             aabb_min,
@@ -106,17 +106,24 @@ impl PointCloudRenderer {
         let Ok(chunks) = plan_vbo_chunks(points.len(), max_bytes) else {
             return;
         };
+        let base_start = self.linear_point_cursor;
         for range in chunks {
             let idx = self.vertex_buffers.len();
+            let aux_source = ChunkAuxSource::Linear {
+                start: base_start + range.start,
+                len: range.end - range.start,
+            };
             let chunk = self.build_chunk(
                 device,
                 &format!("pcc_point_vbo_{idx}"),
                 &points[range],
                 0.05,
                 false,
+                aux_source,
             );
             self.vertex_buffers.push(chunk);
         }
+        self.linear_point_cursor = self.linear_point_cursor.saturating_add(points.len());
         self.points_revision = self.points_revision.wrapping_add(1);
         self.last_render_key = None;
     }
@@ -144,6 +151,7 @@ impl PointCloudRenderer {
                 &chunk_pts,
                 meta.spacing_est,
                 true,
+                ChunkAuxSource::SpatialChunk(ci),
             );
             self.vertex_buffers.push(chunk);
         }
@@ -161,7 +169,17 @@ impl PointCloudRenderer {
         let stride = std::mem::size_of::<CloudPointGpu>() as u64;
         let max_lod_pts = ((max_bytes / stride) as usize).min(self.lod_budget);
         if let Some(lod_pts) = build_lod_points(points, max_lod_pts) {
-            let chunk = self.build_chunk(device, "pcc_point_lod_vbo", &lod_pts, 0.05, false);
+            let chunk = self.build_chunk(
+                device,
+                "pcc_point_lod_vbo",
+                &lod_pts,
+                0.05,
+                false,
+                ChunkAuxSource::LodStride {
+                    total_len: points.len(),
+                    cap: lod_pts.len(),
+                },
+            );
             self.lod_vertex_buffer = Some(chunk);
         }
     }
@@ -191,6 +209,8 @@ impl PointCloudRenderer {
                 &chunk_pts,
                 meta.spacing_est,
                 true,
+                ChunkAuxSource::SpatialChunk(ci),
+                &self.dummy_aux_buffer,
                 &self.compute.q16_chunk_bgl,
                 cs64_q16_bgl,
             ) {
@@ -202,6 +222,7 @@ impl PointCloudRenderer {
                     &chunk_pts,
                     meta.spacing_est,
                     true,
+                    ChunkAuxSource::SpatialChunk(ci),
                 );
                 self.vertex_buffers.push(chunk);
             }

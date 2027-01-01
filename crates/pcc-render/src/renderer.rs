@@ -7,10 +7,12 @@ use crate::metrics::RenderMetrics;
 use crate::quantized::{
     draw_quantized_chunks, q16_chunk_is_visible, QuantizedChunkVbo, QuantizedPipelines,
 };
+use crate::scalar_aux::{create_aux_bgl, create_dummy_aux_buffer};
 use crate::targets::OffscreenTargets;
 use crate::types::{
-    chunk_is_visible, pack_render_flags, safe_intensity_bounds, BlitUniformsGpu, PointVboChunk,
-    RenderCacheKey, RenderParams, UniformsGpu, EARLY_Z_FAST_POINT_SIZE_PX, INTERACTIVE_LOD_BUDGET,
+    chunk_is_visible, pack_render_flags, safe_intensity_bounds, safe_scalar_bounds,
+    scalar_colormap_id, BlitUniformsGpu, PointVboChunk, RenderCacheKey, RenderParams, UniformsGpu,
+    EARLY_Z_FAST_POINT_SIZE_PX, INTERACTIVE_LOD_BUDGET,
 };
 use pcc_core::CloudPointGpu;
 use std::collections::BTreeMap;
@@ -34,6 +36,10 @@ pub struct PointCloudRenderer {
     pub(crate) used_u64_last_frame: bool,
     pub(crate) uniform_buffer: wgpu::Buffer,
     pub(crate) uniform_bind_group: wgpu::BindGroup,
+    pub(crate) aux_bgl: wgpu::BindGroupLayout,
+    pub(crate) dummy_aux_buffer: wgpu::Buffer,
+    pub(crate) aux_upload_count: u64,
+    pub(crate) linear_point_cursor: usize,
     pub(crate) blit_uniform_buffer: wgpu::Buffer,
     pub(crate) blit_bind_group_layout: wgpu::BindGroupLayout,
     pub(crate) blit_sampler: wgpu::Sampler,
@@ -95,8 +101,16 @@ impl PointCloudRenderer {
             }],
         });
 
+        let aux_bgl = create_aux_bgl(device);
+        let dummy_aux_buffer = create_dummy_aux_buffer(device);
+
         let point_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pcc_point_layout"),
+            bind_group_layouts: &[&uniform_bgl, &aux_bgl],
+            push_constant_ranges: &[],
+        });
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pcc_line_layout"),
             bind_group_layouts: &[&uniform_bgl],
             push_constant_ranges: &[],
         });
@@ -183,7 +197,7 @@ impl PointCloudRenderer {
 
         let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pcc_line_pipeline"),
-            layout: Some(&point_layout),
+            layout: Some(&line_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_lines"),
@@ -321,6 +335,10 @@ impl PointCloudRenderer {
             used_u64_last_frame: false,
             uniform_buffer,
             uniform_bind_group,
+            aux_bgl,
+            dummy_aux_buffer,
+            aux_upload_count: 0,
+            linear_point_cursor: 0,
             blit_uniform_buffer,
             blit_bind_group_layout,
             blit_sampler,
@@ -397,6 +415,7 @@ impl PointCloudRenderer {
         if let Some(lod) = &self.lod_vertex_buffer {
             vram_bytes += lod.byte_len;
         }
+        vram_bytes += self.aux_vram_bytes();
         vram_bytes += self.compute.framebuffer_bytes();
         if let Some(cs64) = &self.compute_u64 {
             vram_bytes += cs64.framebuffer_bytes();
@@ -424,6 +443,7 @@ impl PointCloudRenderer {
         self.quantized_chunks.clear();
         self.copc_chunks.clear();
         self.lod_vertex_buffer = None;
+        self.linear_point_cursor = 0;
         self.points_revision = self.points_revision.wrapping_add(1);
         self.last_render_key = None;
     }
@@ -498,6 +518,7 @@ impl PointCloudRenderer {
 
         let (intensity_min, intensity_max) =
             safe_intensity_bounds(params.intensity_min, params.intensity_max);
+        let (scalar_min, scalar_max) = safe_scalar_bounds(params.scalar_min, params.scalar_max);
         let uniforms = UniformsGpu {
             view_proj: params.view_proj.to_cols_array_2d(),
             viewport_size: [
@@ -526,6 +547,10 @@ impl PointCloudRenderer {
             intensity_min,
             intensity_max,
             render_flags: pack_render_flags(params.intensity_colormap, params.hide_sor_outliers),
+            scalar_min,
+            scalar_max,
+            scalar_colormap: scalar_colormap_id(params.scalar_colormap),
+            scalar_flags: 0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -688,6 +713,7 @@ impl PointCloudRenderer {
                         if draw_count == 0 {
                             continue;
                         }
+                        pass.set_bind_group(1, &chunk.aux_bg, &[]);
                         pass.set_vertex_buffer(0, chunk.buffer.slice(..));
                         pass.draw(0..3, 0..draw_count);
                     }

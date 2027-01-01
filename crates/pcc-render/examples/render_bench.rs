@@ -12,7 +12,7 @@ use pcc_core::{
 };
 use pcc_render::{
     build_ground_grid, build_slice_box_lines, ColorMode, IntensityColormap, OrbitCamera,
-    PointCloudRenderer, RenderParams, SliceBox,
+    PointCloudRenderer, RenderParams, ScalarColormap, SliceBox,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -181,6 +181,9 @@ fn run_copc_bench(path: &std::path::Path) {
         intensity_min: 0.0,
         intensity_max: 1.0,
         intensity_colormap: IntensityColormap::Grayscale,
+        scalar_min: 0.0,
+        scalar_max: 1.0,
+        scalar_colormap: ScalarColormap::Viridis,
         hide_sor_outliers: false,
         ortho_edl_scale: 0.0,
         slice: SliceBox {
@@ -390,6 +393,9 @@ fn main() {
         intensity_min: 0.0,
         intensity_max: 1.0,
         intensity_colormap: IntensityColormap::Grayscale,
+        scalar_min: 0.0,
+        scalar_max: 1.0,
+        scalar_colormap: ScalarColormap::Viridis,
         hide_sor_outliers: false,
         ortho_edl_scale: 0.0,
         slice: full_slice,
