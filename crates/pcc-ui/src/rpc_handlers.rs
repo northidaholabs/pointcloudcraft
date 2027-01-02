@@ -92,6 +92,7 @@ impl PccApp {
                     m.insert("has_classifications".into(), json!(hc));
                     self.extend_state_with_profile_measure(m);
                     self.extend_state_with_practitioner_fx(m);
+                    self.extend_state_with_render_settings(m);
                 }
                 self.insert_units_state(&mut state);
                 ok(state)

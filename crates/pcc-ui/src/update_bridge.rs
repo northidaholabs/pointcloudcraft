@@ -346,6 +346,8 @@ impl PccApp {
                 }
             }
             ui.separator();
+            self.draw_render_settings_section(ui);
+            ui.separator();
             ui.label(
                 egui::RichText::new(format!("PointCloudCraft v{}", env!("CARGO_PKG_VERSION")))
                     .small()

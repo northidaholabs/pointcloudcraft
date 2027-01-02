@@ -221,6 +221,11 @@ impl PccApp {
                             .on_hover_text("Use 16M-pt decimated preview while dragging huge (>16M pt) clouds");
                         ui.checkbox(&mut self.drag_res_scale, "HiDPI Drag Scale")
                             .on_hover_text("Render at 1.0x logical resolution while dragging on HiDPI displays, refining to full DPI when idle");
+                        ui.checkbox(
+                            &mut self.render_prefs.frame_reuse,
+                            "Frame reuse (cache static frames)",
+                        )
+                        .on_hover_text("Reuse the cached point render when the camera and view settings have not changed");
                         if ui
                             .checkbox(&mut self.spatial.sse_lod_enabled, "Adaptive SSE LOD")
                             .on_hover_text("Per-chunk screen-space error LOD on spatial chunks (auto-active >2M pts)")

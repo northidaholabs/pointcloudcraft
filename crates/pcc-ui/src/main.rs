@@ -14,6 +14,7 @@ mod panels;
 mod profile;
 mod profile_dxf;
 mod profile_rpc;
+mod render_settings;
 mod rpc_actions;
 mod rpc_export;
 mod rpc_gcp;
@@ -99,6 +100,7 @@ struct PccApp {
     compute_raster: bool,
     fast_orbit_lod: bool,
     drag_res_scale: bool,
+    render_prefs: render_settings::RenderSettingsState,
     spatial: spatial_bridge::SpatialIndexState,
     copc: copc_bridge::CopcStreamState,
     slice: SliceBox,
@@ -199,12 +201,15 @@ struct PccApp {
 }
 
 impl PccApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        initial_path: Option<PathBuf>,
-        screenshot_out: Option<PathBuf>,
-        offline: bool,
-    ) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: render_settings::StartupLaunchConfig) -> Self {
+        let render_settings::StartupLaunchConfig {
+            initial_path,
+            screenshot_out,
+            offline,
+            render_prefs,
+            adaptive_lod,
+            native_options: _,
+        } = cfg;
         theme::apply_spatial_studio_theme(&cc.egui_ctx);
 
         if let Some(render_state) = &cc.wgpu_render_state {
@@ -289,7 +294,11 @@ impl PccApp {
             compute_raster: false,
             fast_orbit_lod: false,
             drag_res_scale: true,
-            spatial: spatial_bridge::SpatialIndexState::default(),
+            render_prefs,
+            spatial: spatial_bridge::SpatialIndexState {
+                sse_lod_enabled: adaptive_lod,
+                ..Default::default()
+            },
             copc: copc_bridge::CopcStreamState::default(),
             slice,
             show_slicer: false,
@@ -553,36 +562,22 @@ impl eframe::App for PccApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let (initial_path, screenshot_out, offline) =
-        match cli_args::parse_args(std::env::args_os().skip(1)) {
-            cli_args::CliAction::Launch {
-                initial_path,
-                screenshot_out,
-                offline,
-            } => (initial_path, screenshot_out, offline),
-            cli_args::CliAction::PrintAndExit(text) => {
-                println!("{text}");
-                return Ok(());
-            }
-            cli_args::CliAction::UsageError(msg) => {
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
-        };
-
-    let options = spatial_bridge::build_native_options();
-
+    let mut cfg = match render_settings::resolve_startup_launch(std::env::args_os().skip(1)) {
+        render_settings::StartupOutcome::Launch(cfg) => *cfg,
+        render_settings::StartupOutcome::PrintAndExit(text) => {
+            println!("{text}");
+            return Ok(());
+        }
+        render_settings::StartupOutcome::UsageError(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+    let options = std::mem::take(&mut cfg.native_options);
     eframe::run_native(
         "PointCloudCraft",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(PccApp::new(
-                cc,
-                initial_path,
-                screenshot_out,
-                offline,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(PccApp::new(cc, cfg)))),
     )
 }
 
@@ -642,6 +637,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         compute_raster: false,
         fast_orbit_lod: false,
         drag_res_scale: true,
+        render_prefs: Default::default(),
         spatial: spatial_bridge::SpatialIndexState::default(),
         copc: copc_bridge::CopcStreamState::default(),
         slice: SliceBox::default(),

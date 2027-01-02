@@ -30,6 +30,7 @@ pub(crate) struct ViewportCallback {
     pub(crate) pending_scalar_aux: Option<PendingScalarAux>,
     pub(crate) clear_scalar_aux: bool,
     pub(crate) pending_lines: Option<Arc<[LineVertexGpu]>>,
+    pub(crate) frame_reuse: bool,
 }
 
 impl egui_wgpu::CallbackTrait for ViewportCallback {
@@ -76,6 +77,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             if let Some(lines) = &self.pending_lines {
                 renderer.upload_lines(device, lines);
             }
+            renderer.set_frame_reuse(self.frame_reuse);
             renderer.render_offscreen(device, queue, egui_encoder, &self.params);
         }
         Vec::new()
