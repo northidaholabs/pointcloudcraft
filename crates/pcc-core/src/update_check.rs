@@ -120,6 +120,7 @@ pub struct AvailableUpdate {
 #[serde(default)]
 pub struct UpdateCheckPrefs {
     pub check_for_updates: bool,
+    pub show_demos_note: bool,
     pub last_checked_unix_secs: Option<u64>,
     pub skipped_version: Option<String>,
     pub cached_latest: Option<AvailableUpdate>,
@@ -129,6 +130,7 @@ impl Default for UpdateCheckPrefs {
     fn default() -> Self {
         Self {
             check_for_updates: true,
+            show_demos_note: false,
             last_checked_unix_secs: None,
             skipped_version: None,
             cached_latest: None,
@@ -944,6 +946,7 @@ mod tests {
         let path = temp_path("roundtrip");
         let prefs = UpdateCheckPrefs {
             check_for_updates: false,
+            show_demos_note: true,
             last_checked_unix_secs: Some(42),
             skipped_version: Some("1.4.2".to_string()),
             cached_latest: Some(AvailableUpdate {
@@ -955,6 +958,24 @@ mod tests {
         };
         save_update_prefs(&path, &prefs).unwrap();
         assert_eq!(load_update_prefs(&path), prefs);
+
+        let prefs_off = UpdateCheckPrefs {
+            show_demos_note: false,
+            ..prefs.clone()
+        };
+        save_update_prefs(&path, &prefs_off).unwrap();
+        assert!(!load_update_prefs(&path).show_demos_note);
+
+        // Legacy prefs JSON without show_demos_note keeps it off by default.
+        std::fs::write(
+            &path,
+            r#"{"check_for_updates":true,"last_checked_unix_secs":42,"skipped_version":null,"cached_latest":null}"#,
+        )
+        .unwrap();
+        let legacy = load_update_prefs(&path);
+        assert!(legacy.check_for_updates);
+        assert!(!legacy.show_demos_note);
+        assert_eq!(legacy.last_checked_unix_secs, Some(42));
 
         std::fs::write(&path, "{corrupt json").unwrap();
         assert_eq!(load_update_prefs(&path), UpdateCheckPrefs::default());
@@ -987,5 +1008,12 @@ mod tests {
         assert!(!is_winget_install_path(Path::new(
             "/usr/local/bin/pointcloudcraft"
         )));
+    }
+
+    #[test]
+    fn demos_note_defaults_off() {
+        let prefs = UpdateCheckPrefs::default();
+        assert!(prefs.check_for_updates);
+        assert!(!prefs.show_demos_note);
     }
 }
