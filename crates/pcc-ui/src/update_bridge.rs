@@ -13,6 +13,13 @@ use std::thread;
 
 const SETTINGS_CHECK_TOOLTIP: &str =
     "Once a day at startup, PointCloudCraft asks GitHub if there's a newer release. No telemetry, and nothing downloads.";
+pub(crate) const DEMOS_URL: &str = "https://cad.northidaholabs.com/pointcloudcraft/#demos";
+pub(crate) const DEMOS_SECOND_LINE: &str =
+    "Try 3 free AI CAD runs on your own file. See the road and forestry demos.";
+pub(crate) const DEMOS_BUTTON_LABEL: &str = "Open PointCloudCraft demos";
+const SETTINGS_DEMOS_NOTE_LABEL: &str = "Show demos in update notice";
+const SETTINGS_DEMOS_NOTE_TOOLTIP: &str =
+    "Show a second line and demos button inside the update notice. Off until you turn it on.";
 
 pub(crate) struct UpdateCheckState {
     pub(crate) prefs_path: Option<PathBuf>,
@@ -133,6 +140,15 @@ impl UpdateCheckState {
         }
         self.persist_prefs();
     }
+
+    pub(crate) fn show_demos_note(&self) -> bool {
+        self.prefs.show_demos_note && self.visible_update().is_some()
+    }
+
+    pub(crate) fn set_show_demos_note(&mut self, enabled: bool) {
+        self.prefs.show_demos_note = enabled;
+        self.persist_prefs();
+    }
 }
 
 impl PccApp {
@@ -169,8 +185,10 @@ impl PccApp {
                 self.update_check.check_rx = None;
                 // Preserve user toggles/skips made while the background GET was in flight.
                 let user_enabled = self.update_check.prefs.check_for_updates;
+                let user_show_demos = self.update_check.prefs.show_demos_note;
                 let user_skipped = self.update_check.prefs.skipped_version.clone();
                 let user_changed = user_enabled != fetched_prefs.check_for_updates
+                    || user_show_demos != fetched_prefs.show_demos_note
                     || user_skipped != fetched_prefs.skipped_version;
                 self.update_check.prefs.last_checked_unix_secs =
                     fetched_prefs.last_checked_unix_secs;
@@ -219,11 +237,13 @@ impl PccApp {
             return;
         };
         let is_winget = self.update_check.is_winget_install;
+        let show_demos = self.update_check.show_demos_note();
         let frame = egui::Frame::NONE
             .fill(theme::CARD_SURFACE)
             .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_CYAN_SOFT))
             .inner_margin(egui::Margin::symmetric(12, 5));
 
+        let mut open_demos = false;
         let mut open_url = false;
         let mut copy_winget = false;
         let mut skip = false;
@@ -233,61 +253,134 @@ impl PccApp {
         egui::TopBottomPanel::top("pcc_update_banner")
             .frame(frame)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "PointCloudCraft v{} is available",
-                            update.version
-                        ))
-                        .small()
-                        .strong()
-                        .color(theme::ACCENT_CYAN_HOVER),
-                    );
-                    if is_winget {
-                        ui.label(
-                            egui::RichText::new(format!("WinGet: {WINGET_UPGRADE_CMD}"))
+                if show_demos {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "PointCloudCraft v{} is available",
+                                    update.version
+                                ))
                                 .small()
-                                .monospace()
-                                .color(theme::TEXT_SECONDARY),
+                                .strong()
+                                .color(theme::ACCENT_CYAN_HOVER),
+                            );
+                            if is_winget {
+                                ui.label(
+                                    egui::RichText::new(format!("WinGet: {WINGET_UPGRADE_CMD}"))
+                                        .small()
+                                        .monospace()
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                if ui.add(theme::pill_button("Copy command", false)).clicked() {
+                                    copy_winget = true;
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(DEMOS_SECOND_LINE)
+                                    .small()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            if ui
+                                .add(theme::pill_button(DEMOS_BUTTON_LABEL, false))
+                                .clicked()
+                            {
+                                open_demos = true;
+                            }
+                            if ui
+                                .add(theme::pill_button("Open release page", true))
+                                .clicked()
+                            {
+                                open_url = true;
+                            }
+                            if ui
+                                .add(theme::pill_button("Skip this version", false))
+                                .clicked()
+                            {
+                                skip = true;
+                            }
+                            if remaining > 0
+                                && ui
+                                    .add(theme::pill_button(format!("+{remaining} more"), false))
+                                    .on_hover_text("Show the next notice")
+                                    .clicked()
+                            {
+                                next = true;
+                            }
+                            if ui
+                                .add(theme::pill_button("Dismiss", false))
+                                .on_hover_text("Dismiss for this session")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "PointCloudCraft v{} is available",
+                                update.version
+                            ))
+                            .small()
+                            .strong()
+                            .color(theme::ACCENT_CYAN_HOVER),
                         );
-                        if ui.add(theme::pill_button("Copy command", false)).clicked() {
-                            copy_winget = true;
+                        if is_winget {
+                            ui.label(
+                                egui::RichText::new(format!("WinGet: {WINGET_UPGRADE_CMD}"))
+                                    .small()
+                                    .monospace()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            if ui.add(theme::pill_button("Copy command", false)).clicked() {
+                                copy_winget = true;
+                            }
                         }
-                    }
-                    if ui
-                        .add(theme::pill_button("Open release page", true))
-                        .clicked()
-                    {
-                        open_url = true;
-                    }
-                    if ui
-                        .add(theme::pill_button("Skip this version", false))
-                        .clicked()
-                    {
-                        skip = true;
-                    }
-                    if remaining > 0
-                        && ui
-                            .add(theme::pill_button(format!("+{remaining} more"), false))
-                            .on_hover_text("Show the next notice")
+                        if ui
+                            .add(theme::pill_button("Open release page", true))
                             .clicked()
-                    {
-                        next = true;
-                    }
-                    if ui
-                        .add(theme::pill_button("Dismiss", false))
-                        .on_hover_text("Dismiss for this session")
-                        .clicked()
-                    {
-                        dismiss = true;
-                    }
-                });
+                        {
+                            open_url = true;
+                        }
+                        if ui
+                            .add(theme::pill_button("Skip this version", false))
+                            .clicked()
+                        {
+                            skip = true;
+                        }
+                        if remaining > 0
+                            && ui
+                                .add(theme::pill_button(format!("+{remaining} more"), false))
+                                .on_hover_text("Show the next notice")
+                                .clicked()
+                        {
+                            next = true;
+                        }
+                        if ui
+                            .add(theme::pill_button("Dismiss", false))
+                            .on_hover_text("Dismiss for this session")
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                }
             });
 
         if copy_winget {
             ctx.copy_text(WINGET_UPGRADE_CMD.to_string());
             self.status_msg = "Copied WinGet upgrade command".into();
+        }
+        if open_demos {
+            ctx.open_url(egui::OpenUrl::new_tab(DEMOS_URL));
         }
         if open_url {
             ctx.open_url(egui::OpenUrl::new_tab(&update.release_url));
@@ -323,6 +416,17 @@ impl PccApp {
                     self.update_check.started_this_launch = false;
                     self.maybe_start_update_check(ui.ctx().clone());
                 }
+            }
+            let mut show_demos = self.update_check.prefs.show_demos_note;
+            let demos_enabled = forced_off.is_none() && enabled;
+            let demos_resp = ui
+                .add_enabled(
+                    demos_enabled,
+                    egui::Checkbox::new(&mut show_demos, SETTINGS_DEMOS_NOTE_LABEL),
+                )
+                .on_hover_text(SETTINGS_DEMOS_NOTE_TOOLTIP);
+            if demos_enabled && demos_resp.changed() {
+                self.update_check.set_show_demos_note(show_demos);
             }
             if let Some(reason) = forced_off {
                 let notice = match reason {
@@ -497,6 +601,7 @@ mod tests {
         app.update_check.check_rx = Some(rx);
         let fetched_prefs = UpdateCheckPrefs {
             check_for_updates: true,
+            show_demos_note: false,
             last_checked_unix_secs: Some(123_456),
             skipped_version: None,
             cached_latest: Some(sample_update("9.9.9")),
@@ -529,5 +634,180 @@ mod tests {
             SETTINGS_CHECK_TOOLTIP,
             "Once a day at startup, PointCloudCraft asks GitHub if there's a newer release. No telemetry, and nothing downloads."
         );
+    }
+
+    #[test]
+    fn demos_note_is_opt_in_and_persists() {
+        let path = temp_prefs_path("demos_opt_in");
+        let update = sample_update("9.9.9");
+        let mut state = UpdateCheckState {
+            prefs_path: Some(path.clone()),
+            prefs: UpdateCheckPrefs {
+                check_for_updates: true,
+                cached_latest: Some(update.clone()),
+                ..Default::default()
+            },
+            ctx: UpdateCheckContext {
+                current_version: "1.4.0".to_string(),
+                env_no_update_check: false,
+                offline_mode: false,
+                headless_mode: false,
+            },
+            is_winget_install: false,
+            started_this_launch: true,
+            dismissed_for_session: false,
+            available_update: Some(update),
+            check_rx: None,
+        };
+
+        assert!(!state.prefs.show_demos_note);
+        assert!(!state.show_demos_note());
+
+        state.set_show_demos_note(true);
+        assert!(state.show_demos_note());
+        assert!(load_update_prefs(&path).show_demos_note);
+
+        state.dismiss_for_session();
+        assert!(!state.show_demos_note());
+        state.dismissed_for_session = false;
+        assert!(state.show_demos_note());
+
+        state.set_check_for_updates(false);
+        assert!(!state.show_demos_note());
+        state.set_check_for_updates(true);
+        assert!(state.show_demos_note());
+
+        state.skip_version("9.9.9");
+        assert!(!state.show_demos_note());
+        state.clear_skipped_version();
+        assert!(state.show_demos_note());
+
+        state.set_show_demos_note(false);
+        assert!(!state.show_demos_note());
+        assert!(!load_update_prefs(&path).show_demos_note);
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn poll_preserves_in_flight_show_demos_toggle() {
+        let path = temp_prefs_path("poll_demos");
+        let mut app = test_app(false);
+        app.update_check.prefs_path = Some(path.clone());
+        app.update_check.ctx = UpdateCheckContext {
+            current_version: "1.4.0".to_string(),
+            env_no_update_check: false,
+            offline_mode: false,
+            headless_mode: false,
+        };
+        app.update_check.prefs.check_for_updates = true;
+        app.update_check.prefs.show_demos_note = true;
+
+        let (tx, rx) = mpsc::channel();
+        app.update_check.check_rx = Some(rx);
+        let fetched_prefs = UpdateCheckPrefs {
+            check_for_updates: true,
+            show_demos_note: false,
+            last_checked_unix_secs: Some(654_321),
+            skipped_version: None,
+            cached_latest: Some(sample_update("9.9.9")),
+        };
+        tx.send((fetched_prefs, Some(sample_update("9.9.9"))))
+            .unwrap();
+
+        app.poll_update_check();
+        assert!(app.update_check.prefs.show_demos_note);
+        assert!(app.update_check.show_demos_note());
+        assert!(load_update_prefs(&path).show_demos_note);
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn update_banner_renders_optional_second_line_and_demos_button_in_order() {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(items) => {
+                    for item in items {
+                        collect(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn render_banner_texts(app: &mut PccApp) -> Vec<String> {
+            let ctx = egui::Context::default();
+            theme::apply_spatial_studio_theme(&ctx);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.draw_update_banner(ctx));
+                texts.clear();
+                for clipped in &out.shapes {
+                    collect(&clipped.shape, &mut texts);
+                }
+            }
+            texts
+        }
+
+        assert_eq!(
+            DEMOS_URL,
+            "https://cad.northidaholabs.com/pointcloudcraft/#demos"
+        );
+        let mut app = test_app(false);
+        app.update_check.ctx.offline_mode = false;
+        app.update_check.ctx.headless_mode = false;
+        app.update_check.prefs.check_for_updates = true;
+        app.update_check.available_update = Some(sample_update("9.9.9"));
+
+        let default_texts = render_banner_texts(&mut app);
+        assert!(default_texts
+            .iter()
+            .any(|t| t == "PointCloudCraft v9.9.9 is available"));
+        assert!(!default_texts.iter().any(|t| t == DEMOS_SECOND_LINE));
+        assert!(!default_texts.iter().any(|t| t == DEMOS_BUTTON_LABEL));
+        for btn in ["Open release page", "Skip this version", "Dismiss"] {
+            assert!(default_texts.iter().any(|t| t == btn), "missing {btn}");
+        }
+
+        app.update_check.prefs.show_demos_note = true;
+        let opted_in_texts = render_banner_texts(&mut app);
+        assert!(opted_in_texts
+            .iter()
+            .any(|t| t == "PointCloudCraft v9.9.9 is available"));
+        assert!(opted_in_texts.iter().any(|t| t == DEMOS_SECOND_LINE));
+        let expected_buttons = [
+            DEMOS_BUTTON_LABEL,
+            "Open release page",
+            "Skip this version",
+            "Dismiss",
+        ];
+        let positions: Vec<usize> = expected_buttons
+            .iter()
+            .map(|label| {
+                opted_in_texts
+                    .iter()
+                    .position(|t| t == label)
+                    .unwrap_or_else(|| panic!("missing button {label:?} in {opted_in_texts:?}"))
+            })
+            .collect();
+        for pair in positions.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "buttons out of order: {positions:?} in {opted_in_texts:?}"
+            );
+        }
     }
 }
