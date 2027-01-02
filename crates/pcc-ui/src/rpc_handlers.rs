@@ -694,11 +694,13 @@ impl PccApp {
         for env in envelopes {
             if env.method == "pcc.screenshot" {
                 if self.rpc_screenshot_reply.is_some() {
-                    let _ = env.reply_tx.send(json!({
+                    if let Err(err) = env.reply_tx.send(json!({
                         "jsonrpc": "2.0",
                         "id": env.id,
                         "error": { "code": -32000, "message": "Screenshot already in progress" }
-                    }));
+                    })) {
+                        eprintln!("pcc rpc: failed to send screenshot-busy reply: {err}");
+                    }
                     continue;
                 }
                 match crate::rpc_ui::extract_screenshot_path(&env.params) {
@@ -711,11 +713,13 @@ impl PccApp {
                         ctx.request_repaint();
                     }
                     Err(msg) => {
-                        let _ = env.reply_tx.send(json!({
+                        if let Err(err) = env.reply_tx.send(json!({
                             "jsonrpc": "2.0",
                             "id": env.id,
                             "error": { "code": -32602, "message": msg }
-                        }));
+                        })) {
+                            eprintln!("pcc rpc: failed to send screenshot error reply: {err}");
+                        }
                     }
                 }
                 continue;
@@ -726,12 +730,16 @@ impl PccApp {
             }
             if env.method == "pcc.ui" {
                 if let Some(resp) = self.handle_rpc_ui(env.id, &env.params, Some(ctx)) {
-                    let _ = env.reply_tx.send(resp);
+                    if let Err(err) = env.reply_tx.send(resp) {
+                        eprintln!("pcc rpc: failed to send UI reply: {err}");
+                    }
                 }
                 continue;
             }
             if let Some(resp) = self.handle_control_rpc(env.id, &env.method, &env.params) {
-                let _ = env.reply_tx.send(resp);
+                if let Err(err) = env.reply_tx.send(resp) {
+                    eprintln!("pcc rpc: failed to send control reply: {err}");
+                }
             }
         }
     }

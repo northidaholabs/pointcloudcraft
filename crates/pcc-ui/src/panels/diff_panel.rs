@@ -92,13 +92,16 @@ impl PccApp {
             return;
         }
         let span = (self.survey.diff.params.tolerance * 3.0).max(1e-4);
-        let _ = self.activate_scalar_field_display(
+        if let Err(err) = self.activate_scalar_field_display(
             "diff_delta",
             Some(ScalarColormap::Diverging),
             Some((-span, span)),
             true,
             false,
-        );
+        ) {
+            self.status_msg = format!("Failed to display diff scalar field: {err}");
+            return;
+        }
         self.survey.diff.color_overlay_active = true;
     }
 
@@ -409,7 +412,9 @@ impl PccApp {
                 let p = rfd::FileDialog::new()
                     .add_filter("Point Cloud or LandXML", &["las", "laz", "xml"])
                     .pick_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if export_csv && self.survey.diff.save_csv_rx.is_none() {
@@ -420,7 +425,9 @@ impl PccApp {
                     .set_file_name("diff_report.csv")
                     .add_filter("CSV", &["csv"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if export_json && self.survey.diff.save_json_rx.is_none() {
@@ -431,7 +438,9 @@ impl PccApp {
                     .set_file_name("diff_report.json")
                     .add_filter("JSON", &["json"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
     }

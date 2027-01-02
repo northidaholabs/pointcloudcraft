@@ -78,8 +78,10 @@ where
                 }
             };
             if !acquired {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-                let _ = writeln!(
+                if let Err(err) = stream.set_write_timeout(Some(Duration::from_millis(50))) {
+                    eprintln!("pcc control: set_write_timeout failed: {err}");
+                }
+                if let Err(err) = writeln!(
                     stream,
                     "{}",
                     json!({
@@ -87,9 +89,17 @@ where
                         "id": null,
                         "error": { "code": -32002, "message": "Control server busy" }
                     })
-                );
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
+                ) {
+                    eprintln!("pcc control: write busy response failed: {err}");
+                }
+                if let Err(err) = stream.flush() {
+                    eprintln!("pcc control: flush busy response failed: {err}");
+                }
+                if let Err(err) = stream.shutdown(std::net::Shutdown::Write) {
+                    if err.kind() != std::io::ErrorKind::NotConnected {
+                        eprintln!("pcc control: shutdown busy stream failed: {err}");
+                    }
+                }
                 drop(stream);
                 continue;
             }
@@ -99,8 +109,12 @@ where
             let token = token.clone();
             std::thread::spawn(move || {
                 let _guard = guard;
-                let _ = stream.set_read_timeout(Some(read_timeout));
-                let _ = stream.set_write_timeout(Some(CONTROL_HANDLER_TIMEOUT));
+                if let Err(err) = stream.set_read_timeout(Some(read_timeout)) {
+                    eprintln!("pcc control: set_read_timeout failed: {err}");
+                }
+                if let Err(err) = stream.set_write_timeout(Some(CONTROL_HANDLER_TIMEOUT)) {
+                    eprintln!("pcc control: set_write_timeout failed: {err}");
+                }
                 let Ok(mut writer) = stream.try_clone() else {
                     return;
                 };
@@ -136,9 +150,17 @@ where
                         }
                         Err(err_resp) => err_resp,
                     };
-                    let _ = writeln!(writer, "{}", resp);
-                    let _ = writer.flush();
-                    let _ = writer.shutdown(std::net::Shutdown::Write);
+                    if let Err(err) = writeln!(writer, "{}", resp) {
+                        eprintln!("pcc control: write response failed: {err}");
+                    }
+                    if let Err(err) = writer.flush() {
+                        eprintln!("pcc control: flush response failed: {err}");
+                    }
+                    if let Err(err) = writer.shutdown(std::net::Shutdown::Write) {
+                        if err.kind() != std::io::ErrorKind::NotConnected {
+                            eprintln!("pcc control: shutdown writer failed: {err}");
+                        }
+                    }
                 }
             });
         }
