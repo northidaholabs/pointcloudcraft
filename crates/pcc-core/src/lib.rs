@@ -11,6 +11,8 @@ pub mod bev;
 pub mod bev_features;
 pub mod bug_redact;
 pub mod bug_report;
+pub mod camera_mp4;
+pub mod camera_path;
 pub mod clearance;
 mod clearance_io;
 pub mod cloud;
@@ -127,6 +129,17 @@ pub use bug_report::{
     BugComponent, BugEnvironment, BugRedactionSummary, BugReportInput, BugReportPayload,
     BugSeverity, BugSource, BugSubmissionReceipt, BUG_REPORT_SCHEMA_V1, DEFAULT_BUG_REPORT_URL,
     ENV_BUG_REPORT_URL, GITHUB_NEW_ISSUE_URL,
+};
+pub use camera_mp4::{
+    resolve_ffmpeg_bin, validate_flythrough_video_params, validate_mp4_export_path, Mp4FrameWriter,
+    DEFAULT_FLYTHROUGH_CRF, DEFAULT_FLYTHROUGH_FPS, DEFAULT_FLYTHROUGH_HEIGHT,
+    DEFAULT_FLYTHROUGH_WIDTH, ENV_FFMPEG_BIN,
+};
+pub use camera_path::{
+    apply_leg_durations, keyframes_from_viewpoints, parse_camera_schedule_text, parse_vec3_f64,
+    sample_camera_path, sample_flythrough_frame_times, validate_camera_pose, validate_viewpoint,
+    CameraInterpolation, CameraPathKeyframe, CameraViewpoint, DEFAULT_VIEWPOINT_DURATION_S,
+    MAX_VIEWPOINTS,
 };
 pub use clearance::{
     analyze_clearance, clearance_to_qa_flags, ClearanceFinding, ClearanceMode, ClearanceParams,

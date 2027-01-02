@@ -211,6 +211,16 @@ pub fn send_control_request(port: u16, method: &str, params: Value) -> Result<Va
     send_control_request_with_token(port, &token, method, params)
 }
 
+pub const CONTROL_CLIENT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const CONTROL_CLIENT_LONG_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub fn control_client_read_timeout(canonical_method: &str) -> Duration {
+    match canonical_method {
+        "pcc.play_camera_path" | "pcc.export_flythrough" => CONTROL_CLIENT_LONG_TIMEOUT,
+        _ => CONTROL_CLIENT_DEFAULT_TIMEOUT,
+    }
+}
+
 /// Send an authenticated JSON-RPC 2.0 request using an explicit session token.
 pub fn send_control_request_with_token(
     port: u16,
@@ -226,7 +236,7 @@ pub fn send_control_request_with_token(
             port, e
         ))
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_read_timeout(Some(control_client_read_timeout(&canonical_method)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let req = json!({

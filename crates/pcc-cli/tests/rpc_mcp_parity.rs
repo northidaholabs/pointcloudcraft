@@ -473,6 +473,7 @@ fn all_ui_rpcs_have_cli_mcp_wrappers_and_valid_schemas() {
         ("pcc_export_raster", &["export", "geotiff"][..]),
         ("pcc_export_sim", &["export", "out_dir"][..]),
         ("pcc_export_survey", &["export", "receipt.json"][..]),
+        ("pcc_export_flythrough", &["export", ".mp4"][..]),
     ] {
         let desc = live_tools[name]["description"]
             .as_str()
@@ -485,4 +486,29 @@ fn all_ui_rpcs_have_cli_mcp_wrappers_and_valid_schemas() {
             );
         }
     }
+
+    for cam_tool in [
+        "pcc_get_camera",
+        "pcc_set_camera",
+        "pcc_list_viewpoints",
+        "pcc_add_viewpoint",
+        "pcc_update_viewpoint",
+        "pcc_delete_viewpoint",
+        "pcc_play_camera_path",
+        "pcc_stop_camera_path",
+        "pcc_export_flythrough",
+    ] {
+        assert!(
+            live_tools.contains_key(cam_tool),
+            "missing required camera/flythrough MCP tool {cam_tool}"
+        );
+    }
+    let del_vp_desc = live_tools["pcc_delete_viewpoint"]["description"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        del_vp_desc.contains("destructive") && del_vp_desc.contains("delete"),
+        "pcc_delete_viewpoint must clearly describe destructive delete behavior: {del_vp_desc}"
+    );
 }

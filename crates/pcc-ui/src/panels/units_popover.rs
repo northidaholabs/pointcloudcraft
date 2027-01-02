@@ -169,6 +169,7 @@ impl PccApp {
             unit_override: self.units.unit_override,
             export_unit: self.units.export_unit,
             crs_label_override: self.units.crs_label_override.clone(),
+            viewpoints: self.camera_path.viewpoints.clone(),
         };
         let body = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
         pcc_core::write_file_atomic(path, body.as_bytes())

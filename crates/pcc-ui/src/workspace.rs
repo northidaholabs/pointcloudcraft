@@ -113,6 +113,8 @@ pub(crate) struct WorkspaceState {
     pub(crate) export_unit: Option<pcc_core::LinearUnit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) crs_label_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) viewpoints: Vec<pcc_core::CameraViewpoint>,
 }
 
 impl PccApp {
@@ -728,6 +730,10 @@ impl PccApp {
         }
         let validated_custom_layers =
             crate::panels::draft_controls::validate_custom_layers(&ws.custom_layers)?;
+        for vp in &ws.viewpoints {
+            pcc_core::validate_viewpoint(vp)
+                .map_err(|e| format!("Invalid workspace viewpoint {}: {e}", vp.id))?;
+        }
         // Loading a workspace replaces the session cleanly; clear undo/redo so undo never
         // produces a mixed camera/polyline state or applies stale fence point indices,
         // and invalidate in-flight tile appends.
@@ -738,6 +744,9 @@ impl PccApp {
         self.camera.distance = ws.camera_distance.clamp(1.0, 20_000.0);
         self.camera.yaw = ws.camera_yaw;
         self.camera.pitch = ws.camera_pitch.clamp(-1.52, 1.52);
+        self.stop_camera_path_internal();
+        self.camera_path.viewpoints = ws.viewpoints.clone();
+        self.camera_path.bump_viewpoint_seq_from_loaded();
         self.class_mask = ws.class_mask;
         self.sync_gcp_class_mask();
         self.show_grid = ws.show_grid;
@@ -815,6 +824,7 @@ mod tests {
             unit_override: None,
             export_unit: None,
             crs_label_override: None,
+            viewpoints: Vec::new(),
         };
         assert!(app.apply_workspace_state(ws_bad_layer).is_err());
 
@@ -840,6 +850,7 @@ mod tests {
             unit_override: None,
             export_unit: None,
             crs_label_override: None,
+            viewpoints: Vec::new(),
         };
         assert!(app.apply_workspace_state(ws_short_verts).is_err());
 
@@ -873,6 +884,7 @@ mod tests {
             unit_override: None,
             export_unit: None,
             crs_label_override: None,
+            viewpoints: Vec::new(),
         };
         assert!(app.apply_workspace_state(ws_bad_qa_layer).is_err());
     }
@@ -1205,6 +1217,7 @@ mod tests {
             unit_override: None,
             export_unit: None,
             crs_label_override: None,
+            viewpoints: Vec::new(),
         };
         app.apply_workspace_state(ws).unwrap();
         // Undo immediately after workspace load must be a no-op (never leaves mixed camera/draft state).
@@ -1275,6 +1288,7 @@ mod tests {
             unit_override: None,
             export_unit: None,
             crs_label_override: None,
+            viewpoints: Vec::new(),
         };
         assert!(app2.apply_workspace_state(ws_bad).is_err());
     }
@@ -1296,11 +1310,37 @@ mod tests {
         }"#;
         let ws: WorkspaceState = serde_json::from_str(legacy_json).unwrap();
         assert!(ws.custom_layers.is_empty());
+        assert!(ws.viewpoints.is_empty());
         let mut app = test_app(false);
         app.custom_layers = vec!["OLD".into()];
         app.draft_closed = true;
         app.apply_workspace_state(ws).unwrap();
         assert!(app.custom_layers.is_empty());
         assert!(!app.draft_closed);
+    }
+
+    #[test]
+    fn workspace_viewpoints_roundtrip_and_validate() {
+        let mut app = test_app(false);
+        let vp = pcc_core::CameraViewpoint {
+            id: "vp-7".into(),
+            name: "Culvert".into(),
+            eye: [12.0, -18.0, 8.0],
+            target: [0.0, 0.0, 1.0],
+            up: Some([0.0, 0.0, 1.0]),
+            fov_y_deg: 46.0,
+            orthographic: false,
+            duration_s: 2.5,
+        };
+        app.camera_path.viewpoints.push(vp.clone());
+        let ws_path =
+            std::env::temp_dir().join(format!("pcc_vp_ws_{}.pcc.json", std::process::id()));
+        app.save_workspace_to_path(&ws_path).expect("save ws");
+
+        let mut app2 = test_app(false);
+        app2.load_workspace_from_path(&ws_path).expect("load ws");
+        drop(std::fs::remove_file(&ws_path));
+        assert_eq!(app2.camera_path.viewpoints, vec![vp]);
+        assert!(app2.camera_path.next_viewpoint_seq >= 8);
     }
 }

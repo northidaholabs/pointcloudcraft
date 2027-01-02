@@ -15,6 +15,14 @@ pub(crate) const CONTROL_PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(2
 /// always delivers a single clean timeout reply instead of racing with the TCP thread.
 pub(crate) const RPC_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(9);
 pub(crate) const CONTROL_HANDLER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONTROL_LONG_HANDLER_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(crate) fn handler_timeout_for_method(method: &str) -> Duration {
+    match method {
+        "pcc.play_camera_path" | "pcc.export_flythrough" => CONTROL_LONG_HANDLER_TIMEOUT,
+        _ => CONTROL_HANDLER_TIMEOUT,
+    }
+}
 
 pub(crate) struct ControlEnvelope {
     pub(crate) id: Value,
@@ -112,6 +120,7 @@ where
                     }
                     let resp = match parse_control_line(&line, &token) {
                         Ok((id, method, params)) => {
+                            let handler_timeout = handler_timeout_for_method(&method);
                             let (rtx, rrx) = mpsc::channel();
                             if tx
                                 .send(ControlEnvelope {
@@ -126,7 +135,7 @@ where
                                 return;
                             }
                             wake();
-                            rrx.recv_timeout(CONTROL_HANDLER_TIMEOUT).unwrap_or_else(|_| {
+                            rrx.recv_timeout(handler_timeout).unwrap_or_else(|_| {
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,

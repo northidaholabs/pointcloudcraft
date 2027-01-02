@@ -510,6 +510,7 @@ impl PccApp {
             || self.external_agent_activity.is_some()
             || self.rpc_screenshot_reply.is_some()
             || self.screenshot_out.is_some()
+            || self.camera_path.has_bg_work()
             || self.update_check.has_bg_work()
     }
 
@@ -555,7 +556,9 @@ impl PccApp {
     /// Idle-friendly repainting: keep polling only when background workers or screenshot
     /// capture are active; otherwise sleep at 0% GPU until the next user event.
     pub(crate) fn schedule_idle_repaint(&self, ctx: &egui::Context) {
-        if self.has_background_work() {
+        if self.camera_path.is_playing() {
+            ctx.request_repaint();
+        } else if self.has_background_work() {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if let Some(t) = self.last_camera_interaction {
             let elapsed = Instant::now().saturating_duration_since(t);

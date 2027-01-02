@@ -15,6 +15,7 @@ mod profile;
 mod profile_dxf;
 mod profile_rpc;
 mod rpc_actions;
+mod rpc_camera;
 mod rpc_export;
 mod rpc_gcp;
 mod rpc_handlers;
@@ -64,6 +65,7 @@ struct PccApp {
     pending_lines_upload: Option<Arc<[LineVertexGpu]>>,
     startup_load_pending: bool,
     camera: OrbitCamera,
+    camera_path: rpc_camera::CameraPathState,
     color_mode: ColorMode,
     highlight_class: Option<u8>,
     class_mask: u32,
@@ -254,6 +256,7 @@ impl PccApp {
             pending_lines_upload,
             startup_load_pending: has_initial,
             camera,
+            camera_path: Default::default(),
             color_mode: ColorMode::Rgb,
             highlight_class: None,
             class_mask: u32::MAX,
@@ -384,6 +387,8 @@ impl PccApp {
             update_check: update_bridge::UpdateCheckState::from_runtime(offline, screenshot_mode),
         };
         app.init_startup_lines(has_initial);
+        app.camera_path
+            .attach_render_state(cc.wgpu_render_state.clone());
         app.local_adapt.detected_launcher = pcc_core::detect_local_engine_launcher();
         app.refresh_inventory();
         app.maybe_start_update_check(cc.egui_ctx.clone());
@@ -428,6 +433,7 @@ impl eframe::App for PccApp {
         self.poll_x9_scanner();
         self.poll_survey_engineering();
         self.poll_update_check();
+        self.poll_camera_path(ctx);
         self.poll_control_requests(ctx);
 
         let (dropped, hovering_files) =
@@ -607,6 +613,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         pending_lines_upload: None,
         startup_load_pending: startup_pending,
         camera: OrbitCamera::default(),
+        camera_path: Default::default(),
         color_mode: ColorMode::Rgb,
         highlight_class: None,
         class_mask: u32::MAX,
