@@ -1,0 +1,60 @@
+name: Retry macOS CI Capacity Cancellation
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry-macos-capacity:
+    if: >-
+      github.event.workflow_run.conclusion == 'cancelled' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Evaluate macOS runner acquisition failure and rerun if bounded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" > /tmp/ci_jobs.json
+          python3 - <<'PY'
+          import json, subprocess, os
+          repo = os.environ["REPO"]
+          jobs = json.load(open("/tmp/ci_jobs.json", encoding="utf-8")).get("jobs", [])
+          anns = []
+          for job in jobs:
+              if "macos" in str(job.get("name", "")).lower() and job.get("conclusion") == "cancelled":
+                  jid = job["id"]
+                  out = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/check-runs/{jid}/annotations"],
+                      text=True,
+                  )
+                  for item in json.loads(out):
+                      item["job_id"] = jid
+                      anns.append(item)
+          with open("/tmp/ci_annotations.json", "w", encoding="utf-8") as f:
+              json.dump(anns, f)
+          PY
+          DECISION="$(python3 scripts/macos_runner_retry.py \
+            --run-attempt "${RUN_ATTEMPT}" \
+            --max-attempts 3 \
+            --jobs-json /tmp/ci_jobs.json \
+            --annotations-json /tmp/ci_annotations.json)"
+          echo "Decision: ${DECISION}"
+          SHOULD_RERUN="$(python3 -c 'import json,sys; print("true" if json.loads(sys.argv[1])["rerun"] else "false")' "${DECISION}")"
+          if [ "${SHOULD_RERUN}" = "true" ]; then
+            gh run rerun "${RUN_ID}" --repo "${REPO}" --failed
+          else
+            echo "Skipping automatic rerun."
+          fi
