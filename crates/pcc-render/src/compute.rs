@@ -656,7 +656,11 @@ impl ComputeRasterizer {
                         fb_height: fb_h,
                         point_size: draw_point_size,
                     };
-                    queue.write_buffer(&qchunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
+                    queue.write_buffer(
+                        &qchunk.meta_buffer,
+                        qchunk.meta_offset,
+                        bytemuck::bytes_of(&cm),
+                    );
                     dpass.set_bind_group(1, &qchunk.storage_bg, &[]);
                     dpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);
                 }

@@ -73,6 +73,7 @@ impl PccApp {
             rx,
             expected_points: 0,
             streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
             received_header: false,
             lens_picked: false,
             copc_node_count: None,

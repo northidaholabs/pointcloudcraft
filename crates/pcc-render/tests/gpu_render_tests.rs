@@ -2306,3 +2306,156 @@ fn set_scalar_aux_validation_and_lod_rebuild_generation() {
         .is_ok());
     assert!(renderer.has_scalar_aux());
 }
+
+#[test]
+fn quantized_12b_slab_packing_saves_40pct_and_preserves_parity_and_scalars() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let (pts, bmin, bmax) = build_flat_scalar_grid(64, 64);
+    let grad_aux: Vec<u32> = pts
+        .iter()
+        .map(|p| ((p.pos[0] + 10.0) / 20.0).clamp(0.0, 1.0).to_bits())
+        .collect();
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(bmin, bmax);
+    cam.set_top_ortho_view();
+    let index = pcc_core::build_spatial_index(&pts, 512);
+    assert!(
+        index.chunks.len() >= 4,
+        "expected multiple spatial chunks to test non-zero slab offsets"
+    );
+
+    let rgb_params = |use_compute: bool| RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 4.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: use_compute,
+        z_min: -2.0,
+        z_max: 2.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        scalar_min: 0.0,
+        scalar_max: 1.0,
+        scalar_colormap: ScalarColormap::Grayscale,
+        hide_sor_outliers: false,
+        ortho_edl_scale: cam.ortho_edl_scale(),
+        slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
+    };
+
+    let mut r20 = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r20.upload_spatial_chunks(&device, &pts, &index);
+    let vram_20 = r20.metrics().vram_bytes;
+    let mut e20 = device.create_command_encoder(&Default::default());
+    r20.render_offscreen(&device, &queue, &mut e20, &rgb_params(false));
+    queue.submit(Some(e20.finish()));
+    let (_, _, px20) = r20.readback_offscreen_rgba(&device, &queue).unwrap();
+
+    let mut r12 = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r12.upload_spatial_quantized_chunks_with_queue(&device, &queue, &pts, &index);
+    let vram_12 = r12.metrics().vram_bytes;
+    assert_eq!(
+        vram_12,
+        (pts.len() * 12) as u64,
+        "12B slab-packed VRAM ({vram_12}) must equal exactly pts * 12"
+    );
+    assert!(
+        vram_12 * 10 <= vram_20 * 6 + 1024,
+        "12B VRAM ({vram_12}) must save ~40% vs 20B ({vram_20})"
+    );
+
+    let check_iou =
+        |label: &str, r: &mut PointCloudRenderer, d: &wgpu::Device, q: &wgpu::Queue, cs: bool| {
+            let mut enc = d.create_command_encoder(&Default::default());
+            r.render_offscreen(d, q, &mut enc, &rgb_params(cs));
+            q.submit(Some(enc.finish()));
+            let (_, _, px12) = r.readback_offscreen_rgba(d, q).unwrap();
+            let fg = |p: &[u8]| !is_bg_pixel(p);
+            let mut both = 0usize;
+            let mut union = 0usize;
+            for (a, b) in px20.as_chunks::<4>().0.iter().zip(px12.as_chunks::<4>().0) {
+                let fa = fg(a);
+                let fb = fg(b);
+                if fa && fb {
+                    both += 1;
+                }
+                if fa || fb {
+                    union += 1;
+                }
+            }
+            assert!(union > 500, "{label}: expected >500 lit pixels");
+            let iou = both as f64 / union as f64;
+            assert!(iou > 0.95, "{label}: IoU {iou:.4} must exceed 0.95");
+        };
+
+    check_iou("12B slab hw", &mut r12, &device, &queue, false);
+    check_iou("12B slab compute32", &mut r12, &device, &queue, true);
+
+    r12.set_scalar_aux(&device, &grad_aux, Some(&index))
+        .unwrap();
+    let assert_monotonic =
+        |label: &str, r: &mut PointCloudRenderer, d: &wgpu::Device, q: &wgpu::Queue, cs: bool| {
+            let p = scalar_test_params(
+                &cam,
+                cs,
+                ColorMode::ScalarField,
+                0.0,
+                1.0,
+                ScalarColormap::Grayscale,
+            );
+            let mut enc = d.create_command_encoder(&Default::default());
+            r.render_offscreen(d, q, &mut enc, &p);
+            q.submit(Some(enc.finish()));
+            let (w, h, rgba) = r.readback_offscreen_rgba(d, q).unwrap();
+            let mut sums = [0f64; 4];
+            let mut counts = [0usize; 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let px = &rgba[off..off + 4];
+                    if is_bg_pixel(px) {
+                        continue;
+                    }
+                    let band = ((x * 4) / w).min(3) as usize;
+                    sums[band] += px[0] as f64;
+                    counts[band] += 1;
+                }
+            }
+            let means: Vec<f64> = (0..4)
+                .map(|b| {
+                    assert!(counts[b] > 10, "{label}: band {b} empty");
+                    sums[b] / counts[b] as f64
+                })
+                .collect();
+            assert!(
+                means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
+                "{label}: expected monotonic scalar luminance across slab offsets, got {means:?}"
+            );
+        };
+    assert_monotonic("12B slab scalar hw", &mut r12, &device, &queue, false);
+    assert_monotonic("12B slab scalar compute32", &mut r12, &device, &queue, true);
+
+    if let Some((dev64, queue64)) = create_headless_device_u64() {
+        let mut r64 = PointCloudRenderer::new(&dev64, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r64.upload_spatial_quantized_chunks_with_queue(&dev64, &queue64, &pts, &index);
+        check_iou("12B slab compute64", &mut r64, &dev64, &queue64, true);
+        assert!(r64.used_u64_compute_last_frame());
+        r64.set_scalar_aux(&dev64, &grad_aux, Some(&index)).unwrap();
+        assert_monotonic(
+            "12B slab scalar compute64",
+            &mut r64,
+            &dev64,
+            &queue64,
+            true,
+        );
+    }
+}

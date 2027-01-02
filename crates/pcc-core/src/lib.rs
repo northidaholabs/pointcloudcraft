@@ -340,8 +340,8 @@ pub use sor::{
 };
 pub use spatial_index::{
     build_spatial_index, materialize_chunk_points, pick_nearest_point_indexed,
-    quantize_chunk_points, CloudPointGpu16, SpatialChunkMeta, SpatialIndex,
-    DEFAULT_SPATIAL_CHUNK_PTS, MAX_QUANTIZED_CHUNK_SPAN,
+    quantize_chunk_points, quantize_chunk_points_12, CloudPointGpu12, CloudPointGpu16,
+    SpatialChunkMeta, SpatialIndex, DEFAULT_SPATIAL_CHUNK_PTS, MAX_QUANTIZED_CHUNK_SPAN,
 };
 pub use subsample::{
     point_cloud_from_subsample_points, subsample_point_cloud, SubsampleMethod, SubsamplePoint,

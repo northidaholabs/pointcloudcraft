@@ -437,7 +437,11 @@ impl ComputeRasterizerU64 {
                         fb_height: fb_h,
                         point_size: draw_point_size,
                     };
-                    queue.write_buffer(&qchunk.meta_buffer, 0, bytemuck::bytes_of(&cm));
+                    queue.write_buffer(
+                        &qchunk.meta_buffer,
+                        qchunk.meta_offset,
+                        bytemuck::bytes_of(&cm),
+                    );
                     if let Some(bg) = &qchunk.storage_u64_bg {
                         rpass.set_bind_group(1, bg, &[]);
                         rpass.dispatch_workgroups(draw_count.div_ceil(256), 1, 1);

@@ -42,7 +42,7 @@ pub(crate) fn build_native_options() -> eframe::NativeOptions {
                     max_texture_dimension_2d: 8192,
                     ..base_limits
                 },
-                memory_hints: wgpu::MemoryHints::default(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             }
         }),
         ..Default::default()

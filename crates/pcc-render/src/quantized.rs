@@ -1,10 +1,10 @@
-//! 16-byte quantized spatial chunk renderer (`CloudPointGpu16` for chunks with span `<= 64 m`).
+//! 12-byte quantized spatial chunk renderer (`CloudPointGpu12` packed in shared GPU slabs
+//! for chunks with span `<= 64 m`).
 
 use crate::scalar_aux::{build_q16_chunk_bg, build_q16_cs_bg};
-use crate::types::{ChunkAuxSource, ChunkMetaGpu};
+use crate::types::ChunkAuxSource;
 use bytemuck::{Pod, Zeroable};
-use pcc_core::{quantize_chunk_points, CloudPointGpu};
-use wgpu::util::DeviceExt;
+use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -14,9 +14,12 @@ pub(crate) struct ChunkQ16UniformGpu {
 }
 
 pub(crate) struct QuantizedChunkVbo {
-    pub(crate) buffer: wgpu::Buffer,
-    pub(crate) meta_buffer: wgpu::Buffer,
-    pub(crate) uniform_buffer: wgpu::Buffer,
+    pub(crate) buffer: Arc<wgpu::Buffer>,
+    pub(crate) byte_offset: u64,
+    pub(crate) meta_buffer: Arc<wgpu::Buffer>,
+    pub(crate) meta_offset: u64,
+    pub(crate) uniform_buffer: Arc<wgpu::Buffer>,
+    pub(crate) uniform_offset: u64,
     pub(crate) aux_buffer: Option<wgpu::Buffer>,
     pub(crate) aux_byte_len: u64,
     pub(crate) uniform_bind_group: wgpu::BindGroup,
@@ -25,6 +28,24 @@ pub(crate) struct QuantizedChunkVbo {
     pub(crate) aux_source: ChunkAuxSource,
     pub(crate) count: u32,
     pub(crate) byte_len: u64,
+    pub(crate) aabb_min: [f32; 3],
+    pub(crate) aabb_max: [f32; 3],
+    pub(crate) class_bits: u32,
+    pub(crate) has_non_sor: bool,
+    pub(crate) spacing_est: f32,
+    pub(crate) is_shuffled: bool,
+}
+
+pub(crate) struct QuantizedSlabChunkSpec {
+    pub(crate) buffer: Arc<wgpu::Buffer>,
+    pub(crate) byte_offset: u64,
+    pub(crate) byte_len: u64,
+    pub(crate) meta_buffer: Arc<wgpu::Buffer>,
+    pub(crate) meta_offset: u64,
+    pub(crate) uniform_buffer: Arc<wgpu::Buffer>,
+    pub(crate) uniform_offset: u64,
+    pub(crate) aux_source: ChunkAuxSource,
+    pub(crate) count: u32,
     pub(crate) aabb_min: [f32; 3],
     pub(crate) aabb_max: [f32; 3],
     pub(crate) class_bits: u32,
@@ -87,25 +108,13 @@ impl QuantizedPipelines {
             push_constant_ranges: &[],
         });
         let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<pcc_core::CloudPointGpu16>() as u64,
+            array_stride: std::mem::size_of::<pcc_core::CloudPointGpu12>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Uint16x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Unorm8x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Uint32,
-                },
-            ],
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Uint32x3,
+            }],
         };
         let make = |label: &str, fs_entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -150,77 +159,35 @@ impl QuantizedPipelines {
         }
     }
 
-    /// Try uploading `slice` as a 16-byte quantized VBO (returns `None` if span `> 64 m`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_build_chunk(
+    /// Assemble a quantized chunk descriptor referencing shared vertex, uniform, and meta slabs.
+    pub(crate) fn build_slab_chunk(
         &self,
         device: &wgpu::Device,
         label: &str,
-        slice: &[CloudPointGpu],
-        spacing_est: f32,
-        is_shuffled: bool,
-        aux_source: ChunkAuxSource,
+        spec: QuantizedSlabChunkSpec,
         dummy_aux_buffer: &wgpu::Buffer,
         cs32_q16_bgl: &wgpu::BindGroupLayout,
         cs64_q16_bgl: Option<&wgpu::BindGroupLayout>,
-    ) -> Option<QuantizedChunkVbo> {
-        let mut aabb_min = [f32::INFINITY; 3];
-        let mut aabb_max = [f32::NEG_INFINITY; 3];
-        let mut class_bits = 0u32;
-        let mut has_non_sor = false;
-        for p in slice {
-            aabb_min[0] = aabb_min[0].min(p.pos[0]);
-            aabb_min[1] = aabb_min[1].min(p.pos[1]);
-            aabb_min[2] = aabb_min[2].min(p.pos[2]);
-            aabb_max[0] = aabb_max[0].max(p.pos[0]);
-            aabb_max[1] = aabb_max[1].max(p.pos[1]);
-            aabb_max[2] = aabb_max[2].max(p.pos[2]);
-            class_bits |= 1u32 << (p.classification().min(31) as u32);
-            if !p.is_sor_outlier() {
-                has_non_sor = true;
-            }
-        }
-        let (qpts, origin, scale) = quantize_chunk_points(slice, aabb_min, aabb_max)?;
-        let bytes = bytemuck::cast_slice(&qpts);
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytes,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-        });
-        let init_meta = ChunkMetaGpu {
-            point_count: qpts.len() as u32,
-            fb_width: 0,
-            fb_height: 0,
-            point_size: 1.0,
-        };
-        let meta_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("{label}_meta")),
-            contents: bytemuck::bytes_of(&init_meta),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let u = ChunkQ16UniformGpu {
-            origin: [origin[0], origin[1], origin[2], 0.0],
-            scale: [scale[0], scale[1], scale[2], 0.0],
-        };
-        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("{label}_u")),
-            contents: bytemuck::bytes_of(&u),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+    ) -> QuantizedChunkVbo {
         let bg = build_q16_chunk_bg(
             device,
             &self.chunk_bgl,
             &format!("{label}_bg"),
-            &ubuf,
+            &spec.uniform_buffer,
+            spec.uniform_offset,
             dummy_aux_buffer,
         );
         let storage_bg = build_q16_cs_bg(
             device,
             cs32_q16_bgl,
             &format!("{label}_cs32_bg"),
-            &buffer,
-            &meta_buffer,
-            &ubuf,
+            &spec.buffer,
+            spec.byte_offset,
+            spec.byte_len,
+            &spec.meta_buffer,
+            spec.meta_offset,
+            &spec.uniform_buffer,
+            spec.uniform_offset,
             dummy_aux_buffer,
         );
         let storage_u64_bg = cs64_q16_bgl.map(|bgl| {
@@ -228,31 +195,38 @@ impl QuantizedPipelines {
                 device,
                 bgl,
                 &format!("{label}_cs64_bg"),
-                &buffer,
-                &meta_buffer,
-                &ubuf,
+                &spec.buffer,
+                spec.byte_offset,
+                spec.byte_len,
+                &spec.meta_buffer,
+                spec.meta_offset,
+                &spec.uniform_buffer,
+                spec.uniform_offset,
                 dummy_aux_buffer,
             )
         });
-        Some(QuantizedChunkVbo {
-            buffer,
-            meta_buffer,
-            uniform_buffer: ubuf,
+        QuantizedChunkVbo {
+            buffer: spec.buffer,
+            byte_offset: spec.byte_offset,
+            meta_buffer: spec.meta_buffer,
+            meta_offset: spec.meta_offset,
+            uniform_buffer: spec.uniform_buffer,
+            uniform_offset: spec.uniform_offset,
             aux_buffer: None,
             aux_byte_len: 0,
             uniform_bind_group: bg,
             storage_bg,
             storage_u64_bg,
-            aux_source,
-            count: qpts.len() as u32,
-            byte_len: bytes.len() as u64,
-            aabb_min,
-            aabb_max,
-            class_bits,
-            has_non_sor,
-            spacing_est,
-            is_shuffled,
-        })
+            aux_source: spec.aux_source,
+            count: spec.count,
+            byte_len: spec.byte_len,
+            aabb_min: spec.aabb_min,
+            aabb_max: spec.aabb_max,
+            class_bits: spec.class_bits,
+            has_non_sor: spec.has_non_sor,
+            spacing_est: spec.spacing_est,
+            is_shuffled: spec.is_shuffled,
+        }
     }
 }
 
@@ -306,7 +280,12 @@ pub(crate) fn draw_quantized_chunks<'a>(
             continue;
         }
         pass.set_bind_group(1, &chunk.uniform_bind_group, &[]);
-        pass.set_vertex_buffer(0, chunk.buffer.slice(..));
+        pass.set_vertex_buffer(
+            0,
+            chunk
+                .buffer
+                .slice(chunk.byte_offset..chunk.byte_offset + chunk.byte_len),
+        );
         pass.draw(0..3, 0..draw_count);
     }
 }

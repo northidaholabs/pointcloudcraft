@@ -3,10 +3,11 @@
 //! Default RGB/Intensity/Elevation/ASPRS modes bind one shared 4-byte dummy buffer containing
 //! `SCALAR_NODATA_U32` (`0x7FC0_0001u32`) so default rendering incurs 0 B/pt VRAM overhead.
 
-use crate::quantized::QuantizedChunkVbo;
+use crate::quantized::{ChunkQ16UniformGpu, QuantizedChunkVbo};
 use crate::renderer::PointCloudRenderer;
-use crate::types::{ChunkAuxSource, PointVboChunk};
+use crate::types::{ChunkAuxSource, ChunkMetaGpu, PointVboChunk};
 use pcc_core::{PccError, Result, SpatialIndex, SCALAR_NODATA_U32};
+use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
 pub(crate) fn create_aux_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -82,15 +83,21 @@ pub(crate) fn build_q16_chunk_bg(
     q16_bgl: &wgpu::BindGroupLayout,
     label: &str,
     ubuf: &wgpu::Buffer,
+    uniform_offset: u64,
     aux_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
+    let u_size = NonZeroU64::new(std::mem::size_of::<ChunkQ16UniformGpu>() as u64);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout: q16_bgl,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: ubuf.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: ubuf,
+                    offset: uniform_offset,
+                    size: u_size,
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
@@ -100,30 +107,50 @@ pub(crate) fn build_q16_chunk_bg(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_q16_cs_bg(
     device: &wgpu::Device,
     cs_q16_bgl: &wgpu::BindGroupLayout,
     label: &str,
     vbo: &wgpu::Buffer,
+    byte_offset: u64,
+    byte_len: u64,
     meta: &wgpu::Buffer,
+    meta_offset: u64,
     ubuf: &wgpu::Buffer,
+    uniform_offset: u64,
     aux_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
+    let u_size = NonZeroU64::new(std::mem::size_of::<ChunkQ16UniformGpu>() as u64);
+    let m_size = NonZeroU64::new(std::mem::size_of::<ChunkMetaGpu>() as u64);
+    let v_size = NonZeroU64::new(byte_len);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout: cs_q16_bgl,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: vbo.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: vbo,
+                    offset: byte_offset,
+                    size: v_size,
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: meta.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: meta,
+                    offset: meta_offset,
+                    size: m_size,
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: ubuf.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: ubuf,
+                    offset: uniform_offset,
+                    size: u_size,
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -299,6 +326,7 @@ fn rebind_q16_chunk_aux(
         q16_bgl,
         &format!("{label}_bg"),
         &chunk.uniform_buffer,
+        chunk.uniform_offset,
         active,
     );
     chunk.storage_bg = build_q16_cs_bg(
@@ -306,8 +334,12 @@ fn rebind_q16_chunk_aux(
         cs32_q16_bgl,
         &format!("{label}_cs32_bg"),
         &chunk.buffer,
+        chunk.byte_offset,
+        chunk.byte_len,
         &chunk.meta_buffer,
+        chunk.meta_offset,
         &chunk.uniform_buffer,
+        chunk.uniform_offset,
         active,
     );
     chunk.storage_u64_bg = cs64_q16_bgl.map(|bgl| {
@@ -316,8 +348,12 @@ fn rebind_q16_chunk_aux(
             bgl,
             &format!("{label}_cs64_bg"),
             &chunk.buffer,
+            chunk.byte_offset,
+            chunk.byte_len,
             &chunk.meta_buffer,
+            chunk.meta_offset,
             &chunk.uniform_buffer,
+            chunk.uniform_offset,
             active,
         )
     });
