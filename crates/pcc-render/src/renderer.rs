@@ -55,6 +55,7 @@ pub struct PointCloudRenderer {
     pub(crate) points_revision: u64,
     pub(crate) lines_revision: u64,
     pub(crate) last_render_key: Option<RenderCacheKey>,
+    pub(crate) frame_reuse: bool,
     pub(crate) last_composited_lines_rev: Option<u64>,
     pub(crate) last_composited_points_key: Option<RenderCacheKey>,
     pub(crate) point_pass_count: u64,
@@ -363,6 +364,7 @@ impl PointCloudRenderer {
             points_revision: 0,
             lines_revision: 0,
             last_render_key: None,
+            frame_reuse: true,
             last_composited_lines_rev: None,
             last_composited_points_key: None,
             point_pass_count: 0,
@@ -512,7 +514,7 @@ impl PointCloudRenderer {
         queue.write_buffer(&self.blit_uniform_buffer, 0, bytemuck::bytes_of(&blit_u));
 
         let cache_key = RenderCacheKey::new(params, self.points_revision);
-        let points_dirty = self.last_render_key.as_ref() != Some(&cache_key);
+        let points_dirty = !self.frame_reuse || self.last_render_key.as_ref() != Some(&cache_key);
         let lines_dirty = points_dirty
             || self.last_composited_lines_rev != Some(self.lines_revision)
             || self.last_composited_points_key.as_ref() != Some(&cache_key);

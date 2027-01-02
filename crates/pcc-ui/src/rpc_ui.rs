@@ -215,6 +215,41 @@ impl PccApp {
             Ok(v) => v,
             Err(m) => return err(-32602, &m),
         };
+        let parsed_frame_reuse = match parse_opt_bool("frame_reuse") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        let parsed_adaptive_lod = match parse_opt_bool("adaptive_lod") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        let parsed_fast_orbit_lod = match parse_opt_bool("fast_orbit_lod") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        let parsed_compute_raster = match parse_opt_bool("compute_raster") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        let parsed_drag_res_scale = match parse_opt_bool("drag_res_scale") {
+            Ok(v) => v,
+            Err(m) => return err(-32602, &m),
+        };
+        let parsed_present_mode = match params.get("present_mode") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                match crate::render_settings::PresentModeSetting::from_str_loose(s) {
+                    Some(m) => Some(m),
+                    None => {
+                        return err(
+                            -32602,
+                            "Invalid present_mode (expected auto_vsync|auto_no_vsync|fifo|mailbox|immediate)",
+                        );
+                    }
+                }
+            }
+            Some(_) => return err(-32602, "Invalid present_mode: expected string"),
+        };
 
         // Phase 2: Apply all validated transitions atomically.
         let mut lines_dirty = false;
@@ -267,6 +302,27 @@ impl PccApp {
             self.class_mask ^= bits;
             self.sync_gcp_class_mask();
         }
+        if let Some(v) = parsed_frame_reuse {
+            self.render_prefs.frame_reuse = v;
+        }
+        if let Some(v) = parsed_adaptive_lod {
+            self.spatial.sse_lod_enabled = v;
+            if v {
+                self.schedule_spatial_index_build();
+            }
+        }
+        if let Some(v) = parsed_fast_orbit_lod {
+            self.fast_orbit_lod = v;
+        }
+        if let Some(v) = parsed_compute_raster {
+            self.compute_raster = v;
+        }
+        if let Some(v) = parsed_drag_res_scale {
+            self.drag_res_scale = v;
+        }
+        if let Some(mode) = parsed_present_mode {
+            self.render_prefs.set_configured_present_mode(mode);
+        }
         if let Some([w, h]) = parsed_window_size {
             self.window_size = [w, h];
             if let Some(egui_ctx) = ctx {
@@ -300,6 +356,14 @@ impl PccApp {
             "class_mask": self.class_mask,
             "qa_counts": { "pending": pending, "accepted": accepted, "rejected": rejected },
             "window_size": self.window_size,
+            "frame_reuse": self.render_prefs.frame_reuse,
+            "adaptive_lod": self.spatial.sse_lod_enabled,
+            "fast_orbit_lod": self.fast_orbit_lod,
+            "compute_raster": self.compute_raster,
+            "drag_res_scale": self.drag_res_scale,
+            "present_mode": self.render_prefs.active_present_mode.as_str(),
+            "configured_present_mode": self.render_prefs.configured_present_mode.as_str(),
+            "present_mode_restart_required": self.render_prefs.restart_required(),
         }))
     }
 
@@ -533,5 +597,50 @@ mod tests {
             p2
         );
         assert!(extract_screenshot_path(&json!({})).is_err());
+    }
+
+    #[test]
+    fn rpc_ui_toggles_frame_reuse_lod_and_present_mode_atomically() {
+        let mut app = test_app(false);
+        assert!(app.render_prefs.frame_reuse);
+        assert!(app.spatial.sse_lod_enabled);
+        let r = app
+            .handle_control_rpc(
+                json!(10),
+                "pcc.ui",
+                &json!({
+                    "frame_reuse": false,
+                    "adaptive_lod": false,
+                    "fast_orbit_lod": true,
+                    "compute_raster": true,
+                    "drag_res_scale": false,
+                    "present_mode": "immediate"
+                }),
+            )
+            .expect("ui reply");
+        assert_eq!(r["result"]["frame_reuse"], false);
+        assert_eq!(r["result"]["adaptive_lod"], false);
+        assert_eq!(r["result"]["fast_orbit_lod"], true);
+        assert_eq!(r["result"]["compute_raster"], true);
+        assert_eq!(r["result"]["drag_res_scale"], false);
+        assert_eq!(r["result"]["configured_present_mode"], "immediate");
+        assert_eq!(r["result"]["present_mode_restart_required"], true);
+
+        let st = app
+            .handle_control_rpc(json!(11), "pcc.state", &json!({}))
+            .expect("state reply");
+        assert_eq!(st["result"]["frame_reuse"], false);
+        assert_eq!(st["result"]["adaptive_lod"], false);
+        assert_eq!(st["result"]["configured_present_mode"], "immediate");
+
+        let bad = app
+            .handle_control_rpc(
+                json!(12),
+                "pcc.ui",
+                &json!({ "frame_reuse": true, "present_mode": "invalid_mode" }),
+            )
+            .expect("bad reply");
+        assert_eq!(bad["error"]["code"], -32602);
+        assert!(!app.render_prefs.frame_reuse);
     }
 }

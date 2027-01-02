@@ -370,6 +370,7 @@ impl PccApp {
                     pending_scalar_aux,
                     clear_scalar_aux,
                     pending_lines: self.pending_lines_upload.take(),
+                    frame_reuse: self.render_prefs.frame_reuse,
                 };
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, callback));

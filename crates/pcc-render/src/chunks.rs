@@ -8,6 +8,20 @@ use pcc_core::{materialize_chunk_points, CloudPointGpu, SpatialIndex};
 use wgpu::util::DeviceExt;
 
 impl PointCloudRenderer {
+    /// Enable or disable static-frame point-cloud cache reuse.
+    /// Disabling forces a fresh GPU point pass on every `render_offscreen` call.
+    pub fn set_frame_reuse(&mut self, enabled: bool) {
+        self.frame_reuse = enabled;
+        if !enabled {
+            self.last_render_key = None;
+        }
+    }
+
+    /// Return whether static-frame point-cloud cache reuse is enabled.
+    pub fn frame_reuse(&self) -> bool {
+        self.frame_reuse
+    }
+
     pub(crate) fn build_chunk(
         &self,
         device: &wgpu::Device,

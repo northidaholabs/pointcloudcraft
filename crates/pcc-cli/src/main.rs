@@ -397,7 +397,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 },
                 {
                     "name": "pcc_live_ui",
-                    "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, and window size (or pass {} to query UI state).",
+                    "description": "Control PointCloudCraft dialogs, panels, QA actions, class mask bits, window size, and benchmark toggles (frame_reuse, adaptive_lod, fast_orbit_lod, compute_raster, drag_res_scale, present_mode), or pass {} to query UI state.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -413,7 +413,13 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                             "window_size": { "type": "array", "items": { "type": "number" } },
                             "reset_class_mask": { "type": "boolean" },
                             "solo_class_bits": { "type": "integer" },
-                            "toggle_class_bits": { "type": "integer" }
+                            "toggle_class_bits": { "type": "integer" },
+                            "frame_reuse": { "type": "boolean", "description": "Enable or disable static-frame point render cache reuse" },
+                            "adaptive_lod": { "type": "boolean", "description": "Enable or disable adaptive SSE level of detail" },
+                            "fast_orbit_lod": { "type": "boolean", "description": "Enable or disable 16M-pt decimated preview while dragging" },
+                            "compute_raster": { "type": "boolean", "description": "Enable or disable WGSL compute rasterizer" },
+                            "drag_res_scale": { "type": "boolean", "description": "Enable or disable 1.0x HiDPI drag resolution scaling" },
+                            "present_mode": { "type": "string", "enum": ["auto_vsync", "auto_no_vsync", "fifo", "mailbox", "immediate"], "description": "Save swapchain present mode for next launch" }
                         }
                     }
                 },

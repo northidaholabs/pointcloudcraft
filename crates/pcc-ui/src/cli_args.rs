@@ -1,3 +1,4 @@
+use crate::render_settings::PresentModeSetting;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -9,6 +10,9 @@ pub(crate) enum CliAction {
         initial_path: Option<PathBuf>,
         screenshot_out: Option<PathBuf>,
         offline: bool,
+        present_mode: Option<PresentModeSetting>,
+        no_frame_reuse: bool,
+        no_adaptive_lod: bool,
     },
     PrintAndExit(String),
     UsageError(String),
@@ -27,6 +31,9 @@ pub(crate) fn help_text() -> String {
          Options:\n  \
            --offline            Skip the startup update check\n  \
            --screenshot <PATH>  Capture a screenshot to <PATH> and exit\n  \
+           --present-mode <M>   Swapchain present mode (auto_vsync|auto_no_vsync|fifo|mailbox|immediate)\n  \
+           --no-frame-reuse     Disable static-frame render cache reuse\n  \
+           --no-adaptive-lod    Disable adaptive SSE level of detail\n  \
            -h, --help           Print help\n  \
            -V, --version        Print version"
     )
@@ -40,6 +47,9 @@ where
     let mut initial_path: Option<PathBuf> = None;
     let mut screenshot_out: Option<PathBuf> = None;
     let mut offline = false;
+    let mut present_mode: Option<PresentModeSetting> = None;
+    let mut no_frame_reuse = false;
+    let mut no_adaptive_lod = false;
     let mut positional_only = false;
     let mut iter = args.into_iter().map(Into::into);
 
@@ -59,6 +69,47 @@ where
                 if s == "--offline" {
                     offline = true;
                     continue;
+                }
+                if s == "--no-frame-reuse" {
+                    no_frame_reuse = true;
+                    continue;
+                }
+                if s == "--no-adaptive-lod" {
+                    no_adaptive_lod = true;
+                    continue;
+                }
+                if s == "--present-mode" {
+                    match iter.next().and_then(|v| v.to_str().map(str::to_string)) {
+                        Some(raw) => match PresentModeSetting::from_str_loose(&raw) {
+                            Some(mode) => {
+                                present_mode = Some(mode);
+                                continue;
+                            }
+                            None => {
+                                return CliAction::UsageError(format!(
+                                    "error: invalid '--present-mode' value '{raw}' (expected auto_vsync|auto_no_vsync|fifo|mailbox|immediate)"
+                                ));
+                            }
+                        },
+                        None => {
+                            return CliAction::UsageError(
+                                "error: '--present-mode' requires a mode value".to_string(),
+                            );
+                        }
+                    }
+                }
+                if let Some(raw) = s.strip_prefix("--present-mode=") {
+                    match PresentModeSetting::from_str_loose(raw) {
+                        Some(mode) => {
+                            present_mode = Some(mode);
+                            continue;
+                        }
+                        None => {
+                            return CliAction::UsageError(format!(
+                                "error: invalid '--present-mode' value '{raw}' (expected auto_vsync|auto_no_vsync|fifo|mailbox|immediate)"
+                            ));
+                        }
+                    }
                 }
                 if s == "--screenshot" {
                     match iter.next() {
@@ -108,6 +159,9 @@ where
         initial_path,
         screenshot_out,
         offline,
+        present_mode,
+        no_frame_reuse,
+        no_adaptive_lod,
     }
 }
 
@@ -124,6 +178,9 @@ mod tests {
                 initial_path: None,
                 screenshot_out: None,
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
     }
@@ -159,6 +216,9 @@ mod tests {
                 initial_path: Some(PathBuf::from("corridor.laz")),
                 screenshot_out: None,
                 offline: true,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
     }
@@ -171,6 +231,9 @@ mod tests {
                 initial_path: Some(PathBuf::from("corridor.laz")),
                 screenshot_out: None,
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
     }
@@ -183,6 +246,9 @@ mod tests {
                 initial_path: None,
                 screenshot_out: Some(PathBuf::from("out.png")),
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
         assert_eq!(
@@ -191,6 +257,9 @@ mod tests {
                 initial_path: None,
                 screenshot_out: Some(PathBuf::from("out.png")),
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
     }
@@ -203,6 +272,9 @@ mod tests {
                 initial_path: Some(PathBuf::from("scan.laz")),
                 screenshot_out: Some(PathBuf::from("shot.png")),
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
     }
@@ -215,6 +287,9 @@ mod tests {
                 initial_path: Some(PathBuf::from("--version")),
                 screenshot_out: None,
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
     }
@@ -227,8 +302,50 @@ mod tests {
                 initial_path: None,
                 screenshot_out: None,
                 offline: false,
+                present_mode: None,
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
             }
         );
+    }
+
+    #[test]
+    fn render_benchmark_flags_parse_and_reject_invalid_present_mode() {
+        assert_eq!(
+            parse_args([
+                "--present-mode",
+                "immediate",
+                "--no-frame-reuse",
+                "--no-adaptive-lod"
+            ]),
+            CliAction::Launch {
+                initial_path: None,
+                screenshot_out: None,
+                offline: false,
+                present_mode: Some(PresentModeSetting::Immediate),
+                no_frame_reuse: true,
+                no_adaptive_lod: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["--present-mode=mailbox"]),
+            CliAction::Launch {
+                initial_path: None,
+                screenshot_out: None,
+                offline: false,
+                present_mode: Some(PresentModeSetting::Mailbox),
+                no_frame_reuse: false,
+                no_adaptive_lod: false,
+            }
+        );
+        match parse_args(["--present-mode", "bogus"]) {
+            CliAction::UsageError(msg) => assert!(msg.contains("--present-mode")),
+            other => panic!("expected UsageError, got {other:?}"),
+        }
+        match parse_args(["--present-mode"]) {
+            CliAction::UsageError(msg) => assert!(msg.contains("--present-mode")),
+            other => panic!("expected UsageError, got {other:?}"),
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ const MIN_SPATIAL_BUILD_PTS: usize = 50_000;
 
 /// Build `eframe::NativeOptions` requesting `SHADER_INT64_ATOMIC_MIN_MAX` and `TIMESTAMP_QUERY`
 /// only when the host GPU adapter advertises them (zero-failure fallback on Metal/older GPUs).
-pub(crate) fn build_native_options() -> eframe::NativeOptions {
+pub(crate) fn build_native_options(present_mode: wgpu::PresentMode) -> eframe::NativeOptions {
     let wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew {
         device_descriptor: Arc::new(|adapter| {
             let sup = adapter.features();
@@ -54,6 +54,7 @@ pub(crate) fn build_native_options() -> eframe::NativeOptions {
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            present_mode,
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
             ..Default::default()
         },

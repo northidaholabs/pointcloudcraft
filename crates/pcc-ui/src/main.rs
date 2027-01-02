@@ -14,6 +14,7 @@ mod panels;
 mod profile;
 mod profile_dxf;
 mod profile_rpc;
+mod render_settings;
 mod rpc_actions;
 mod rpc_export;
 mod rpc_gcp;
@@ -99,6 +100,7 @@ struct PccApp {
     compute_raster: bool,
     fast_orbit_lod: bool,
     drag_res_scale: bool,
+    render_prefs: render_settings::RenderSettingsState,
     spatial: spatial_bridge::SpatialIndexState,
     copc: copc_bridge::CopcStreamState,
     slice: SliceBox,
@@ -204,6 +206,8 @@ impl PccApp {
         initial_path: Option<PathBuf>,
         screenshot_out: Option<PathBuf>,
         offline: bool,
+        render_prefs: render_settings::RenderSettingsState,
+        adaptive_lod: bool,
     ) -> Self {
         theme::apply_spatial_studio_theme(&cc.egui_ctx);
 
@@ -289,7 +293,11 @@ impl PccApp {
             compute_raster: false,
             fast_orbit_lod: false,
             drag_res_scale: true,
-            spatial: spatial_bridge::SpatialIndexState::default(),
+            render_prefs,
+            spatial: spatial_bridge::SpatialIndexState {
+                sse_lod_enabled: adaptive_lod,
+                ..Default::default()
+            },
             copc: copc_bridge::CopcStreamState::default(),
             slice,
             show_slicer: false,
@@ -553,13 +561,23 @@ impl eframe::App for PccApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let (initial_path, screenshot_out, offline) =
+    let (initial_path, screenshot_out, offline, present_mode_flag, no_frame_reuse, no_adaptive_lod) =
         match cli_args::parse_args(std::env::args_os().skip(1)) {
             cli_args::CliAction::Launch {
                 initial_path,
                 screenshot_out,
                 offline,
-            } => (initial_path, screenshot_out, offline),
+                present_mode,
+                no_frame_reuse,
+                no_adaptive_lod,
+            } => (
+                initial_path,
+                screenshot_out,
+                offline,
+                present_mode,
+                no_frame_reuse,
+                no_adaptive_lod,
+            ),
             cli_args::CliAction::PrintAndExit(text) => {
                 println!("{text}");
                 return Ok(());
@@ -570,7 +588,33 @@ fn main() -> eframe::Result<()> {
             }
         };
 
-    let options = spatial_bridge::build_native_options();
+    let prefs_path = render_settings::default_render_prefs_path();
+    let saved_prefs = prefs_path
+        .as_deref()
+        .map(render_settings::load_render_prefs)
+        .unwrap_or_default();
+    let env_pm = std::env::var(render_settings::ENV_PRESENT_MODE).ok();
+    let active_pm = render_settings::resolve_startup_present_mode(
+        present_mode_flag,
+        env_pm.as_deref(),
+        &saved_prefs,
+    );
+    let startup_frame_reuse = render_settings::resolve_startup_bool(
+        no_frame_reuse,
+        render_settings::ENV_FRAME_REUSE,
+        true,
+    );
+    let startup_adaptive_lod = render_settings::resolve_startup_bool(
+        no_adaptive_lod,
+        render_settings::ENV_ADAPTIVE_LOD,
+        true,
+    );
+    let render_prefs = render_settings::RenderSettingsState::from_startup(
+        active_pm,
+        startup_frame_reuse,
+        prefs_path,
+    );
+    let options = spatial_bridge::build_native_options(active_pm.to_wgpu());
 
     eframe::run_native(
         "PointCloudCraft",
@@ -581,6 +625,8 @@ fn main() -> eframe::Result<()> {
                 initial_path,
                 screenshot_out,
                 offline,
+                render_prefs,
+                startup_adaptive_lod,
             )))
         }),
     )
@@ -642,6 +688,7 @@ pub(crate) fn test_app(startup_pending: bool) -> PccApp {
         compute_raster: false,
         fast_orbit_lod: false,
         drag_res_scale: true,
+        render_prefs: Default::default(),
         spatial: spatial_bridge::SpatialIndexState::default(),
         copc: copc_bridge::CopcStreamState::default(),
         slice: SliceBox::default(),

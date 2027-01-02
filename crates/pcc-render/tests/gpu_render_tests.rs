@@ -2306,3 +2306,80 @@ fn set_scalar_aux_validation_and_lod_rebuild_generation() {
         .is_ok());
     assert!(renderer.has_scalar_aux());
 }
+
+#[test]
+fn frame_reuse_toggle_and_adaptive_lod_control_passes_and_point_counts() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let (pts, bmin, bmax) = build_flat_scalar_grid(64, 64);
+    let index = pcc_core::build_spatial_index(&pts, 512);
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(bmin, bmax);
+    let make_params = |sse_lod_enabled: bool| RenderParams {
+        view_proj: cam.view_proj(1.0),
+        viewport_size: [160, 160],
+        point_size: 2.0,
+        color_mode: ColorMode::Rgb,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.0,
+        use_compute_raster: false,
+        z_min: -2.0,
+        z_max: 2.0,
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        scalar_min: 0.0,
+        scalar_max: 1.0,
+        scalar_colormap: ScalarColormap::Viridis,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 0.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled,
+        sse_pixel_threshold: 1.2,
+    };
+
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.upload_spatial_chunks(&device, &pts, &index);
+    assert!(renderer.frame_reuse());
+
+    let p_no_lod = make_params(false);
+    let mut e1 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut e1, &p_no_lod);
+    queue.submit(Some(e1.finish()));
+    assert_eq!(renderer.render_pass_count(), 1);
+    assert_eq!(renderer.metrics().drawn_points_last_frame, pts.len() as u64);
+
+    // Frame reuse on: identical static frame skips point pass.
+    let mut e2 = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut e2, &p_no_lod);
+    queue.submit(Some(e2.finish()));
+    assert_eq!(renderer.render_pass_count(), 1);
+
+    // Frame reuse off: every identical frame re-renders the point pass.
+    renderer.set_frame_reuse(false);
+    assert!(!renderer.frame_reuse());
+    for expected in 2..=3 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.render_offscreen(&device, &queue, &mut enc, &p_no_lod);
+        queue.submit(Some(enc.finish()));
+        assert_eq!(renderer.render_pass_count(), expected);
+    }
+
+    // Enabling SSE LOD with a coarse threshold draws fewer than all points or equal;
+    // disabling SSE LOD always restores full point count.
+    let mut e_lod = device.create_command_encoder(&Default::default());
+    let mut p_lod = make_params(true);
+    p_lod.sse_pixel_threshold = 4.0;
+    renderer.render_offscreen(&device, &queue, &mut e_lod, &p_lod);
+    queue.submit(Some(e_lod.finish()));
+    assert!(renderer.metrics().drawn_points_last_frame <= pts.len() as u64);
+
+    let mut e_full = device.create_command_encoder(&Default::default());
+    renderer.render_offscreen(&device, &queue, &mut e_full, &p_no_lod);
+    queue.submit(Some(e_full.finish()));
+    assert_eq!(renderer.metrics().drawn_points_last_frame, pts.len() as u64);
+}
