@@ -91,6 +91,22 @@ impl CopcStreamState {
         ))
     }
 
+    pub(crate) fn resident_point_count(&self) -> usize {
+        self.resident_points.values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn resident_node_count(&self) -> usize {
+        self.resident_points.len()
+    }
+
+    pub(crate) fn total_point_count(&self) -> Option<u64> {
+        self.source.as_ref().map(|s| s.total_points)
+    }
+
+    pub(crate) fn total_node_count(&self) -> Option<usize> {
+        self.source.as_ref().map(|s| s.nodes.len())
+    }
+
     pub(crate) fn reset(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -113,6 +129,74 @@ fn is_copc_laz_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
         .is_some_and(|n| n.to_ascii_lowercase().ends_with(".copc.laz"))
+}
+
+fn compute_point_counts(
+    copc_counts: Option<(usize, u64)>,
+    loading_counts: Option<(usize, u64)>,
+    cloud_len: usize,
+) -> (usize, u64) {
+    if let Some((resident, total)) = copc_counts {
+        (resident, total)
+    } else if let Some((streamed, expected)) = loading_counts {
+        (streamed.max(cloud_len), expected.max(streamed as u64))
+    } else {
+        (cloud_len, cloud_len as u64)
+    }
+}
+
+impl PccApp {
+    pub(crate) fn loaded_point_count(&self) -> usize {
+        let copc = self
+            .copc
+            .total_point_count()
+            .map(|total| (self.copc.resident_point_count(), total));
+        let loading = self
+            .loading
+            .as_ref()
+            .map(|l| (l.streamed_points.len(), l.expected_points));
+        compute_point_counts(copc, loading, self.cloud.points.len()).0
+    }
+
+    pub(crate) fn total_point_count(&self) -> u64 {
+        let copc = self
+            .copc
+            .total_point_count()
+            .map(|total| (self.copc.resident_point_count(), total));
+        let loading = self
+            .loading
+            .as_ref()
+            .map(|l| (l.streamed_points.len(), l.expected_points));
+        compute_point_counts(copc, loading, self.cloud.points.len()).1
+    }
+
+    pub(crate) fn extend_state_with_copc(
+        &self,
+        m: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        m.insert(
+            "total_point_count".into(),
+            serde_json::json!(self.total_point_count()),
+        );
+        m.insert(
+            "copc_streaming".into(),
+            serde_json::json!(self.copc.source.is_some()),
+        );
+        if let Some(total) = self.copc.total_point_count() {
+            m.insert(
+                "copc_resident_points".into(),
+                serde_json::json!(self.copc.resident_point_count()),
+            );
+            m.insert("copc_total_points".into(), serde_json::json!(total));
+            m.insert(
+                "copc_resident_nodes".into(),
+                serde_json::json!(self.copc.resident_node_count()),
+            );
+            if let Some(total_nodes) = self.copc.total_node_count() {
+                m.insert("copc_total_nodes".into(), serde_json::json!(total_nodes));
+            }
+        }
+    }
 }
 
 impl PccApp {
@@ -563,5 +647,88 @@ mod tests {
         assert!(clo[0] >= bmin[0] && chi[0] <= bmax[0]);
         assert_eq!(clo[2], bmin[2]);
         assert_eq!(chi[2], bmax[2]);
+    }
+
+    #[test]
+    fn compute_point_counts_prefers_copc_then_loading_then_cloud() {
+        assert_eq!(
+            compute_point_counts(Some((43_000_000, 80_470_659)), None, 0),
+            (43_000_000, 80_470_659)
+        );
+        assert_eq!(
+            compute_point_counts(None, Some((4_000, 10_000)), 0),
+            (4_000, 10_000)
+        );
+        assert_eq!(
+            compute_point_counts(None, Some((12_000, 10_000)), 0),
+            (12_000, 12_000)
+        );
+        assert_eq!(
+            compute_point_counts(None, None, 135_000),
+            (135_000, 135_000)
+        );
+    }
+
+    #[test]
+    fn pcc_state_reports_non_copc_and_in_flight_streaming_counts() {
+        let mut app = test_app(false);
+        let state = app
+            .handle_control_rpc(serde_json::json!(1), "pcc.state", &serde_json::json!({}))
+            .expect("state response");
+        assert_eq!(state["result"]["point_count"], 135_000);
+        assert_eq!(state["result"]["total_point_count"], 135_000);
+        assert_eq!(state["result"]["copc_streaming"], false);
+        assert!(state["result"].get("copc_resident_points").is_none());
+
+        // Simulate in-flight streaming LAZ where cloud.points is still empty.
+        let (_tx, rx) = mpsc::channel();
+        app.cloud.points = Arc::new(Vec::new());
+        app.loading = Some(crate::loaders::InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            expected_points: 10_000,
+            streamed_points: vec![
+                CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [255, 255, 255, 255], 1);
+                4_000
+            ],
+            received_header: true,
+            lens_picked: true,
+            copc_node_count: None,
+        });
+        let loading_state = app
+            .handle_control_rpc(serde_json::json!(2), "pcc.state", &serde_json::json!({}))
+            .expect("loading state response");
+        assert_eq!(loading_state["result"]["point_count"], 4_000);
+        assert_eq!(loading_state["result"]["total_point_count"], 10_000);
+        assert_eq!(loading_state["result"]["copc_streaming"], false);
+    }
+
+    #[test]
+    fn pcc_state_reports_resident_and_total_points_for_streamed_copc() {
+        let path = Path::new("/home/jim/bridge-dev/data/exports/exp_8d92a72381eb.copc.laz");
+        if !path.exists() {
+            return;
+        }
+        let mut app = test_app(false);
+        assert!(app.try_open_copc_streaming(path));
+        assert!(app.cloud.points.is_empty());
+        let expected_resident = app.copc.resident_point_count();
+        let expected_total = app.copc.total_point_count().expect("total points");
+        let expected_nodes = app.copc.total_node_count().expect("total nodes");
+        assert!(expected_resident > 0);
+        assert!(expected_total >= expected_resident as u64);
+
+        let state = app
+            .handle_control_rpc(serde_json::json!(1), "pcc.state", &serde_json::json!({}))
+            .expect("copc state response");
+        let res = &state["result"];
+        assert_eq!(res["point_count"], expected_resident);
+        assert_eq!(res["total_point_count"], expected_total);
+        assert_eq!(res["copc_streaming"], true);
+        assert_eq!(res["copc_resident_points"], expected_resident);
+        assert_eq!(res["copc_total_points"], expected_total);
+        assert!(res["copc_resident_nodes"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(res["copc_total_nodes"], expected_nodes);
     }
 }

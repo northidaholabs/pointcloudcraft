@@ -47,7 +47,7 @@ impl PccApp {
                 let mut state = json!({
                     "cloud_name": self.cloud.name,
                     "is_demo": self.cloud.is_demo,
-                    "point_count": self.cloud.points.len(),
+                    "point_count": self.loaded_point_count(),
                     "crs": self.cloud.crs,
                     "origin_world": self.cloud.origin_world.to_array(),
                     "active_lens": lens,
@@ -92,6 +92,7 @@ impl PccApp {
                     m.insert("has_classifications".into(), json!(hc));
                     self.extend_state_with_profile_measure(m);
                     self.extend_state_with_practitioner_fx(m);
+                    self.extend_state_with_copc(m);
                 }
                 self.insert_units_state(&mut state);
                 ok(state)

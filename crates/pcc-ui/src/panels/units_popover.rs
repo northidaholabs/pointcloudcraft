@@ -208,7 +208,7 @@ impl PccApp {
             theme::TEXT_SECONDARY
         };
         let badge_text = format_units_chip_badge(
-            self.cloud.points.len(),
+            self.loaded_point_count(),
             &self.units.base_crs,
             &self.cloud.crs,
             self.units.unit_override,
