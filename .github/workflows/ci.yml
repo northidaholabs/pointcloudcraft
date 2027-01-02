@@ -64,6 +64,10 @@ jobs:
           python3 scripts/bump_version.py --verify-current
           python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
 
+      - name: Rust panic and discard ratchet check
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_rust_ratchets.py
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

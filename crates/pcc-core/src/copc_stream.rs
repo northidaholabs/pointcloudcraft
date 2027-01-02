@@ -259,13 +259,18 @@ impl CopcStreamSource {
 
         let mut out = Vec::with_capacity(pt_count);
         for rec in raw.chunks_exact(rec_len) {
-            let xi = i32::from_le_bytes(rec[0..4].try_into().unwrap());
-            let yi = i32::from_le_bytes(rec[4..8].try_into().unwrap());
-            let zi = i32::from_le_bytes(rec[8..12].try_into().unwrap());
+            if rec.len() < 14 {
+                return Err(PccError::InvalidData(
+                    "COPC point record shorter than 14 bytes".into(),
+                ));
+            }
+            let xi = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let yi = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+            let zi = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
             let wx = xi as f64 * sx + ox;
             let wy = yi as f64 * sy + oy;
             let wz = zi as f64 * sz + oz;
-            let intensity = u16::from_le_bytes(rec[12..14].try_into().unwrap());
+            let intensity = u16::from_le_bytes([rec[12], rec[13]]);
             let cls = if is_ext { rec[16] } else { rec[15] & 0x1F };
             let rgba = match read_las_rgb(rec, pf) {
                 Some((r, g, b)) => scale_las_color(r, g, b, is_16bit),
@@ -382,9 +387,9 @@ fn read_las_rgb(rec: &[u8], pf: u8) -> Option<(u16, u16, u16)> {
     if rec.len() < off + 6 {
         return None;
     }
-    let r = u16::from_le_bytes(rec[off..off + 2].try_into().unwrap());
-    let g = u16::from_le_bytes(rec[off + 2..off + 4].try_into().unwrap());
-    let b = u16::from_le_bytes(rec[off + 4..off + 6].try_into().unwrap());
+    let r = u16::from_le_bytes([rec[off], rec[off + 1]]);
+    let g = u16::from_le_bytes([rec[off + 2], rec[off + 3]]);
+    let b = u16::from_le_bytes([rec[off + 4], rec[off + 5]]);
     Some((r, g, b))
 }
 

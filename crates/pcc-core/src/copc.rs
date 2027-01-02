@@ -31,16 +31,28 @@ pub struct CopcNode {
     pub spacing: f64,
 }
 
-fn read_le_f64(buf: &[u8], off: usize) -> f64 {
-    f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+fn read_le_f64(buf: &[u8], off: usize) -> Result<f64> {
+    let bytes: [u8; 8] = buf
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| PccError::InvalidData("Truncated COPC f64 field".into()))?;
+    Ok(f64::from_le_bytes(bytes))
 }
 
-fn read_le_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+fn read_le_u64(buf: &[u8], off: usize) -> Result<u64> {
+    let bytes: [u8; 8] = buf
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| PccError::InvalidData("Truncated COPC u64 field".into()))?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_le_i32(buf: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+fn read_le_i32(buf: &[u8], off: usize) -> Result<i32> {
+    let bytes: [u8; 4] = buf
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| PccError::InvalidData("Truncated COPC i32 field".into()))?;
+    Ok(i32::from_le_bytes(bytes))
 }
 
 /// Parse a 160-byte COPC Info VLR payload.
@@ -51,16 +63,16 @@ pub fn parse_copc_info_vlr(data: &[u8]) -> Result<CopcInfo> {
         ));
     }
     let center = [
-        read_le_f64(data, 0),
-        read_le_f64(data, 8),
-        read_le_f64(data, 16),
+        read_le_f64(data, 0)?,
+        read_le_f64(data, 8)?,
+        read_le_f64(data, 16)?,
     ];
-    let halfsize = read_le_f64(data, 24);
-    let spacing = read_le_f64(data, 32);
-    let root_hier_offset = read_le_u64(data, 40);
-    let root_hier_size = read_le_u64(data, 48);
-    let gpstime_minimum = read_le_f64(data, 56);
-    let gpstime_maximum = read_le_f64(data, 64);
+    let halfsize = read_le_f64(data, 24)?;
+    let spacing = read_le_f64(data, 32)?;
+    let root_hier_offset = read_le_u64(data, 40)?;
+    let root_hier_size = read_le_u64(data, 48)?;
+    let gpstime_minimum = read_le_f64(data, 56)?;
+    let gpstime_maximum = read_le_f64(data, 64)?;
     if !halfsize.is_finite() || halfsize <= 0.0 || !spacing.is_finite() || spacing <= 0.0 {
         return Err(PccError::InvalidData(
             "Invalid COPC halfsize or spacing".into(),
@@ -141,13 +153,13 @@ pub fn read_copc_octree(path: impl AsRef<Path>) -> Result<Option<(CopcInfo, Vec<
         file.read_exact(&mut buf)?;
 
         for entry in buf.as_chunks::<32>().0 {
-            let level = read_le_i32(entry, 0);
-            let x = read_le_i32(entry, 4);
-            let y = read_le_i32(entry, 8);
-            let z = read_le_i32(entry, 12);
-            let chunk_off = read_le_u64(entry, 16);
-            let byte_size = read_le_i32(entry, 24);
-            let point_count = read_le_i32(entry, 28);
+            let level = read_le_i32(entry, 0)?;
+            let x = read_le_i32(entry, 4)?;
+            let y = read_le_i32(entry, 8)?;
+            let z = read_le_i32(entry, 12)?;
+            let chunk_off = read_le_u64(entry, 16)?;
+            let byte_size = read_le_i32(entry, 24)?;
+            let point_count = read_le_i32(entry, 28)?;
             if point_count == -1 && byte_size > 0 {
                 pending_pages.push((chunk_off, byte_size as u64));
             } else if point_count > 0 && byte_size > 0 && level >= 0 {

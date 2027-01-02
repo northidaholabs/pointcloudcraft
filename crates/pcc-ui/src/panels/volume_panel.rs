@@ -517,7 +517,9 @@ impl PccApp {
                 let p = rfd::FileDialog::new()
                     .add_filter("LandXML or Cloud", &["xml", "las", "laz"])
                     .pick_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if export_csv && self.survey.volume.save_csv_rx.is_none() {
@@ -528,7 +530,9 @@ impl PccApp {
                     .set_file_name("volume_report.csv")
                     .add_filter("CSV", &["csv"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if export_json && self.survey.volume.save_json_rx.is_none() {
@@ -539,7 +543,9 @@ impl PccApp {
                     .set_file_name("volume_report.json")
                     .add_filter("JSON", &["json"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if export_dxf && self.survey.volume.save_dxf_rx.is_none() {
@@ -550,7 +556,9 @@ impl PccApp {
                     .set_file_name("volume_boundary.dxf")
                     .add_filter("DXF", &["dxf"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
     }

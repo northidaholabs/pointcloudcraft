@@ -357,7 +357,9 @@ impl PccApp {
                 let p = rfd::FileDialog::new()
                     .add_filter("Point Cloud", &["las", "laz", "ply", "e57", "tzf"])
                     .pick_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if load_aligned && self.survey.align.pair.load_aligned_rx.is_none() {
@@ -367,7 +369,9 @@ impl PccApp {
                 let p = rfd::FileDialog::new()
                     .add_filter("Point Cloud", &["las", "laz", "ply", "e57", "tzf"])
                     .pick_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if load_csv && self.survey.align.pair.load_csv_rx.is_none() {
@@ -377,7 +381,9 @@ impl PccApp {
                 let p = rfd::FileDialog::new()
                     .add_filter("CSV Correspondences", &["csv", "txt"])
                     .pick_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if save_csv && self.survey.align.pair.save_csv_rx.is_none() {
@@ -388,7 +394,9 @@ impl PccApp {
                     .add_filter("CSV Correspondences", &["csv"])
                     .set_file_name("point_pairs.csv")
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if save_matrix && self.survey.align.pair.save_matrix_rx.is_none() {
@@ -399,7 +407,9 @@ impl PccApp {
                     .add_filter("4x4 matrix", &["txt"])
                     .set_file_name("alignment_4x4.txt")
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
     }

@@ -136,22 +136,26 @@ impl PccApp {
                         let (tx, rx) = mpsc::channel();
                         self.survey.bim_audit.pick_ifc_rx = Some(rx);
                         std::thread::spawn(move || {
-                            let _ = tx.send(
+                            if let Err(err) = tx.send(
                                 rfd::FileDialog::new()
                                     .add_filter("IFC STEP", &["ifc"])
                                     .pick_file(),
-                            );
+                            ) {
+                                eprintln!("pcc dialog: receiver dropped: {err}");
+                            }
                         });
                     }
                     if ui.button("Select IDS 1.0…").clicked() {
                         let (tx, rx) = mpsc::channel();
                         self.survey.bim_audit.pick_ids_rx = Some(rx);
                         std::thread::spawn(move || {
-                            let _ = tx.send(
+                            if let Err(err) = tx.send(
                                 rfd::FileDialog::new()
                                     .add_filter("buildingSMART IDS", &["ids", "xml"])
                                     .pick_file(),
-                            );
+                            ) {
+                                eprintln!("pcc dialog: receiver dropped: {err}");
+                            }
                         });
                     }
                     ui.label("Unit:");
@@ -173,11 +177,14 @@ impl PccApp {
                         .add_enabled(ready, egui::Button::new("Run Audit"))
                         .clicked()
                     {
-                        let ifc = self.survey.bim_audit.ifc_path.clone().unwrap();
-                        let ids = self.survey.bim_audit.ids_path.clone();
-                        let unit = Some(self.survey.bim_audit.expected_unit.clone());
-                        if let Err(e) = self.run_ifc_audit_into_state(&ifc, ids.as_deref(), unit) {
-                            self.survey.bim_audit.last_error = Some(e);
+                        if let Some(ifc) = self.survey.bim_audit.ifc_path.clone() {
+                            let ids = self.survey.bim_audit.ids_path.clone();
+                            let unit = Some(self.survey.bim_audit.expected_unit.clone());
+                            if let Err(e) =
+                                self.run_ifc_audit_into_state(&ifc, ids.as_deref(), unit)
+                            {
+                                self.survey.bim_audit.last_error = Some(e);
+                            }
                         }
                     }
                     let has_rep = self.survey.bim_audit.report.is_some();
@@ -188,12 +195,14 @@ impl PccApp {
                         let (tx, rx) = mpsc::channel();
                         self.survey.bim_audit.save_html_rx = Some(rx);
                         std::thread::spawn(move || {
-                            let _ = tx.send(
+                            if let Err(err) = tx.send(
                                 rfd::FileDialog::new()
                                     .set_file_name("ifc_audit_report.html")
                                     .add_filter("HTML", &["html"])
                                     .save_file(),
-                            );
+                            ) {
+                                eprintln!("pcc dialog: receiver dropped: {err}");
+                            }
                         });
                     }
                     if ui
@@ -203,12 +212,14 @@ impl PccApp {
                         let (tx, rx) = mpsc::channel();
                         self.survey.bim_audit.save_bcf_rx = Some(rx);
                         std::thread::spawn(move || {
-                            let _ = tx.send(
+                            if let Err(err) = tx.send(
                                 rfd::FileDialog::new()
                                     .set_file_name("ifc_audit_issues.bcfzip")
                                     .add_filter("BCF", &["bcfzip"])
                                     .save_file(),
-                            );
+                            ) {
+                                eprintln!("pcc dialog: receiver dropped: {err}");
+                            }
                         });
                     }
                 });

@@ -603,7 +603,9 @@ impl PointCloud {
                     // Signal hash worker to stop immediately so cancellations/errors never
                     // wait for a multi-GB file hash to complete.
                     local_abort.store(true, Ordering::Relaxed);
-                    let _ = hash_handle.join();
+                    if let Err(join_err) = hash_handle.join() {
+                        eprintln!("pcc: hash thread panicked: {join_err:?}");
+                    }
                     Err(err)
                 }
             }
@@ -627,30 +629,44 @@ impl PointCloud {
             match Self::from_ply_path_cancellable(path, cancel) {
                 Ok(c) => {
                     let expected = c.points.len() as u64;
-                    let _ = tx.send(LoadStreamEvent::Header {
-                        source_path: path.to_path_buf(),
-                        name: c.name.clone(),
-                        expected_points: expected,
-                        origin_world: c.origin_world,
-                        bounds: c.bounds.clone(),
-                        crs: c.crs.clone(),
-                        copc_node_count: None,
-                    });
+                    if tx
+                        .send(LoadStreamEvent::Header {
+                            source_path: path.to_path_buf(),
+                            name: c.name.clone(),
+                            expected_points: expected,
+                            origin_world: c.origin_world,
+                            bounds: c.bounds.clone(),
+                            crs: c.crs.clone(),
+                            copc_node_count: None,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
                     let points = Arc::try_unwrap(c.points).unwrap_or_else(|arc| (*arc).clone());
-                    let _ = tx.send(LoadStreamEvent::Chunk {
-                        points,
-                        has_rgb: c.has_rgb,
-                        has_classifications: c.has_classifications,
-                    });
-                    let _ = tx.send(LoadStreamEvent::Finished {
+                    if tx
+                        .send(LoadStreamEvent::Chunk {
+                            points,
+                            has_rgb: c.has_rgb,
+                            has_classifications: c.has_classifications,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if let Err(err) = tx.send(LoadStreamEvent::Finished {
                         input_sha256: c.input_sha256.unwrap_or_default(),
                         bounds: c.bounds,
                         has_rgb: c.has_rgb,
                         has_classifications: c.has_classifications,
-                    });
+                    }) {
+                        eprintln!("pcc load: receiver dropped before finished event: {err}");
+                    }
                 }
                 Err(e) => {
-                    let _ = tx.send(LoadStreamEvent::Error(e));
+                    if let Err(err) = tx.send(LoadStreamEvent::Error(e)) {
+                        eprintln!("pcc load: receiver dropped before error event: {err}");
+                    }
                 }
             }
             return;
@@ -723,15 +739,19 @@ impl PointCloud {
         let meta_before = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(e) => {
-                let _ = tx.send(LoadStreamEvent::Error(PccError::Io(e)));
+                if let Err(send_err) = tx.send(LoadStreamEvent::Error(PccError::Io(e))) {
+                    eprintln!("pcc load: receiver dropped before IO error event: {send_err}");
+                }
                 return;
             }
         };
         if !meta_before.is_file() {
-            let _ = tx.send(LoadStreamEvent::Error(PccError::InvalidData(format!(
+            if let Err(send_err) = tx.send(LoadStreamEvent::Error(PccError::InvalidData(format!(
                 "Path is not a regular file: {}",
                 path.display()
-            ))));
+            )))) {
+                eprintln!("pcc load: receiver dropped before non-file error: {send_err}");
+            }
             return;
         }
         let file_len = meta_before.len();
@@ -818,7 +838,7 @@ impl PointCloud {
                     .unwrap_or("pointcloud.laz")
                     .to_string();
 
-                let _ = tx.send(LoadStreamEvent::Header {
+                if let Err(send_err) = tx.send(LoadStreamEvent::Header {
                     source_path: path.to_path_buf(),
                     name,
                     expected_points: expected,
@@ -826,7 +846,10 @@ impl PointCloud {
                     bounds: init_bounds,
                     crs,
                     copc_node_count,
-                });
+                }) {
+                    eprintln!("pcc load: receiver dropped before header event: {send_err}");
+                    return Err(PccError::InvalidData("Load receiver closed".into()));
+                }
 
                 const STREAM_CHUNK: usize = 500_000;
                 let mut raw_chunk: Vec<las::Point> = Vec::with_capacity(STREAM_CHUNK);
@@ -957,37 +980,61 @@ impl PointCloud {
                             let meta_after = match std::fs::metadata(path) {
                                 Ok(m) => m,
                                 Err(e) => {
-                                    let _ = tx.send(LoadStreamEvent::Error(PccError::Io(e)));
+                                    if let Err(send_err) =
+                                        tx.send(LoadStreamEvent::Error(PccError::Io(e)))
+                                    {
+                                        eprintln!(
+                                            "pcc load: receiver dropped before metadata error: {send_err}"
+                                        );
+                                    }
                                     return;
                                 }
                             };
                             if meta_after.len() != file_len
                                 || meta_after.modified().ok() != mtime_before
                             {
-                                let _ = tx.send(LoadStreamEvent::Error(PccError::InvalidData(
-                                    "Source LAS/LAZ file changed on disk during load".into(),
-                                )));
+                                if let Err(send_err) =
+                                    tx.send(LoadStreamEvent::Error(PccError::InvalidData(
+                                        "Source LAS/LAZ file changed on disk during load".into(),
+                                    )))
+                                {
+                                    eprintln!(
+                                        "pcc load: receiver dropped before change error: {send_err}"
+                                    );
+                                }
                                 return;
                             }
-                            let _ = tx.send(LoadStreamEvent::Finished {
+                            if let Err(send_err) = tx.send(LoadStreamEvent::Finished {
                                 input_sha256,
                                 bounds,
                                 has_rgb,
                                 has_classifications,
-                            });
+                            }) {
+                                eprintln!(
+                                    "pcc load: receiver dropped before finished event: {send_err}"
+                                );
+                            }
                         }
                         Err(err) => {
                             if !cancel.load(Ordering::Relaxed) {
-                                let _ = tx.send(LoadStreamEvent::Error(err));
+                                if let Err(send_err) = tx.send(LoadStreamEvent::Error(err)) {
+                                    eprintln!(
+                                        "pcc load: receiver dropped before error event: {send_err}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 Err(err) => {
                     local_abort.store(true, Ordering::Relaxed);
-                    let _ = hash_handle.join();
+                    if let Err(join_err) = hash_handle.join() {
+                        eprintln!("pcc: hash thread panicked: {join_err:?}");
+                    }
                     if !cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(LoadStreamEvent::Error(err));
+                        if let Err(send_err) = tx.send(LoadStreamEvent::Error(err)) {
+                            eprintln!("pcc load: receiver dropped before error event: {send_err}");
+                        }
                     }
                 }
             }
@@ -1249,32 +1296,36 @@ impl PointCloud {
             }
             raw_xyz.reserve(vertex_count);
             let mut row = vec![0u8; stride];
-            let read_scalar = |buf: &[u8], ty: &str, off: usize| -> f64 {
-                match ty {
+            let read_scalar = |buf: &[u8], ty: &str, off: usize| -> Result<f64> {
+                let arr2 = || -> Result<[u8; 2]> {
+                    buf.get(off..off + 2)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| PccError::InvalidData("Truncated 2-byte PLY field".into()))
+                };
+                let arr4 = || -> Result<[u8; 4]> {
+                    buf.get(off..off + 4)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| PccError::InvalidData("Truncated 4-byte PLY field".into()))
+                };
+                let arr8 = || -> Result<[u8; 8]> {
+                    buf.get(off..off + 8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| PccError::InvalidData("Truncated 8-byte PLY field".into()))
+                };
+                let v = match ty {
                     "char" | "int8" => (buf[off] as i8) as f64,
                     "uchar" | "uint8" => buf[off] as f64,
-                    "short" | "int16" => {
-                        i16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f64
-                    }
-                    "ushort" | "uint16" => {
-                        u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f64
-                    }
-                    "int" | "int32" => {
-                        i32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f64
-                    }
-                    "uint" | "uint32" => {
-                        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f64
-                    }
-                    "float" | "float32" => {
-                        f32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f64
-                    }
-                    "double" | "float64" => {
-                        f64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
-                    }
-                    "int64" => i64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f64,
-                    "uint64" => u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f64,
+                    "short" | "int16" => i16::from_le_bytes(arr2()?) as f64,
+                    "ushort" | "uint16" => u16::from_le_bytes(arr2()?) as f64,
+                    "int" | "int32" => i32::from_le_bytes(arr4()?) as f64,
+                    "uint" | "uint32" => u32::from_le_bytes(arr4()?) as f64,
+                    "float" | "float32" => f32::from_le_bytes(arr4()?) as f64,
+                    "double" | "float64" => f64::from_le_bytes(arr8()?),
+                    "int64" => i64::from_le_bytes(arr8()?) as f64,
+                    "uint64" => u64::from_le_bytes(arr8()?) as f64,
                     _ => 0.0,
-                }
+                };
+                Ok(v)
             };
             let x_prop = offsets.iter().find(|(_, n, _)| n == "x").cloned();
             let y_prop = offsets.iter().find(|(_, n, _)| n == "y").cloned();
@@ -1318,9 +1369,9 @@ impl PointCloud {
                         vertex_count, idx
                     )));
                 }
-                let x = read_scalar(&row, &xt, xo);
-                let y = read_scalar(&row, &yt, yo);
-                let z = read_scalar(&row, &zt, zo);
+                let x = read_scalar(&row, &xt, xo)?;
+                let y = read_scalar(&row, &yt, yo)?;
+                let z = read_scalar(&row, &zt, zo)?;
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return Err(PccError::InvalidData(format!(
                         "Non-finite binary PLY coordinate at row {}",
@@ -1337,9 +1388,9 @@ impl PointCloud {
                 if rgb_is_float {
                     let rgb = match (&r_prop, &g_prop, &b_prop) {
                         (Some((rt, _, ro)), Some((gt, _, go)), Some((bt, _, bo))) => Some([
-                            read_scalar(&row, rt, *ro),
-                            read_scalar(&row, gt, *go),
-                            read_scalar(&row, bt, *bo),
+                            read_scalar(&row, rt, *ro)?,
+                            read_scalar(&row, gt, *go)?,
+                            read_scalar(&row, bt, *bo)?,
                         ]),
                         _ => None,
                     };
@@ -1347,9 +1398,9 @@ impl PointCloud {
                 } else {
                     let rgb = match (&r_prop, &g_prop, &b_prop) {
                         (Some((rt, _, ro)), Some((gt, _, go)), Some((bt, _, bo))) => Some([
-                            scale_int_color(read_scalar(&row, rt, *ro), rt),
-                            scale_int_color(read_scalar(&row, gt, *go), gt),
-                            scale_int_color(read_scalar(&row, bt, *bo), bt),
+                            scale_int_color(read_scalar(&row, rt, *ro)?, rt),
+                            scale_int_color(read_scalar(&row, gt, *go)?, gt),
+                            scale_int_color(read_scalar(&row, bt, *bo)?, bt),
                         ]),
                         _ => None,
                     };

@@ -553,7 +553,9 @@ impl PccApp {
                 let p = rfd::FileDialog::new()
                     .add_filter("DXF or LandXML", &["dxf", "xml"])
                     .pick_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if use_overlay {
@@ -591,7 +593,9 @@ impl PccApp {
                     .set_file_name("corridor_sta_off.csv")
                     .add_filter("CSV", &["csv"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
         if export_xs && self.survey.corridor.save_xs_dxf_rx.is_none() {
@@ -602,7 +606,9 @@ impl PccApp {
                     .set_file_name("cross_sections.dxf")
                     .add_filter("DXF", &["dxf"])
                     .save_file();
-                let _ = tx.send(p);
+                if let Err(err) = tx.send(p) {
+                    eprintln!("pcc dialog: receiver dropped: {err}");
+                }
             });
         }
     }
