@@ -159,7 +159,7 @@ jobs:
           name: pcc-sha256sums
           path: dist
 
-      - name: Generate and verify WinGet 1.6.0 manifests
+      - name: Generate and verify WinGet 1.28.0 manifests
         id: winget
         run: |
           set -euo pipefail
@@ -211,7 +211,7 @@ jobs:
           else
             gh pr create --base main --head "${BRANCH}" \
               --title "chore(winget): add v${VER} manifests" \
-              --body "Auto-generated WinGet 1.6.0 manifests for PointCloudCraft v${VER} from published SHA256SUMS.txt. Note: PRs created by GITHUB_TOKEN do not auto-trigger CI; trigger CI manually before merging."
+              --body "Auto-generated WinGet 1.28.0 manifests for PointCloudCraft v${VER} from published SHA256SUMS.txt. Note: PRs created by GITHUB_TOKEN do not auto-trigger CI; trigger CI manually before merging."
           fi
 
       - name: Write release sync summary
@@ -219,7 +219,7 @@ jobs:
           VER="${TAG_NAME#v}"
           {
             echo "### PointCloudCraft v${VER} Packaging Summary"
-            echo "- WinGet 1.6.0 manifests generated and verified (\`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/${VER}/\`)."
+            echo "- WinGet 1.28.0 manifests generated and verified (\`packaging/winget/manifests/n/NorthIdahoLabs/PointCloudCraft/${VER}/\`)."
             if [ "${{ steps.winget_pr.outcome }}" = "success" ]; then
               echo "- Manifests PR created/updated on \`chore/winget-v${VER}\` (trigger CI manually if opened by \`GITHUB_TOKEN\`)."
             else
@@ -229,3 +229,9 @@ jobs:
             echo "  \`wingetcreate submit packaging\\winget\\manifests\\n\\NorthIdahoLabs\\PointCloudCraft\\${VER}\`"
             echo "- Sync \`northidaholabs\` website inventory: \`python3 tools/publish_pipeline.py sync-pcc --version v${VER} --apply\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail packaging job if WinGet manifest PR failed
+        if: steps.winget_pr.outcome != 'success'
+        run: |
+          echo "::error title=WinGet manifest PR failed::Could not open or update chore/winget-v${TAG_NAME#v}. Download artifact winget-manifests-${TAG_NAME} and open the manifests PR manually (see job summary)."
+          exit 1
