@@ -102,11 +102,20 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all platform archives
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 scripts/extract_changelog_notes.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --changelog CHANGELOG.md \
+            --out dist/RELEASE_NOTES.md
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -117,7 +126,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          generate_release_notes: false
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/pointcloudcraft-*
             dist/SHA256SUMS.txt
