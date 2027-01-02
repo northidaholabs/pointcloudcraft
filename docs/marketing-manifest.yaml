@@ -355,3 +355,12 @@ features:
     required_terms:
       - "Scalar Field|scalar field"
       - "histogram|colormap"
+
+  - id: "camera_viewpoints_flythrough_mp4"
+    pr: "#144"
+    since: "unreleased"
+    marketing_surfaces:
+      - "cad/pointcloudcraft/index.html"
+    required_terms:
+      - "viewpoint|camera path|flythrough"
+      - "MP4|mp4"

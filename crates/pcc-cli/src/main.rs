@@ -837,9 +837,16 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 60);
+        assert_eq!(tools.len(), 67);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_get_camera"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_set_camera"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_list_viewpoints"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_add_viewpoint"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_update_viewpoint"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_delete_viewpoint"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_play_camera_path"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_stop_camera_path"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_export_flythrough"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_list"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_display"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_filter"));

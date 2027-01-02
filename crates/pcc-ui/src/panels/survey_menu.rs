@@ -15,7 +15,8 @@ impl PccApp {
             || self.survey.clearance.show_window
             || self.survey.raster.show_window
             || self.survey.subsample.show_window
-            || self.survey.scalar.show_window;
+            || self.survey.scalar.show_window
+            || self.camera_path.show_window;
         ui.menu_button(
             egui::RichText::new("Survey").small().color(if active {
                 theme::ACCENT_CYAN
@@ -203,6 +204,16 @@ impl PccApp {
                     .clicked()
                 {
                     self.surface.show_window = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Camera & Flythrough…")
+                    .on_hover_text(
+                        "Save camera viewpoints, play smooth flythroughs, and export H.264 MP4 video",
+                    )
+                    .clicked()
+                {
+                    self.camera_path.show_window = true;
                     ui.close_menu();
                 }
             },

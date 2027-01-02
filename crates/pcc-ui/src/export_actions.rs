@@ -107,6 +107,10 @@ impl PccApp {
             self.survey.bim_sim.show_window = true;
             ui.close_menu();
         }
+        if ui.button("Flythrough Video (.mp4)…").clicked() {
+            self.camera_path.show_window = true;
+            ui.close_menu();
+        }
     }
 
     pub(crate) fn build_export_dxf_document(

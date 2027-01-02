@@ -115,8 +115,18 @@ impl PccApp {
             }
             "pcc.append_clouds" => self.handle_rpc_append_clouds(id, params),
             "pcc.view" => self.handle_rpc_view(id, params),
+            "pcc.get_camera" => self.handle_rpc_get_camera(id),
             "pcc.set_camera" => self.handle_rpc_set_camera(id, params),
+            "pcc.list_viewpoints" => self.handle_rpc_list_viewpoints(id, params),
+            "pcc.add_viewpoint" => self.handle_rpc_add_viewpoint(id, params),
+            "pcc.update_viewpoint" => self.handle_rpc_update_viewpoint(id, params),
+            "pcc.delete_viewpoint" => self.handle_rpc_delete_viewpoint(id, params),
             "pcc.play_camera_path" => self.handle_rpc_play_camera_path(id, params),
+            "pcc.stop_camera_path" => self.handle_rpc_stop_camera_path(id),
+            "pcc.export_flythrough" => err(
+                -32000,
+                "pcc.export_flythrough must be dispatched via live control loop",
+            ),
             "pcc.extract" | "pcc.run_ai" => {
                 let Some(wf_str) = params.get("workflow").and_then(|v| v.as_str()) else {
                     return err(
@@ -725,6 +735,19 @@ impl PccApp {
             }
             if env.method == "pcc.export_survey" {
                 self.handle_rpc_export_survey_async(env.id, &env.params, env.reply_tx, ctx);
+                continue;
+            }
+            if env.method == "pcc.play_camera_path" {
+                self.handle_rpc_play_camera_path_async(env.id, &env.params, env.reply_tx, ctx);
+                continue;
+            }
+            if env.method == "pcc.export_flythrough" {
+                self.handle_rpc_export_flythrough_async(
+                    env.id,
+                    &env.params,
+                    env.reply_tx,
+                    Some(ctx),
+                );
                 continue;
             }
             if env.method == "pcc.ui" {

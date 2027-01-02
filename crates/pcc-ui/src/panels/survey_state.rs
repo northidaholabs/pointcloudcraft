@@ -101,6 +101,7 @@ impl PccApp {
         self.draw_bim_mesh_window(ctx);
         self.draw_bim_sim_window(ctx);
         self.draw_scalar_field_window(ctx);
+        self.draw_camera_path_window(ctx);
     }
 
     pub(crate) fn with_survey_overlays(&self, base: Arc<[LineVertexGpu]>) -> Arc<[LineVertexGpu]> {

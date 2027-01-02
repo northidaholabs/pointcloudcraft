@@ -213,6 +213,7 @@ impl PccApp {
                     "• Narrow AI & Batch: pcc_extract_native, pcc_extract, pcc_run_narrow_ai, pcc_batch_submit, pcc_batch_status, pcc_adapt_local",
                     "• X9 Scanner Bridge: pcc_x9_status, pcc_x9_sync",
                     "• Review, CAD & Workspace: pcc_review_feature, pcc_edit_feature, pcc_draft_polyline, pcc_measure, pcc_save_workspace, pcc_load_workspace",
+                    "• Camera & Flythrough: pcc_get_camera, pcc_set_camera, pcc_list_viewpoints, pcc_add_viewpoint, pcc_update_viewpoint, pcc_delete_viewpoint, pcc_play_camera_path, pcc_stop_camera_path, pcc_export_flythrough",
                 ] {
                     ui.label(
                         egui::RichText::new(line)

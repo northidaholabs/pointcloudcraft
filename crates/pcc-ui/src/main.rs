@@ -387,6 +387,8 @@ impl PccApp {
             update_check: update_bridge::UpdateCheckState::from_runtime(offline, screenshot_mode),
         };
         app.init_startup_lines(has_initial);
+        app.camera_path
+            .attach_render_state(cc.wgpu_render_state.clone());
         app.local_adapt.detected_launcher = pcc_core::detect_local_engine_launcher();
         app.refresh_inventory();
         app.maybe_start_update_check(cc.egui_ctx.clone());

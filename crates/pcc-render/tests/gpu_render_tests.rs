@@ -2306,3 +2306,95 @@ fn set_scalar_aux_validation_and_lod_rebuild_generation() {
         .is_ok());
     assert!(renderer.has_scalar_aux());
 }
+
+#[test]
+fn render_frame_rgba_with_edl_and_mp4_export() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let cloud = pcc_core::PointCloud::demo_corridor();
+    let mut cam = OrbitCamera::default();
+    cam.fit_bounds(cloud.bounds.min_local, cloud.bounds.max_local);
+    let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+    renderer.set_lod_budget(10_000);
+    renderer.upload_points(&device, &cloud.points);
+
+    let (w, h) = (320u32, 180u32);
+    let base_params = RenderParams {
+        view_proj: cam.view_proj(w as f32 / h as f32),
+        viewport_size: [w, h],
+        point_size: 3.0,
+        color_mode: ColorMode::AsprsClass,
+        highlight_class: None,
+        class_mask: u32::MAX,
+        interactive_lod: false,
+        edl_strength: 0.6,
+        use_compute_raster: false,
+        z_min: cloud.bounds.min_local[2],
+        z_max: cloud.bounds.max_local[2],
+        intensity_min: 0.0,
+        intensity_max: 1.0,
+        intensity_colormap: IntensityColormap::Grayscale,
+        scalar_min: 0.0,
+        scalar_max: 1.0,
+        scalar_colormap: ScalarColormap::Viridis,
+        hide_sor_outliers: false,
+        ortho_edl_scale: 1.0,
+        slice: SliceBox::default(),
+        sse_lod_enabled: false,
+        sse_pixel_threshold: 1.2,
+    };
+
+    let (rw, rh, rgba_edl) = renderer
+        .render_frame_rgba(&device, &queue, &base_params)
+        .expect("render_frame_rgba with edl");
+    assert_eq!((rw, rh), (w, h));
+    assert_eq!(rgba_edl.len(), (w * h * 4) as usize);
+    assert!(rgba_edl.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    let non_bg = rgba_edl
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 30)
+        .count();
+    assert!(non_bg > 100, "expected rendered points, got {non_bg} px");
+
+    let no_edl_params = RenderParams {
+        edl_strength: 0.0,
+        ..base_params
+    };
+    let (_, _, rgba_plain) = renderer
+        .render_frame_rgba(&device, &queue, &no_edl_params)
+        .expect("render_frame_rgba without edl");
+    assert_eq!(rgba_plain.len(), (w * h * 4) as usize);
+
+    // Pipe 4 GPU-rendered frames into ffmpeg when available.
+    let probe = std::process::Command::new(pcc_core::resolve_ffmpeg_bin())
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if probe.is_ok_and(|s| s.success()) {
+        let out = std::env::temp_dir().join(format!("pcc_gpu_fly_{}.mp4", std::process::id()));
+        drop(std::fs::remove_file(&out));
+        let mut writer = pcc_core::Mp4FrameWriter::spawn(&out, w, h, 24, 23).expect("spawn");
+        for i in 0..4 {
+            let mut c = cam.clone();
+            c.yaw += i as f32 * 0.15;
+            let p = RenderParams {
+                view_proj: c.view_proj(w as f32 / h as f32),
+                ..base_params
+            };
+            let (_, _, frame) = renderer
+                .render_frame_rgba(&device, &queue, &p)
+                .expect("frame");
+            writer.write_rgba_frame(&frame).expect("write");
+        }
+        let (path, frames, bytes) = writer.finish().expect("finish");
+        assert_eq!(frames, 4);
+        assert!(bytes > 500);
+        drop(std::fs::remove_file(&path));
+    }
+}
