@@ -181,6 +181,71 @@ impl Default for RenderSettingsState {
     }
 }
 
+pub(crate) struct StartupLaunchConfig {
+    pub(crate) initial_path: Option<PathBuf>,
+    pub(crate) screenshot_out: Option<PathBuf>,
+    pub(crate) offline: bool,
+    pub(crate) render_prefs: RenderSettingsState,
+    pub(crate) adaptive_lod: bool,
+    pub(crate) native_options: eframe::NativeOptions,
+}
+
+pub(crate) enum StartupOutcome {
+    Launch(Box<StartupLaunchConfig>),
+    PrintAndExit(String),
+    UsageError(String),
+}
+
+pub(crate) fn resolve_startup_launch(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> StartupOutcome {
+    let (initial_path, screenshot_out, offline, present_mode_flag, no_frame_reuse, no_adaptive_lod) =
+        match crate::cli_args::parse_args(args) {
+            crate::cli_args::CliAction::Launch {
+                initial_path,
+                screenshot_out,
+                offline,
+                present_mode,
+                no_frame_reuse,
+                no_adaptive_lod,
+            } => (
+                initial_path,
+                screenshot_out,
+                offline,
+                present_mode,
+                no_frame_reuse,
+                no_adaptive_lod,
+            ),
+            crate::cli_args::CliAction::PrintAndExit(text) => {
+                return StartupOutcome::PrintAndExit(text);
+            }
+            crate::cli_args::CliAction::UsageError(msg) => {
+                return StartupOutcome::UsageError(msg);
+            }
+        };
+
+    let prefs_path = default_render_prefs_path();
+    let saved_prefs = prefs_path
+        .as_deref()
+        .map(load_render_prefs)
+        .unwrap_or_default();
+    let env_pm = std::env::var(ENV_PRESENT_MODE).ok();
+    let active_pm =
+        resolve_startup_present_mode(present_mode_flag, env_pm.as_deref(), &saved_prefs);
+    let frame_reuse = resolve_startup_bool(no_frame_reuse, ENV_FRAME_REUSE, true);
+    let adaptive_lod = resolve_startup_bool(no_adaptive_lod, ENV_ADAPTIVE_LOD, true);
+    let render_prefs = RenderSettingsState::from_startup(active_pm, frame_reuse, prefs_path);
+    let native_options = crate::spatial_bridge::build_native_options(active_pm.to_wgpu());
+    StartupOutcome::Launch(Box::new(StartupLaunchConfig {
+        initial_path,
+        screenshot_out,
+        offline,
+        render_prefs,
+        adaptive_lod,
+        native_options,
+    }))
+}
+
 impl RenderSettingsState {
     pub(crate) fn from_startup(
         active_present_mode: PresentModeSetting,

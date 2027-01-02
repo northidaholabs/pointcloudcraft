@@ -201,14 +201,15 @@ struct PccApp {
 }
 
 impl PccApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        initial_path: Option<PathBuf>,
-        screenshot_out: Option<PathBuf>,
-        offline: bool,
-        render_prefs: render_settings::RenderSettingsState,
-        adaptive_lod: bool,
-    ) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: render_settings::StartupLaunchConfig) -> Self {
+        let render_settings::StartupLaunchConfig {
+            initial_path,
+            screenshot_out,
+            offline,
+            render_prefs,
+            adaptive_lod,
+            native_options: _,
+        } = cfg;
         theme::apply_spatial_studio_theme(&cc.egui_ctx);
 
         if let Some(render_state) = &cc.wgpu_render_state {
@@ -561,74 +562,22 @@ impl eframe::App for PccApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let (initial_path, screenshot_out, offline, present_mode_flag, no_frame_reuse, no_adaptive_lod) =
-        match cli_args::parse_args(std::env::args_os().skip(1)) {
-            cli_args::CliAction::Launch {
-                initial_path,
-                screenshot_out,
-                offline,
-                present_mode,
-                no_frame_reuse,
-                no_adaptive_lod,
-            } => (
-                initial_path,
-                screenshot_out,
-                offline,
-                present_mode,
-                no_frame_reuse,
-                no_adaptive_lod,
-            ),
-            cli_args::CliAction::PrintAndExit(text) => {
-                println!("{text}");
-                return Ok(());
-            }
-            cli_args::CliAction::UsageError(msg) => {
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
-        };
-
-    let prefs_path = render_settings::default_render_prefs_path();
-    let saved_prefs = prefs_path
-        .as_deref()
-        .map(render_settings::load_render_prefs)
-        .unwrap_or_default();
-    let env_pm = std::env::var(render_settings::ENV_PRESENT_MODE).ok();
-    let active_pm = render_settings::resolve_startup_present_mode(
-        present_mode_flag,
-        env_pm.as_deref(),
-        &saved_prefs,
-    );
-    let startup_frame_reuse = render_settings::resolve_startup_bool(
-        no_frame_reuse,
-        render_settings::ENV_FRAME_REUSE,
-        true,
-    );
-    let startup_adaptive_lod = render_settings::resolve_startup_bool(
-        no_adaptive_lod,
-        render_settings::ENV_ADAPTIVE_LOD,
-        true,
-    );
-    let render_prefs = render_settings::RenderSettingsState::from_startup(
-        active_pm,
-        startup_frame_reuse,
-        prefs_path,
-    );
-    let options = spatial_bridge::build_native_options(active_pm.to_wgpu());
-
+    let mut cfg = match render_settings::resolve_startup_launch(std::env::args_os().skip(1)) {
+        render_settings::StartupOutcome::Launch(cfg) => *cfg,
+        render_settings::StartupOutcome::PrintAndExit(text) => {
+            println!("{text}");
+            return Ok(());
+        }
+        render_settings::StartupOutcome::UsageError(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+    let options = std::mem::take(&mut cfg.native_options);
     eframe::run_native(
         "PointCloudCraft",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(PccApp::new(
-                cc,
-                initial_path,
-                screenshot_out,
-                offline,
-                render_prefs,
-                startup_adaptive_lod,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(PccApp::new(cc, cfg)))),
     )
 }
 
