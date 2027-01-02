@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target_label: linux-x86_64
             archive_ext: tar.gz
             bin_ext: ""
@@ -56,6 +56,12 @@ jobs:
 
       - name: Build release binaries (pointcloudcraft + pcc)
         run: cargo build --release -p pcc-ui -p pcc-cli
+
+      - name: Verify Linux GLIBC <= 2.35 compatibility
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/check_glibc_symbols.py --max-glibc 2.35 \
+            target/release/pointcloudcraft target/release/pcc
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
