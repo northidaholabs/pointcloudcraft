@@ -133,7 +133,7 @@ impl PccApp {
                     self.camera.distance,
                     self.cloud.bounds.min_local,
                     self.cloud.bounds.max_local,
-                    self.cloud.points.len(),
+                    self.loaded_point_count(),
                 );
                 if response.clicked_by(egui::PointerButton::Primary)
                     && (self.measure_mode
