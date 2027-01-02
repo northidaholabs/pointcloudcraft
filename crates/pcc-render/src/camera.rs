@@ -9,6 +9,7 @@ pub struct OrbitCamera {
     pub pitch: f32,
     pub fov_y_rad: f32,
     pub orthographic: bool,
+    pub up_override: Option<Vec3>,
 }
 
 impl Default for OrbitCamera {
@@ -20,6 +21,7 @@ impl Default for OrbitCamera {
             pitch: 0.55,
             fov_y_rad: 50.0f32.to_radians(),
             orthographic: false,
+            up_override: None,
         }
     }
 }
@@ -33,6 +35,7 @@ impl OrbitCamera {
         self.distance = extent * 0.75;
         self.yaw = -0.75;
         self.pitch = 0.52;
+        self.up_override = None;
     }
 
     pub fn focus_on(&mut self, point: [f32; 3], distance: f32) {
@@ -43,12 +46,14 @@ impl OrbitCamera {
     pub fn set_top_view(&mut self) {
         self.yaw = -std::f32::consts::FRAC_PI_2;
         self.pitch = 1.50;
+        self.up_override = None;
     }
 
     pub fn set_top_ortho_view(&mut self) {
         self.yaw = -std::f32::consts::FRAC_PI_2;
         self.pitch = std::f32::consts::FRAC_PI_2;
         self.orthographic = true;
+        self.up_override = None;
     }
 
     pub fn toggle_orthographic(&mut self) -> bool {
@@ -59,11 +64,86 @@ impl OrbitCamera {
     pub fn set_front_view(&mut self) {
         self.yaw = -std::f32::consts::FRAC_PI_2;
         self.pitch = 0.08;
+        self.up_override = None;
     }
 
     pub fn set_iso_view(&mut self) {
         self.yaw = -0.75;
         self.pitch = 0.52;
+        self.up_override = None;
+    }
+
+    /// Active camera up vector (honors `up_override` when non-collinear with view direction).
+    pub fn up(&self) -> Vec3 {
+        self.view_up()
+    }
+
+    /// Vertical field of view in degrees.
+    pub fn fov_y_deg(&self) -> f32 {
+        self.fov_y_rad.to_degrees()
+    }
+
+    /// Atomically position the camera from arbitrary `(eye, target, up, fov_y_deg, orthographic)`
+    /// without resetting session or undo state.
+    pub fn set_look_at(
+        &mut self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        up: Option<[f32; 3]>,
+        fov_y_deg: Option<f32>,
+        orthographic: Option<bool>,
+    ) -> Result<(), String> {
+        if eye.iter().chain(target.iter()).any(|v| !v.is_finite()) {
+            return Err("eye and target coordinates must be finite".into());
+        }
+        let eye_v = Vec3::from_array(eye);
+        let target_v = Vec3::from_array(target);
+        let offset = eye_v - target_v;
+        let dist = offset.length();
+        if !dist.is_finite() || dist <= 1e-4 {
+            return Err("eye and target must be separated by more than 1e-4".into());
+        }
+        let forward = (-offset) / dist;
+        let validated_up = match up {
+            Some(u) => {
+                if u.iter().any(|v| !v.is_finite()) {
+                    return Err("up vector components must be finite".into());
+                }
+                let uv = Vec3::from_array(u);
+                let ulen = uv.length();
+                if !ulen.is_finite() || ulen <= 1e-5 {
+                    return Err("up vector must be non-zero".into());
+                }
+                let u_norm = uv / ulen;
+                if forward.cross(u_norm).length() <= 1e-4 {
+                    return Err("up vector must not be collinear with view direction".into());
+                }
+                Some(u_norm)
+            }
+            None => None,
+        };
+        let validated_fov_rad = match fov_y_deg {
+            Some(deg) => {
+                if !deg.is_finite() || !(1.0..=170.0).contains(&deg) {
+                    return Err("fov_y_deg must be finite and in 1.0..=170.0".into());
+                }
+                Some(deg.to_radians())
+            }
+            None => None,
+        };
+
+        self.target = target_v;
+        self.distance = dist;
+        self.yaw = offset.y.atan2(offset.x);
+        self.pitch = (offset.z / dist).clamp(-1.0, 1.0).asin();
+        self.up_override = validated_up;
+        if let Some(rad) = validated_fov_rad {
+            self.fov_y_rad = rad;
+        }
+        if let Some(ortho) = orthographic {
+            self.orthographic = ortho;
+        }
+        Ok(())
     }
 
     /// Half-height of the orthographic frustum derived from camera distance and vertical FOV
@@ -118,9 +198,16 @@ impl OrbitCamera {
         self.yaw -= delta_x * 0.006;
         self.pitch = (self.pitch + delta_y * 0.006)
             .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        self.up_override = None;
     }
 
     fn view_up(&self) -> Vec3 {
+        if let Some(u) = self.up_override {
+            let forward = (self.target - self.eye()).normalize_or_zero();
+            if forward.cross(u).length() > 1e-4 {
+                return u;
+            }
+        }
         if self.pitch.cos().abs() < 1e-4 {
             // At straight-down (+PI/2) or straight-up (-PI/2), derive horizon-aligned screen up
             // from yaw so look_at_rh and pan() stay singularity-free (yaw = -PI/2 -> +Y north).
@@ -361,5 +448,55 @@ mod tests {
         assert!(cam
             .project_to_viewport([0.0, -40.0, 0.0], 800.0, 600.0)
             .is_none());
+    }
+
+    #[test]
+    fn set_look_at_round_trips_eye_target_up_fov_and_rejects_invalid() {
+        let mut cam = OrbitCamera::default();
+        let eye = [12.5, -24.0, 18.0];
+        let target = [2.0, 3.0, 4.0];
+        let up = [0.2, 0.1, 1.0];
+        cam.set_look_at(eye, target, Some(up), Some(62.5), Some(false))
+            .unwrap();
+        assert!((cam.eye() - Vec3::from_array(eye)).length() < 1e-3);
+        assert!((cam.target - Vec3::from_array(target)).length() < 1e-5);
+        assert!((cam.up() - Vec3::from_array(up).normalize()).length() < 1e-5);
+        assert!((cam.fov_y_deg() - 62.5).abs() < 1e-3);
+        assert!(!cam.orthographic);
+        assert!(cam.view_proj(16.0 / 9.0).is_finite());
+
+        // Invalid inputs must not mutate existing camera state.
+        let prev_eye = cam.eye();
+        let prev_target = cam.target;
+        let prev_up = cam.up();
+        let prev_fov = cam.fov_y_deg();
+        assert!(cam.set_look_at(target, target, None, None, None).is_err());
+        assert!(cam
+            .set_look_at([f32::NAN, 0.0, 0.0], target, None, None, None)
+            .is_err());
+        assert!(cam
+            .set_look_at(eye, target, Some([0.0, 0.0, 0.0]), None, None)
+            .is_err());
+        assert!(cam
+            .set_look_at(
+                eye,
+                target,
+                Some([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]),
+                None,
+                None
+            )
+            .is_err());
+        assert!(cam.set_look_at(eye, target, None, Some(0.5), None).is_err());
+        assert!(cam
+            .set_look_at(eye, target, None, Some(175.0), None)
+            .is_err());
+        assert!((cam.eye() - prev_eye).length() < 1e-5);
+        assert!((cam.target - prev_target).length() < 1e-5);
+        assert!((cam.up() - prev_up).length() < 1e-5);
+        assert!((cam.fov_y_deg() - prev_fov).abs() < 1e-4);
+
+        // Orbiting clears up_override back to Z-up convention.
+        cam.orbit(10.0, 0.0);
+        assert!(cam.up_override.is_none());
     }
 }

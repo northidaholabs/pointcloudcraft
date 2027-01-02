@@ -6,6 +6,7 @@ mod bim_mcp;
 mod bim_mesh_cmd;
 mod bim_sim_cmd;
 mod bug_report;
+mod camera_mcp;
 mod clearance_raster_cmd;
 mod cli;
 mod commands;
@@ -477,6 +478,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                 arr.extend(crop_mcp::crop_mcp_tool_defs());
                 arr.extend(scalar_mcp::scalar_mcp_tool_defs());
                 arr.extend(scene_mcp::scene_mcp_tool_defs());
+                arr.extend(camera_mcp::camera_mcp_tool_defs());
             }
             resp
         }
@@ -721,6 +723,7 @@ fn handle_mcp_line(line: &str) -> Option<Value> {
                         .or_else(|| crop_mcp::try_handle_crop_mcp_tool(other, &args_val, port))
                         .or_else(|| scalar_mcp::try_handle_scalar_mcp_tool(other, &args_val, port))
                         .or_else(|| scene_mcp::try_handle_scene_mcp_tool(other, &args_val, port))
+                        .or_else(|| camera_mcp::try_handle_camera_mcp_tool(other, &args_val, port))
                     {
                         Some(res) => mcp_tool_result(id, res),
                         None => json!({
@@ -834,7 +837,9 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "pcc_clearance"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_export_raster"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_subsample"));
-        assert_eq!(tools.len(), 58);
+        assert_eq!(tools.len(), 60);
+        assert!(tools.iter().any(|t| t["name"] == "pcc_set_camera"));
+        assert!(tools.iter().any(|t| t["name"] == "pcc_play_camera_path"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_list"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_display"));
         assert!(tools.iter().any(|t| t["name"] == "pcc_scalar_filter"));

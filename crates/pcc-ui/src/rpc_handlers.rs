@@ -92,6 +92,7 @@ impl PccApp {
                     m.insert("has_classifications".into(), json!(hc));
                     self.extend_state_with_profile_measure(m);
                     self.extend_state_with_practitioner_fx(m);
+                    self.extend_state_with_camera(m);
                 }
                 self.insert_units_state(&mut state);
                 ok(state)
@@ -114,6 +115,8 @@ impl PccApp {
             }
             "pcc.append_clouds" => self.handle_rpc_append_clouds(id, params),
             "pcc.view" => self.handle_rpc_view(id, params),
+            "pcc.set_camera" => self.handle_rpc_set_camera(id, params),
+            "pcc.play_camera_path" => self.handle_rpc_play_camera_path(id, params),
             "pcc.extract" | "pcc.run_ai" => {
                 let Some(wf_str) = params.get("workflow").and_then(|v| v.as_str()) else {
                     return err(
