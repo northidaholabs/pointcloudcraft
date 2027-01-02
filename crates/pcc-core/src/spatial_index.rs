@@ -475,6 +475,83 @@ pub fn quantize_chunk_points(
     Some((out, aabb_min, scale))
 }
 
+/// Compact 12-byte quantized vertex representation (`3 x u32`) for spatial chunks with
+/// span `<= MAX_QUANTIZED_CHUNK_SPAN` (`64.0 m`, `< 0.5 mm` position error).
+///
+/// Layout:
+/// - `words[0]`: `(qx as u32) | ((qy as u32) << 16)`
+/// - `words[1]`: `(qz as u32) | ((raw_intensity_u16 as u32) << 16)`
+/// - `words[2]`: `r | (g << 8) | (b << 16) | (((cls.min(127)) | (sor << 7)) << 24)`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CloudPointGpu12 {
+    pub words: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<CloudPointGpu12>() == 12);
+
+/// Quantize a spatial chunk's positions into 12-byte [`CloudPointGpu12`] vertices relative to
+/// `[aabb_min, aabb_max]`, preserving full 24-bit RGB, 16-bit intensity, ASPRS classes `0..127`,
+/// and the SOR outlier flag. Returns `None` if any axis span exceeds `MAX_QUANTIZED_CHUNK_SPAN`.
+pub fn quantize_chunk_points_12(
+    points: &[CloudPointGpu],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> Option<(Vec<CloudPointGpu12>, [f32; 3], [f32; 3])> {
+    let span = [
+        (aabb_max[0] - aabb_min[0]).max(0.0),
+        (aabb_max[1] - aabb_min[1]).max(0.0),
+        (aabb_max[2] - aabb_min[2]).max(0.0),
+    ];
+    if span
+        .iter()
+        .any(|&s| !s.is_finite() || s > MAX_QUANTIZED_CHUNK_SPAN)
+    {
+        return None;
+    }
+    let scale = [span[0] / 65535.0, span[1] / 65535.0, span[2] / 65535.0];
+    let inv = [
+        if span[0] > 1e-6 {
+            65535.0 / span[0]
+        } else {
+            0.0
+        },
+        if span[1] > 1e-6 {
+            65535.0 / span[1]
+        } else {
+            0.0
+        },
+        if span[2] > 1e-6 {
+            65535.0 / span[2]
+        } else {
+            0.0
+        },
+    ];
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        let qx = ((p.pos[0] - aabb_min[0]) * inv[0])
+            .round()
+            .clamp(0.0, 65535.0) as u32;
+        let qy = ((p.pos[1] - aabb_min[1]) * inv[1])
+            .round()
+            .clamp(0.0, 65535.0) as u32;
+        let qz = ((p.pos[2] - aabb_min[2]) * inv[2])
+            .round()
+            .clamp(0.0, 65535.0) as u32;
+        let intensity = (p.raw_intensity() as u32) << 16;
+        let cls = (p.classification().min(127)) as u32;
+        let sor_bit = if p.is_sor_outlier() { 0x80u32 } else { 0u32 };
+        let w2 = (p.rgba[0] as u32)
+            | ((p.rgba[1] as u32) << 8)
+            | ((p.rgba[2] as u32) << 16)
+            | ((cls | sor_bit) << 24);
+        out.push(CloudPointGpu12 {
+            words: [qx | (qy << 16), qz | intensity, w2],
+        });
+    }
+    Some((out, aabb_min, scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +643,61 @@ mod tests {
         );
         // Wider than 64 m must return None for seamless 20-byte fallback.
         assert!(quantize_chunk_points(&pts, [0.0, 0.0, 0.0], [64.1, 10.0, 10.0]).is_none());
+    }
+
+    #[test]
+    fn quantize_chunk_points_12_preserves_attributes_and_sub_mm_accuracy() {
+        assert_eq!(std::mem::size_of::<CloudPointGpu12>(), 12);
+        let aabb_min = [100.0, -32.0, 5.0];
+        let aabb_max = [164.0, 32.0, 69.0];
+        let mut pts = Vec::new();
+        for i in 0..500usize {
+            let t = i as f32 / 499.0;
+            let raw_i = ((i * 131) % 65536) as u16;
+            let cls = (i % 128) as u8;
+            let mut p = CloudPointGpu::from_raw_intensity(
+                [
+                    aabb_min[0] + t * 64.0,
+                    aabb_min[1] + ((t * 17.0).sin() * 0.5 + 0.5) * 64.0,
+                    aabb_min[2] + ((t * 9.0).cos() * 0.5 + 0.5) * 64.0,
+                ],
+                raw_i,
+                [
+                    (i % 256) as u8,
+                    ((i * 3) % 256) as u8,
+                    ((i * 7) % 256) as u8,
+                    255,
+                ],
+                cls,
+            );
+            if i % 5 == 0 {
+                p.set_sor_outlier(true);
+            }
+            pts.push(p);
+        }
+        let (q, origin, scale) = quantize_chunk_points_12(&pts, aabb_min, aabb_max).unwrap();
+        assert_eq!(q.len(), pts.len());
+        let mut max_err = 0.0f32;
+        for (orig, qp) in pts.iter().zip(&q) {
+            let [w0, w1, w2] = qp.words;
+            let qx = (w0 & 0xFFFF) as f32;
+            let qy = (w0 >> 16) as f32;
+            let qz = (w1 & 0xFFFF) as f32;
+            max_err = max_err
+                .max((origin[0] + qx * scale[0] - orig.pos[0]).abs())
+                .max((origin[1] + qy * scale[1] - orig.pos[1]).abs())
+                .max((origin[2] + qz * scale[2] - orig.pos[2]).abs());
+            assert_eq!((w1 >> 16) as u16, orig.raw_intensity());
+            assert_eq!((w2 & 0xFF) as u8, orig.rgba[0]);
+            assert_eq!(((w2 >> 8) & 0xFF) as u8, orig.rgba[1]);
+            assert_eq!(((w2 >> 16) & 0xFF) as u8, orig.rgba[2]);
+            assert_eq!(((w2 >> 24) & 0x7F) as u8, orig.classification());
+            assert_eq!((w2 & 0x8000_0000) != 0, orig.is_sor_outlier());
+        }
+        assert!(
+            max_err < 0.001,
+            "64 m 12B quantized chunk max error must be < 1 mm, got {max_err} m"
+        );
+        assert!(quantize_chunk_points_12(&pts, [0.0, 0.0, 0.0], [64.1, 10.0, 10.0]).is_none());
     }
 }

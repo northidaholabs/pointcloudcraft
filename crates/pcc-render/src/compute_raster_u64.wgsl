@@ -183,18 +183,18 @@ fn cs_raster_u64(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn cs_raster_u64_q16(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    let buf_pts = arrayLength(&points_raw) / 4u;
+    let buf_pts = arrayLength(&points_raw) / 3u;
     let limit = select(buf_pts, min(chunk_info.point_count, buf_pts), chunk_info.point_count > 0u);
     if (idx >= limit) {
         return;
     }
-    let base = idx * 4u;
-    let packed_ic = points_raw[base + 3u];
-    let cls_check = packed_ic & 0xFFu;
+    let base = idx * 3u;
+    let w2 = points_raw[base + 2u];
+    let cls_check = (w2 >> 24u) & 0x7Fu;
     if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
         return;
     }
-    if ((u.render_flags & 0x100u) != 0u && (packed_ic & 0x100u) != 0u) {
+    if ((u.render_flags & 0x100u) != 0u && (w2 & 0x80000000u) != 0u) {
         return;
     }
     let w0 = points_raw[base + 0u];
@@ -203,7 +203,8 @@ fn cs_raster_u64_q16(@builtin(global_invocation_id) gid: vec3<u32>) {
     let qy = f32(w0 >> 16u);
     let qz = f32(w1 & 0xFFFFu);
     let pos = q16_u.origin.xyz + vec3<f32>(qx, qy, qz) * q16_u.scale.xyz;
-    shade_and_splat_u64(pos, points_raw[base + 2u], packed_ic, idx);
+    let packed_ic = (w1 & 0xFFFF0000u) | cls_check | select(0u, 0x100u, (w2 & 0x80000000u) != 0u);
+    shade_and_splat_u64(pos, w2 | 0xFF000000u, packed_ic, idx);
 }
 
 // Clear / dilate / resolve view the same 8-byte/pixel buffer as plain `u32` pairs [lo=rgba, hi=depth].

@@ -32,9 +32,7 @@ var<uniform> cq: ChunkQ16Uniform;
 var<storage, read> aux_u32: array<u32>;
 
 struct PointInstanceQ16 {
-    @location(0) pos_q: vec4<u32>,
-    @location(1) rgba: vec4<f32>,
-    @location(2) packed_ic: u32,
+    @location(0) packed: vec3<u32>,
 };
 
 struct VsOut {
@@ -93,20 +91,23 @@ fn intensity_ramp(t: f32, cmap: u32) -> vec3<f32> {
 @vertex
 fn vs_points_q16(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32, inst: PointInstanceQ16) -> VsOut {
     var out: VsOut;
-    let cls_check = inst.packed_ic & 0xFFu;
+    let w0 = inst.packed.x;
+    let w1 = inst.packed.y;
+    let w2 = inst.packed.z;
+    let cls_check = (w2 >> 24u) & 0x7Fu;
     if ((u.class_mask & (1u << min(cls_check, 31u))) == 0u) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.color = vec3<f32>(0.0);
         out.quad_uv = vec2<f32>(0.0);
         return out;
     }
-    if ((u.render_flags & 0x100u) != 0u && (inst.packed_ic & 0x100u) != 0u) {
+    if ((u.render_flags & 0x100u) != 0u && (w2 & 0x80000000u) != 0u) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.color = vec3<f32>(0.0);
         out.quad_uv = vec2<f32>(0.0);
         return out;
     }
-    let pos = cq.origin.xyz + vec3<f32>(f32(inst.pos_q.x), f32(inst.pos_q.y), f32(inst.pos_q.z)) * cq.scale.xyz;
+    let pos = cq.origin.xyz + vec3<f32>(f32(w0 & 0xFFFFu), f32(w0 >> 16u), f32(w1 & 0xFFFFu)) * cq.scale.xyz;
     if (u.slice_enabled != 0u) {
         if (pos.x < u.slice_min.x || pos.x > u.slice_max.x ||
             pos.y < u.slice_min.y || pos.y > u.slice_max.y ||
@@ -125,7 +126,7 @@ fn vs_points_q16(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: 
     );
     let corner = corners[vid];
     let clip = u.view_proj * vec4<f32>(pos, 1.0);
-    let intensity = f32(inst.packed_ic >> 16u) / 65535.0;
+    let intensity = f32(w1 >> 16u) / 65535.0;
     let spotlight_on = u.highlight_class != 0xFFFFFFFFu;
     let is_spotlight = spotlight_on && (cls_check == u.highlight_class);
     let size_mul = select(select(1.0, 0.78, spotlight_on), 1.85, is_spotlight);
@@ -135,7 +136,7 @@ fn vs_points_q16(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: 
 
     var base_color: vec3<f32>;
     if (u.color_mode == 0u) {
-        base_color = inst.rgba.rgb;
+        base_color = unpack4x8unorm(w2).rgb;
     } else if (u.color_mode == 1u) {
         let span = max(u.intensity_max - u.intensity_min, 0.001);
         let t = clamp((intensity - u.intensity_min) / span, 0.0, 1.0);

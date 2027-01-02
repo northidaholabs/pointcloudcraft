@@ -53,12 +53,16 @@ impl MultiTileState {
     }
 }
 
+const STREAM_PREVIEW_MAX_POINTS: usize = 8_000_000;
+const STREAM_PREVIEW_FLUSH_POINTS: usize = 500_000;
+
 pub(crate) struct InFlightLoad {
     pub(crate) started: Instant,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) rx: Receiver<LoadStreamEvent>,
     pub(crate) expected_points: u64,
     pub(crate) streamed_points: Vec<CloudPointGpu>,
+    pub(crate) preview_staging: Vec<CloudPointGpu>,
     pub(crate) received_header: bool,
     pub(crate) lens_picked: bool,
     pub(crate) copc_node_count: Option<usize>,
@@ -94,6 +98,7 @@ impl PccApp {
             rx,
             expected_points: 0,
             streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
             received_header: false,
             lens_picked: false,
             copc_node_count: None,
@@ -331,7 +336,21 @@ impl PccApp {
                             self.class_counts[p.classification().min(31) as usize] += 1;
                         }
                         load.streamed_points.extend_from_slice(&points);
-                        self.pending_gpu_chunks.push(points);
+                        let expected = load.expected_points as usize;
+                        if expected >= crate::spatial_bridge::AUTO_SPATIAL_UPLOAD_THRESHOLD
+                            && self.spatial.sse_lod_enabled
+                            && expected > STREAM_PREVIEW_MAX_POINTS
+                        {
+                            let step = expected.div_ceil(STREAM_PREVIEW_MAX_POINTS).max(1);
+                            load.preview_staging
+                                .extend(points.iter().step_by(step).copied());
+                            if load.preview_staging.len() >= STREAM_PREVIEW_FLUSH_POINTS {
+                                self.pending_gpu_chunks
+                                    .push(std::mem::take(&mut load.preview_staging));
+                            }
+                        } else {
+                            self.pending_gpu_chunks.push(points);
+                        }
                         let got = load.streamed_points.len();
                         let pct = if load.expected_points > 0 {
                             ((got as f64 / load.expected_points as f64) * 100.0).min(100.0)
@@ -353,8 +372,12 @@ impl PccApp {
                     has_rgb,
                     has_classifications,
                 } => {
-                    let took_load = if let Some(load) = self.loading.take() {
+                    let took_load = if let Some(mut load) = self.loading.take() {
                         let elapsed_ms = load.started.elapsed().as_millis();
+                        if !load.preview_staging.is_empty() {
+                            self.pending_gpu_chunks
+                                .push(std::mem::take(&mut load.preview_staging));
+                        }
                         let pts = Arc::new(load.streamed_points);
                         self.cloud.input_sha256 = Some(input_sha256);
                         self.cloud.bounds = bounds;
@@ -362,7 +385,12 @@ impl PccApp {
                         self.cloud.has_classifications = has_classifications;
                         self.cloud.points = Arc::clone(&pts);
                         self.reset_crop_scene_for_cloud();
-                        self.pending_gpu_lod_rebuild = Some(pts);
+                        let will_spatial_upload = pts.len()
+                            >= crate::spatial_bridge::AUTO_SPATIAL_UPLOAD_THRESHOLD
+                            && self.spatial.sse_lod_enabled;
+                        if !will_spatial_upload {
+                            self.pending_gpu_lod_rebuild = Some(pts);
+                        }
                         self.invalidate_spatial_index();
                         self.schedule_spatial_index_build();
                         self.status_msg = format!(
@@ -627,6 +655,7 @@ mod tests {
             rx,
             expected_points: 0,
             streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
             received_header: false,
             lens_picked: false,
             copc_node_count: None,
@@ -646,6 +675,7 @@ mod tests {
             rx,
             expected_points: 0,
             streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
             received_header: false,
             lens_picked: false,
             copc_node_count: None,
@@ -899,6 +929,7 @@ mod tests {
             rx,
             expected_points: first_cloud.points.len() as u64,
             streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
             received_header: false,
             lens_picked: false,
             copc_node_count: None,
@@ -946,6 +977,92 @@ mod tests {
         assert_eq!(app.tiles.records[1].name, "stream_second.ply");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_cloud_streaming_caps_gpu_preview_and_skips_lod_rebuild() {
+        let mut app = test_app(false);
+        app.spatial.sse_lod_enabled = true;
+        let (tx, rx) = mpsc::channel();
+        app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            expected_points: 40_000_000,
+            streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
+            received_header: false,
+            lens_picked: false,
+            copc_node_count: None,
+        });
+        let bounds = app.cloud.bounds.clone();
+        let crs = app.cloud.crs.clone();
+        tx.send(LoadStreamEvent::Header {
+            source_path: PathBuf::from("/tmp/big_40m.laz"),
+            name: "big_40m.laz".into(),
+            expected_points: 40_000_000,
+            origin_world: glam::DVec3::ZERO,
+            bounds: bounds.clone(),
+            crs,
+            copc_node_count: None,
+        })
+        .expect("send header");
+        let chunk =
+            vec![CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [200, 200, 200, 255], 2); 500_000];
+        tx.send(LoadStreamEvent::Chunk {
+            points: chunk,
+            has_rgb: true,
+            has_classifications: true,
+        })
+        .expect("send chunk");
+        tx.send(LoadStreamEvent::Finished {
+            input_sha256: "abc".into(),
+            bounds,
+            has_rgb: true,
+            has_classifications: true,
+        })
+        .expect("send finished");
+
+        app.poll_background_load();
+        assert!(app.loading.is_none());
+        let preview_pts: usize = app.pending_gpu_chunks.iter().map(Vec::len).sum();
+        assert!(
+            preview_pts > 0 && preview_pts <= 100_000,
+            "expected strided preview for 40M stream, got {preview_pts} pts"
+        );
+        // 500k points < AUTO_SPATIAL_UPLOAD_THRESHOLD, so Finished sets lod rebuild here;
+        // verify skipping specifically on a >= AUTO_SPATIAL_UPLOAD_THRESHOLD cloud below.
+        let mut big_app = test_app(false);
+        big_app.spatial.sse_lod_enabled = true;
+        let (tx2, rx2) = mpsc::channel();
+        let big_n = crate::spatial_bridge::AUTO_SPATIAL_UPLOAD_THRESHOLD;
+        let big_bounds = big_app.cloud.bounds.clone();
+        big_app.loading = Some(InFlightLoad {
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: rx2,
+            expected_points: big_n as u64,
+            streamed_points: vec![
+                CloudPointGpu::new([0.0, 0.0, 0.0], 0.5, [255, 255, 255, 255], 2);
+                big_n
+            ],
+            preview_staging: Vec::new(),
+            received_header: true,
+            lens_picked: true,
+            copc_node_count: None,
+        });
+        tx2.send(LoadStreamEvent::Finished {
+            input_sha256: "def".into(),
+            bounds: big_bounds,
+            has_rgb: true,
+            has_classifications: true,
+        })
+        .expect("send finished");
+        big_app.poll_background_load();
+        assert!(
+            big_app.pending_gpu_lod_rebuild.is_none(),
+            "large SSE-LOD clouds must skip redundant pending_gpu_lod_rebuild"
+        );
     }
 
     #[test]

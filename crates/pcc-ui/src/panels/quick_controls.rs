@@ -339,6 +339,7 @@ mod tests {
             rx,
             expected_points: 5000,
             streamed_points: Vec::new(),
+            preview_staging: Vec::new(),
             received_header: true,
             lens_picked: false,
             copc_node_count: None,
